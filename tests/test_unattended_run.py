@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -14,6 +15,7 @@ ARGUMENTS = ["--model", "claude-opus-5-6", "--effort", "high", "--permission-mod
              "--setting-sources", "project", "--settings", ".claude/unattended.json",
              "--strict-mcp-config"]
 DISABLED = "disabled://unattended-run"
+SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
 
 class UnattendedRunTests(unittest.TestCase):
@@ -29,6 +31,7 @@ class UnattendedRunTests(unittest.TestCase):
         for directory in (self.repo / "scripts", self.repo / ".venv/bin", self.bin, self.home):
             directory.mkdir(parents=True)
         shutil.copy(SCRIPT, self.repo / "scripts")
+        self.session = self.repo / ".botbattery/run-session"
         self.executable(self.repo / ".venv/bin/python", "")
         self.executable(self.bin / "claude", f"echo started > '{self.base}/started'\n")
         self.prompt = self.base / "prompt.txt"
@@ -70,10 +73,26 @@ class UnattendedRunTests(unittest.TestCase):
         self.assertIn("--permission-mode auto", lines[-1])
         self.assertFalse((self.base / "started").exists())
 
-    def test_resume_continues(self):
-        result = self.launch("--dry-run", "--resume")
+    def store_session(self, content=f"{SESSION}\n"):
+        self.session.parent.mkdir(exist_ok=True)
+        self.session.write_text(content, encoding="utf-8")
+
+    def test_dry_run_writes_nothing(self):
+        result = self.launch("--dry-run", "prompt.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(result.stdout.rstrip().endswith("--continue"))
+        self.assertTrue(result.stdout.rstrip().endswith(
+            "--session-id <new> -- <prompt: 11 characters>"))
+        self.assertFalse(self.session.parent.exists())
+
+    def test_dry_run_resume(self):
+        self.store_session()
+        for extra, ending in (((), f"--resume {SESSION}"),
+                              (("prompt.txt",), f"--resume {SESSION} -- <prompt: 11 characters>")):
+            with self.subTest(extra=extra):
+                result = self.launch("--dry-run", "--resume", *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.rstrip().endswith(ending))
+        self.assertEqual(self.session.read_text(encoding="utf-8"), f"{SESSION}\n")
 
     def arguments(self, *args, **extra):
         """Launch with a stub that records its arguments and environment."""
@@ -87,10 +106,42 @@ class UnattendedRunTests(unittest.TestCase):
         for prompt in ('/goal say "yes"\nand \'no\' at $HOME\n\nend', "-p is not an option"):
             with self.subTest(prompt=prompt):
                 self.prompt.write_text(prompt, encoding="utf-8")
-                self.assertEqual(self.arguments(str(self.prompt)), [*ARGUMENTS, "--", prompt])
+                arguments = self.arguments(str(self.prompt))
+                session = self.session.read_text(encoding="utf-8").strip()
+                self.assertEqual(arguments, [*ARGUMENTS, "--session-id", session, "--", prompt])
+
+    def test_each_start_stores_a_new_session(self):
+        sessions = []
+        for _ in range(2):
+            arguments = self.arguments(str(self.prompt))
+            session = self.session.read_text(encoding="utf-8").strip()
+            self.assertEqual(str(uuid.UUID(session)), session)
+            self.assertEqual(arguments[len(ARGUMENTS):][:2], ["--session-id", session])
+            sessions.append(session)
+        self.assertNotEqual(*sessions)
 
     def test_resume_arguments(self):
-        self.assertEqual(self.arguments("--resume"), [*ARGUMENTS, "--continue"])
+        self.store_session()
+        self.assertEqual(self.arguments("--resume"), [*ARGUMENTS, "--resume", SESSION])
+        self.assertEqual(self.arguments("--resume", "prompt.txt"),
+                         [*ARGUMENTS, "--resume", SESSION, "--", "do the work"])
+        self.assertEqual(self.session.read_text(encoding="utf-8"), f"{SESSION}\n")
+
+    def test_resume_refuses_missing_session(self):
+        self.assert_refused(self.launch("--resume"), "run-session is missing")
+        self.assert_refused(self.launch("--resume", "prompt.txt"), "run-session is missing")
+
+    def test_resume_refuses_corrupt_session(self):
+        for content in ("", "not-a-uuid\n", f"{SESSION}x\n", f"{SESSION}\n{SESSION}\n"):
+            with self.subTest(content=content):
+                self.store_session(content)
+                self.assert_refused(self.launch("--resume"), "does not hold a UUID")
+
+    def test_resume_refuses_bad_prompt(self):
+        self.store_session()
+        self.assert_refused(self.launch("--resume", "absent.txt"), "not found")
+        self.prompt.write_text("", encoding="utf-8")
+        self.assert_refused(self.launch("--resume", "prompt.txt"), "empty")
 
     def test_environment_is_clean(self):
         self.arguments(str(self.prompt), MADE_UP_TOKEN="s3cret-value")

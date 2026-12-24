@@ -39,10 +39,21 @@ fi
 [[ -x .venv/bin/python ]] || fail ".venv/bin/python is missing; create the virtual environment first."
 command -v claude >/dev/null || fail "claude is not on PATH."
 
+session_file=".botbattery/run-session"
+uuid_pattern='^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
 if [[ "$resume" == true ]]; then
-    prompt_args=(--continue)
+    [[ -f "$session_file" ]] || fail "no session to resume: $session_file is missing."
+    session="$(<"$session_file")"
+    [[ "$session" =~ $uuid_pattern ]] || fail "no session to resume: $session_file does not hold a UUID."
+    session_args=(--resume "$session")
 else
     [[ -n "$prompt_file" ]] || fail "PROMPT_FILE is required without --resume. $usage"
+    session="$(</proc/sys/kernel/random/uuid)"
+    session_args=(--session-id "$session")
+fi
+
+prompt_args=()
+if [[ -n "$prompt_file" ]]; then
     [[ -f "$prompt_file" ]] || fail "prompt file not found: $prompt_file"
     prompt="$(<"$prompt_file")"
     [[ -n "$prompt" ]] || fail "prompt file is empty: $prompt_file"
@@ -87,12 +98,16 @@ if [[ "$dry_run" == true ]]; then
     for variable in "${variables[@]}"; do
         echo "${variable%%=*}"
     done
-    if [[ "$resume" == true ]]; then
-        echo "${command[*]} --continue"
-    else
-        echo "${command[*]} -- <prompt: ${#prompt} characters>"
-    fi
+    shown=("${session_args[@]}")
+    [[ "$resume" == true ]] || shown=(--session-id "<new>")
+    [[ -z "$prompt_file" ]] || shown+=(-- "<prompt: ${#prompt} characters>")
+    echo "${command[*]} ${shown[*]}"
     exit 0
 fi
 
-exec env -i "${variables[@]}" "${command[@]}" "${prompt_args[@]}"
+if [[ "$resume" == false ]]; then
+    mkdir -p "${session_file%/*}"
+    echo "$session" >"$session_file"
+fi
+
+exec env -i "${variables[@]}" "${command[@]}" "${session_args[@]}" "${prompt_args[@]}"
