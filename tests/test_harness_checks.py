@@ -29,7 +29,8 @@ from tools.harness.contract import Check, Contract
 from tools.harness.workspace import Workspace, git
 
 TEST_TIMEOUT = 60
-IMAGE = "botbattery-spike-worker"
+IMAGE = "botbattery-worker"
+SPIKE_IMAGE = "botbattery-spike-worker"  # used where the worker image is not built
 FAKE = r'''#!@PYTHON@
 import json, os, signal, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
@@ -410,15 +411,21 @@ class TimeoutRetryTests(FakeCase):
         self.assertEqual((result.status, result.attempts), (CheckStatus.TIMED_OUT, 2))
 
 
-def docker_ready():
+def docker_image():
+    """Return the image for the Docker tests, or None if they are not to run."""
     if os.environ.get("BOTBATTERY_DOCKER_TESTS") != "1":
-        return False
-    return subprocess.run(
-        ["docker", "image", "inspect", IMAGE], capture_output=True, timeout=30
-    ).returncode == 0
+        return None
+    for image in (IMAGE, SPIKE_IMAGE):
+        inspect = ["docker", "image", "inspect", image]
+        if subprocess.run(inspect, capture_output=True, timeout=30).returncode == 0:
+            return image
+    return None
 
 
-@unittest.skipUnless(docker_ready(), "needs BOTBATTERY_DOCKER_TESTS=1 and the image")
+DOCKER_IMAGE = docker_image()
+
+
+@unittest.skipUnless(DOCKER_IMAGE, "needs BOTBATTERY_DOCKER_TESTS=1 and an image")
 class DockerTests(Base):
     def run_in_docker(self, code, env=None, files=None):
         ws = make_workspace(self.root)
@@ -433,7 +440,7 @@ class DockerTests(Base):
         })
         run_id = f"test-{uuid.uuid4().hex[:8]}"
         self.addCleanup(cleanup, run_id)
-        runner = ContainerCheckRunner(IMAGE, run_id)
+        runner = ContainerCheckRunner(DOCKER_IMAGE, run_id)
         [result] = run_checks(runner, ws, ws.tree(), contract, self.root / "out")
         return result
 
@@ -464,7 +471,7 @@ class DockerTests(Base):
         )
         tag, data = subprocess.run(
             ["docker", "run", "--rm", "--label", "botbattery.run=1", "--network", "none",
-             "--entrypoint", "python3", IMAGE, "-c", compile_good],
+             "--entrypoint", "python3", DOCKER_IMAGE, "-c", compile_good],
             capture_output=True, text=True, timeout=60, check=True,
         ).stdout.split()
         files = {

@@ -1,0 +1,95 @@
+"""What the harness asks of a worker: start a session, prompt it, stop it."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Protocol
+
+from tools.harness.contract import Limits
+
+
+class WorkerError(Exception):
+    """A worker could not be started, or a closed session was used."""
+
+
+class StopReason(StrEnum):
+    """Why a turn of the worker ended."""
+
+    FINISHED = "finished"
+    CANCELLED = "cancelled"
+    TIME_LIMIT = "time_limit"
+    TURN_LIMIT = "turn_limit"
+    TOKEN_LIMIT = "token_limit"
+    DIED = "died"
+    PROTOCOL_ERROR = "protocol_error"
+
+
+@dataclass(frozen=True)
+class WorkerSpec:
+    """What a worker is started for. ``cwd`` is the clone's path as the worker sees it."""
+
+    run_id: str
+    clone: Path
+    cwd: str
+    model: str
+    limits: Limits
+
+
+@dataclass(frozen=True)
+class Handlers:
+    """What the harness does for a worker, and where its messages go.
+
+    All are called in the thread that calls `WorkerSession.prompt` or `Worker.start`.
+    """
+
+    permission: Callable[[str, dict], bool]
+    submit: Callable[[Any], dict]
+    record: Callable[[str, Any], None]
+    cancelled: Callable[[], bool]
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Token counts of one turn, never negative."""
+
+    input: int = 0
+    output: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+
+    @property
+    def total(self) -> int:
+        """All tokens of the turn."""
+        return self.input + self.output + self.cache_read + self.cache_write
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    """What one prompt gave. ``text`` is the agent's last text, cut."""
+
+    stop_reason: StopReason
+    usage: Usage = field(default_factory=Usage)
+    text: str = ""
+
+
+class WorkerSession(Protocol):
+    """A started worker."""
+
+    def prompt(
+        self, text: str, *, seconds: float, turns: int, tokens: int | None = None
+    ) -> TurnResult:
+        """Run one turn within the limits."""
+        ...
+
+    def close(self) -> None:
+        """Stop the worker for certain. It may be repeated."""
+        ...
+
+
+class Worker(Protocol):
+    """Something that can start a worker."""
+
+    def start(self, spec: WorkerSpec, handlers: Handlers) -> WorkerSession:
+        """Start a worker. Raises WorkerError."""
+        ...

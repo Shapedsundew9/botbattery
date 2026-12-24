@@ -17,6 +17,7 @@ and after the package.
 | WP-2.1 | Store and recorder done | Approved at first review; missing tests and small guards added | 23 | 2.72 M (95%) | 74 k | $1.97 | 29% → 25% | 34% → 33% |
 | WP-2.2 | Workspace and contract done | No way through the trust boundary found; lost trailers and hooks defined in Git configuration repaired once. Second review: repairs hold; one unbounded integer closed | 46 | 4.10 M (93%) | 122 k | $3.31 | 25% → 20%, then 100% → 96% | 33% → 32% |
 | WP-2.3 | Gate, checks and permission rules done | Planted bytecode made a broken tree pass its checks, and brace patterns could name configuration; the first repair left two gaps, closed after a second review and tried again with 16 attacks | 50 | 3.42 M (93%) | 90 k | $2.42 | 96% → 86% | 32% → 31% |
+| WP-2.4 | Worker adapter, containers, worker image and fake agent done; settings files of the repository are withheld from the worker | A worker could stop refused work from being saved with a folder mode, and could answer a prompt before it was sent; repaired once, approved at second review | 49 | 5.41 M (94%) | 128 k | $3.18 | 86% → 74% | 31% → 29% |
 
 ## 2. Gates
 

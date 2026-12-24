@@ -4,6 +4,9 @@ The user's repository only ever gets one branch and, for refused work, one ref. 
 two folders below the data folder: `clones/<run-id>/`, which the worker writes and which is
 hostile afterwards, and `judges/<run-id>/`, a bare Git folder that only the harness writes.
 Once the worker has started, no Git command uses the clone's `.git`: the clone only gives files.
+
+The base's Claude settings and MCP configuration are withheld from the clone, because the
+worker's adapter would read them; the tree of the clone's work holds them as the base does.
 """
 
 import contextlib
@@ -53,6 +56,7 @@ _QUIET_REPO = (
     "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
 )
 _GITLINK = b"160000"
+_REGULAR = (b"100644", b"100755")
 _SAVED_MARK = "harness-saved"
 _FULL_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
@@ -193,20 +197,42 @@ class Workspace:
         for entry in listing.split(b"\0")[:-1]:
             info, _, raw = entry.partition(b"\t")
             mode, path = info.split()[0], os.fsdecode(raw)
-            top, _, rest = path.partition("/")
-            folded = top.casefold()
-            second = rest.partition("/")[0].casefold()
             if mode == _GITLINK:
                 reason = "a submodule"
-            elif folded == ".mcp.json":
-                reason = "an MCP configuration"
-            elif folded == ".claude" and (top != ".claude" or (not rest and mode != b"040000")):
-                reason = "a .claude entry that is not a plain folder of that name"
-            elif folded == ".claude" and second.startswith("settings") and second.endswith(".json"):
-                reason = "Claude settings"
-            else:
+            elif mode in _REGULAR and _is_withheld(path):
                 continue
-            raise UnsuitableBase(f"the base commit holds {reason}: {path!r}")
+            else:
+                reason = _settings_reason(path, folder=mode == b"040000")
+            if reason:
+                raise UnsuitableBase(f"the base commit holds {reason}: {path!r}")
+
+    def _withheld(self) -> list[tuple[bytes, str, str]]:
+        """Return mode, object ID and path of the base's files that the clone does not get."""
+        return [
+            entry for entry in self._entries(self.base)
+            if entry[0] in _REGULAR and _is_withheld(entry[2])
+        ]
+
+    def _absent(self, path: str) -> bool:
+        """Say if nothing in the clone is at ``path`` or stands where its folder would."""
+        place = self.clone
+        try:
+            for part in path.split("/"):
+                place /= part
+                try:
+                    mode = os.lstat(place).st_mode
+                except FileNotFoundError:
+                    return True
+                except PermissionError:
+                    # A folder that may be listed but not entered. Empty, it holds nothing.
+                    if os.listdir(place.parent):
+                        raise
+                    return True
+                if not stat.S_ISDIR(mode):
+                    return False
+        except OSError as error:
+            raise WorkspaceError(f"cannot read {path!r}: {error.strerror}") from error
+        return False
 
     def _make_clone(self) -> None:
         self.clone.mkdir(parents=True)
@@ -217,8 +243,14 @@ class Workspace:
         _write_attributes(self.clone / ".git")
         git(self.clone, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
             str(self.judge), "refs/judge/base")
+        # `HEAD` names `work` already. Withheld files are marked before the checkout,
+        # which then leaves them out, and `git status` does not miss them.
+        git(self.clone, "update-ref", "refs/heads/work", self.base)
+        git(self.clone, "read-tree", self.base)
+        if withheld := [path for _, _, path in self._withheld()]:
+            git(self.clone, "update-index", "--skip-worktree", "--", *withheld)
         git(self.clone, "-c", "core.attributesFile=/dev/null",
-            "checkout", "--quiet", "-B", "work", self.base)
+            "checkout-index", "--all", "--index")
 
     def _check_files(self) -> None:
         """Fail on anything Git would leave out without an error or wait on, and on excess."""
@@ -273,12 +305,21 @@ class Workspace:
         """Return the Git tree of everything in the clone that is not ignored.
 
         Files of the base count even if an ignore rule matches them. The tree and its
-        files are written to the judge. Raises WorkspaceError if the tree could not
+        files are written to the judge. A withheld file that the clone lacks is in the tree
+        as in the base. Raises WorkspaceError if the tree could not
         show everything.
         """
         self._check_files()
         with self._index() as env:
             self._on_files(env, "add", "-A")
+            back = b"".join(
+                mode + b" " + oid.encode() + b"\t" + os.fsencode(path) + b"\0"
+                for mode, oid, path in self._withheld()
+                if self._absent(path)
+            )
+            if back:
+                git(self.clone, f"--git-dir={self.judge}", f"--work-tree={self.clone}",
+                    "update-index", "-z", "--index-info", env=env, data=back)
             tree = self._on_files(env, "write-tree").decode().strip()
         for mode, _, path in self._entries(tree):
             if mode == _GITLINK:
@@ -490,6 +531,41 @@ class Workspace:
             _delete(self.judge, last=_SAVED_MARK)  # the mark stays until the end
         except OSError as error:
             raise WorkspaceError(f"cannot delete {error.filename!r}: {error.strerror}") from error
+
+
+def _settings_reason(path: str, *, folder: bool = False) -> str | None:
+    """Say what makes a path of a tree part of the worker's settings, or None."""
+    top, _, rest = path.partition("/")
+    folded = top.casefold()
+    second = rest.partition("/")[0].casefold()
+    if folded == ".mcp.json":
+        return "an MCP configuration"
+    if folded != ".claude":
+        return None
+    if top != ".claude" or (not rest and not folder):
+        return "a .claude entry that is not a plain folder of that name"
+    if second.startswith("settings") and second.endswith(".json"):
+        return "Claude settings"
+    return None
+
+
+def is_settings_path(path: str) -> bool:
+    """Say if a file at ``path`` is Claude settings or an MCP configuration of the repository.
+
+    That includes other letter cases, and a file or link in place of the `.claude` folder.
+    """
+    return _settings_reason(path) is not None
+
+
+def _is_withheld(path: str) -> bool:
+    """Say if a regular file of the base at ``path`` is withheld from the clone."""
+    if path == ".mcp.json":
+        return True
+    folder, _, name = path.partition("/")
+    return (
+        folder == ".claude" and "/" not in name
+        and name.startswith("settings") and name.endswith(".json")
+    )
 
 
 def _write_attributes(git_dir: Path) -> None:

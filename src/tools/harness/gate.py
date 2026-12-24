@@ -9,7 +9,7 @@ from typing import Any, Protocol
 from tools.harness.checks import CheckResult, CheckStatus
 from tools.harness.contract import Contract, protected_changes
 from tools.harness.permissions import SUBMIT_NAME
-from tools.harness.workspace import Workspace, WorkspaceError
+from tools.harness.workspace import Workspace, WorkspaceError, is_settings_path
 
 MAX_SUMMARY = 4000
 MAX_FILES = 100_000
@@ -173,6 +173,12 @@ def _file_violations(files: list[str], changed: list[str], workspace: Workspace)
     return violations
 
 
+def _protected(contract: Contract, changed: list[str]) -> list[str]:
+    """Return the changes that the contract forbids, and all to the worker's settings."""
+    forbidden = set(protected_changes(contract, changed))
+    return [path for path in changed if path in forbidden or is_settings_path(path)]
+
+
 def _protected_text(paths: list[str]) -> str:
     return f"protected files were changed: {_listed(paths)}; restore them as they were"
 
@@ -203,7 +209,7 @@ def submit(arguments: Any, workspace: Workspace, contract: Contract) -> Accepted
             violations.append(
                 "nothing changed since the start: do the task, or submit 'blocked' and say why"
             )
-        protected = protected_changes(contract, changed)
+        protected = _protected(contract, changed)
         if protected:
             violations.append(_protected_text(protected))
     if violations:
@@ -241,7 +247,7 @@ def verify(receipt: HasTree | None, workspace: Workspace, contract: Contract) ->
         ))
     if not changed:
         problems.append(Problem(ProblemKind.UNCHANGED, "nothing changed since the start"))
-    protected = protected_changes(contract, changed)
+    protected = _protected(contract, changed)
     if protected:
         problems.append(Problem(ProblemKind.PROTECTED, _protected_text(protected)))
     return problems

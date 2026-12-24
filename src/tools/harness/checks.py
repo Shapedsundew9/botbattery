@@ -8,7 +8,6 @@ import signal
 import subprocess
 import tempfile
 import time
-import unicodedata
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -16,6 +15,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import IO, Protocol
 
+from tools.harness.containers import (
+    LABEL,
+    RUN_ID,
+    RUN_LABEL,
+    DockerError,
+    clean_output,
+    client_env,
+    run_docker,
+)
+from tools.harness.containers import stop as cleanup
 from tools.harness.contract import Check, Contract
 from tools.harness.workspace import Workspace
 
@@ -23,9 +32,6 @@ MAX_OUTPUT = 16 * 1024 * 1024  # bytes of output kept of one check
 _TAIL = 64 * 1024  # of which the last bytes, when the output is longer
 KILL_GRACE = 30.0  # seconds after the check's own limit until we kill the container
 STOP_WAIT = 10.0  # seconds for the client to end after that
-_DOCKER_TIMEOUT = 60.0  # seconds for one `docker kill`, `ps` or `rm`
-_LABEL = "botbattery.run=1"
-_RUN_LABEL = "botbattery.run-id"
 _HOME = "/home/check"
 _STARTED = b"botbattery-check-started"
 # One line, so that no error message that quotes it holds the mark as a line of its own.
@@ -34,15 +40,10 @@ _SCRIPT = (
     "find . -name __pycache__ -prune -exec rm -rf {} +; limit=$1; shift; "
     f'echo {_STARTED.decode()} >&2; exec timeout -k 5 "$limit" "$@"'
 )
-_RUN_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
-
 _SUMMARY_LINES = 60
 _SUMMARY_CHARS = 4000
 _LAST_LINES = 30
 _LINE_CHARS = 200
-_ESCAPES = re.compile(
-    r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\n]*(\x07|\x1b\\)?|[ -/]*[0-~])?"
-)
 _FAILURE = re.compile(r"error|fail|assert|exception|traceback|panic", re.IGNORECASE)
 
 
@@ -76,10 +77,6 @@ class CheckRunner(Protocol):
         ...
 
 
-class DockerError(Exception):
-    """A Docker command of the harness failed."""
-
-
 def run_checks(
     runner: CheckRunner, workspace: Workspace, tree: str, contract: Contract, folder: Path
 ) -> list[CheckResult]:
@@ -100,43 +97,6 @@ def run_checks(
                 result = replace(runner.run(check, tar, output), attempts=2)
             results.append(result)
     return results
-
-
-def _client_env() -> dict[str, str]:
-    """Return the environment of the Docker client: an allowlist.
-
-    The client's configuration is not read, because it can add proxy variables, with
-    their passwords, to every container.
-    """
-    env = {name: os.environ[name] for name in ("PATH", "DOCKER_HOST") if name in os.environ}
-    return env | {"DOCKER_CONFIG": "/nonexistent"}
-
-
-def _docker(docker: str, *args: str) -> str:
-    """Run one short Docker command and return its output."""
-    try:
-        done = subprocess.run(
-            [docker, *args], env=_client_env(), stdin=subprocess.DEVNULL,
-            capture_output=True, timeout=_DOCKER_TIMEOUT, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise DockerError(f"docker {args[0]} could not be run: {error}") from error
-    if done.returncode:
-        message = _clean(done.stderr.decode(errors="replace")).strip()[:_LINE_CHARS]
-        raise DockerError(f"docker {args[0]} failed: {message}")
-    return done.stdout.decode(errors="replace")
-
-
-def cleanup(run_id: str, *, docker: str = "docker") -> None:
-    """Remove all containers of a run, running or not. Raises DockerError."""
-    if not _RUN_ID.fullmatch(run_id):
-        raise DockerError(f"not a usable run ID: {run_id!r}")
-    found = _docker(
-        docker, "ps", "--all", "--quiet",
-        "--filter", f"label={_LABEL}", "--filter", f"label={_RUN_LABEL}={run_id}",
-    ).split()
-    if found:
-        _docker(docker, "rm", "--force", *found)
 
 
 class _Output:
@@ -190,18 +150,9 @@ def _pump(process: subprocess.Popen[bytes], output: _Output, deadline: float) ->
     return True
 
 
-def _clean(text: str) -> str:
-    """Remove terminal escapes and control and invisible characters."""
-    text = _ESCAPES.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
-    return "".join(
-        char for char in text
-        if char in "\n\t" or unicodedata.category(char) not in ("Cc", "Cf", "Zl", "Zp", "Cs")
-    )
-
-
 def _summarise(heading: str, output: str) -> str:
     """Return the heading, the lines that look like failures and the last lines."""
-    lines = [line[:_LINE_CHARS] for line in _clean(output).split("\n") if line.strip()]
+    lines = [line[:_LINE_CHARS] for line in clean_output(output).split("\n") if line.strip()]
     lines = [line for line in lines if line != _STARTED.decode()]
     last = lines[-_LAST_LINES:]
     failures = [line for line in lines[:-_LAST_LINES] if _FAILURE.search(line)]
@@ -216,7 +167,7 @@ class ContainerCheckRunner:
 
     def __init__(self, image: str, run_id: str, *, docker: str = "docker") -> None:
         """``run_id`` labels the containers; ``docker`` is the client to use."""
-        if not _RUN_ID.fullmatch(run_id):
+        if not RUN_ID.fullmatch(run_id):
             raise DockerError(f"not a usable run ID: {run_id!r}")
         self.image, self.run_id, self.docker = image, run_id, docker
 
@@ -225,7 +176,7 @@ class ContainerCheckRunner:
         return [
             self.docker, "run", "--rm", "--init", "--interactive", "--pull", "never",
             "--name", name,
-            "--label", _LABEL, "--label", f"{_RUN_LABEL}={self.run_id}",
+            "--label", LABEL, "--label", f"{RUN_LABEL}={self.run_id}",
             "--user", "1000:1000",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--network", "none", "--read-only", "--log-driver", "none",
@@ -259,7 +210,7 @@ class ContainerCheckRunner:
             output = _Output(out)
             try:
                 process = subprocess.Popen(
-                    self._command(check, name), env=_client_env(), stdin=tar,
+                    self._command(check, name), env=client_env(), stdin=tar,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
                 )
             except (OSError, ValueError) as error:
@@ -269,7 +220,7 @@ class ContainerCheckRunner:
                 finished = _pump(process, output, begin + check.timeout_seconds + KILL_GRACE)
                 if not finished:
                     with contextlib.suppress(DockerError):
-                        _docker(self.docker, "kill", name)
+                        run_docker(self.docker, "kill", name)
                     _pump(process, output, time.monotonic() + STOP_WAIT)
             finally:
                 self._end(process, name, finished)
@@ -305,4 +256,4 @@ class ContainerCheckRunner:
         process.stdout.close()
         if not finished:
             with contextlib.suppress(DockerError):
-                _docker(self.docker, "rm", "--force", name)
+                run_docker(self.docker, "rm", "--force", name)

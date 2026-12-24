@@ -77,6 +77,45 @@ class GateCase(unittest.TestCase):
         return text
 
 
+class SettingsFileTests(GateCase):
+    def test_planted_settings_are_refused_whatever_the_contract_says(self):
+        for name in (".claude/settings.json", ".Claude/Settings.Local.json", ".MCP.json",
+                     ".claude/settings.d.json/x", ".Claude/notes.md"):
+            with self.subTest(name):
+                self.write(name, "{}")
+                self.assertIn("protected", self.refusal(self.arguments(files=[name])))
+                problems = verify(None, self.ws, CONTRACT)
+                self.assertIn(ProblemKind.PROTECTED, [problem.kind for problem in problems])
+                (self.ws.clone / name).unlink()
+
+    def test_other_claude_files_may_be_added(self):
+        self.write(".claude/notes.md")
+        result = self.submit(self.arguments(files=[".claude/notes.md"]))
+        self.assertIsInstance(result, Accepted)
+
+
+class ChangedSettingsTests(unittest.TestCase):
+    def test_a_changed_withheld_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp).resolve() / "repo"
+            (repo / ".claude").mkdir(parents=True)
+            (repo / ".claude" / "settings.json").write_text("{}\n")
+            git(repo, "init", "--quiet", "--initial-branch=main")
+            git(repo, "add", "-A", "-f")
+            git(repo, *IDENTITY, "commit", "--quiet", "-m", "c")
+            head = git(repo, "rev-parse", "HEAD").strip()
+            work = Workspace.create(repo, Path(temp).resolve() / "data", "run-1", head)
+            (work.clone / ".claude").mkdir()
+            (work.clone / ".claude" / "settings.json").write_text('{"hooks": {}}\n')
+            arguments = {
+                "outcome": "done", "summary": "s", "contract_version": 1,
+                "files_changed": [".claude/settings.json"],
+            }
+            result = submit(arguments, work, CONTRACT)
+            self.assertIsInstance(result, Refused)
+            self.assertIn("protected", result.violations[0])
+
+
 class SubmitTests(GateCase):
     def test_done_work_is_accepted_with_a_receipt(self):
         self.write("a.txt")

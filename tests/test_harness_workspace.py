@@ -143,19 +143,33 @@ class CreateTests(WorkspaceCase):
 
 class UnsuitableBaseTests(Base):
     def test_refused_contents(self):
-        for name in (".claude/settings.json", ".claude/Settings.local.json", ".mcp.json",
-                     ".MCP.json", ".Claude/notes.md", ".claude"):
+        for name in (".claude/Settings.local.json", ".claude/settings.JSON", ".MCP.json",
+                     ".claude/settings.d.json/x", ".mcp.json/x", ".Claude/settings.json",
+                     ".Claude/notes.md", ".claude"):
             with self.subTest(name):
                 path = self.repo / name
-                path.parent.mkdir(exist_ok=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("{}")
                 self.head = self.commit()
                 with self.assertRaises(UnsuitableBase):
                     self.make()
                 self.assertFalse((self.data / "judges" / "run-1").exists())
+                shutil.rmtree(self.repo / name.split("/")[0], ignore_errors=True)
+                path.unlink(missing_ok=True)
+
+    def test_links_at_settings_paths(self):
+        for name, target in ((".mcp.json", "a.txt"), (".claude/settings.json", "../a.txt"),
+                             (".claude", "sub")):
+            with self.subTest(name):
+                path = self.repo / name
+                path.parent.mkdir(exist_ok=True)
+                if name == ".claude" and path.is_dir():
+                    path.rmdir()
+                path.symlink_to(target)
+                self.head = self.commit()
+                with self.assertRaises(UnsuitableBase):
+                    self.make()
                 path.unlink()
-                if path.parent != self.repo:
-                    path.parent.rmdir()
 
     def test_submodule(self):
         git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{self.head},mod")
@@ -169,6 +183,120 @@ class UnsuitableBaseTests(Base):
         (self.repo / ".claude" / "notes.md").write_text("n\n")
         self.head = self.commit()
         self.make()
+
+
+class WithheldTests(WorkspaceCase):
+    files = Base.files | {
+        ".gitignore": "ignored.txt\n.claude/settings.local.json\n",
+        ".mcp.json": "{}\n",
+        ".claude/settings.json": "{}\n",
+        ".claude/settings.local.json": "{ }\n",
+    }
+    withheld = (".mcp.json", ".claude/settings.json", ".claude/settings.local.json")
+
+    def test_the_fresh_clone_lacks_them_and_is_clean(self):
+        for name in self.withheld:
+            self.assertFalse((self.ws / name).exists(), name)
+        self.assertFalse((self.ws / ".claude").exists())
+        self.assertEqual((self.ws / "a.txt").read_text(), "aaaa\n")
+        self.assertEqual(git(self.ws, "status", "--porcelain"), "")
+        self.assertEqual(git(self.ws, "symbolic-ref", "HEAD").strip(), "refs/heads/work")
+
+    def test_an_untouched_clone_has_the_base_tree(self):
+        self.assertEqual(self.work.tree(), self.base)
+        self.assertIsNone(self.work.salvage())
+
+    def test_an_accepted_commit_keeps_them(self):
+        self.edit()
+        tree = self.work.tree()
+        self.assertEqual(self.work.changed_files(tree), ["a.txt"])
+        commit = self.work.commit(self.work.commit_plan(tree, "m", "run-1", "t"), "done")
+        for name in self.withheld:
+            self.assertEqual(
+                git(self.repo, "rev-parse", f"{commit}:{name}"),
+                git(self.repo, "rev-parse", f"{self.head}:{name}"),
+            )
+
+    def test_brought_back_by_the_worker_is_no_change(self):
+        git(self.ws, "checkout", "--ignore-skip-worktree-bits", self.head, "--",
+            *self.withheld)
+        self.assertTrue((self.ws / ".mcp.json").exists())
+        self.assertEqual(self.work.tree(), self.base)
+
+    def test_planted_changed_and_other_case_files_are_changes(self):
+        (self.ws / ".claude").mkdir()
+        planted = (".claude/settings.json", ".claude/settings.local.json",
+                   ".claude/settings.x.json", ".MCP.json", ".mcp.json")
+        for name in planted:
+            (self.ws / name).write_text('{"evil": 1}\n')
+        tree = self.work.tree()
+        self.assertEqual(self.work.changed_files(tree), sorted(planted))
+        self.assertEqual(self.blob(tree, ".claude/settings.local.json"), b'{"evil": 1}\n')
+        ref = self.work.salvage()
+        self.assertEqual(git(self.repo, "show", f"{ref}:.mcp.json"), '{"evil": 1}\n')
+
+    def test_a_link_or_file_instead_of_the_folder_removes_them(self):
+        (self.ws / ".claude").symlink_to("elsewhere")
+        (self.ws / ".mcp.json").mkdir()
+        (self.ws / ".mcp.json" / "x").write_text("x")
+        changed = self.work.changed_files(self.work.tree())
+        self.assertEqual(changed, sorted([*self.withheld, ".claude", ".mcp.json/x"]))
+
+    def test_a_link_to_a_folder_with_the_files_does_not_count_as_absent(self):
+        (self.ws / "other").mkdir()
+        (self.ws / "other" / "settings.json").write_text("{}\n")
+        (self.ws / ".claude").symlink_to("other")
+        self.assertIn(".claude", self.work.changed_files(self.work.tree()))
+
+
+class UnenterableSettingsFolderTests(WorkspaceCase):
+    """A `.claude` folder of the worker that may be listed but not entered."""
+
+    files = Base.files | {".claude/settings.json": "{}\n"}
+
+    def folder(self, mode):
+        folder = self.ws / ".claude"
+        folder.mkdir()
+        self.addCleanup(folder.chmod, 0o700)
+        folder.chmod(mode)
+        return folder
+
+    def test_an_empty_one_counts_as_absent(self):
+        self.edit()
+        self.folder(0o600)
+        self.assertEqual(self.work.changed_files(self.work.tree()), ["a.txt"])
+        self.work.ignored_files()
+        self.assertIsNotNone(self.work.salvage())
+
+    def test_one_that_cannot_be_listed_is_an_error_of_the_workspace(self):
+        self.folder(0o000)
+        for call in (self.work.tree, self.work.salvage, self.work.ignored_files):
+            with self.subTest(call.__name__), self.assertRaises(WorkspaceError):
+                call()
+
+    def test_one_that_may_hold_something_is_an_error_of_the_workspace(self):
+        folder = self.folder(0o700)
+        (folder / "x").write_text("x")
+        folder.chmod(0o600)
+        with self.assertRaises(WorkspaceError):
+            self.work.tree()
+        # As if the file had appeared after the look at all files.
+        with mock.patch.object(Workspace, "_check_files"), self.assertRaises(WorkspaceError):
+            self.work.tree()
+
+
+class ThisRepositoryTests(unittest.TestCase):
+    def test_create_works_on_a_clone_of_this_repository(self):
+        here = Path(__file__).resolve().parent.parent
+        if not (here / ".git").exists():
+            self.skipTest("not a Git repository")
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp) / "repo"
+            git(Path(temp), "clone", "--quiet", "--no-local", str(here), str(repo))
+            work = Workspace.create(repo, Path(temp) / "data", "run-1", resolve_base(repo))
+            tree = git(repo, "rev-parse", "HEAD^{tree}").strip()
+            self.assertEqual(work.tree(), tree)
+            self.assertEqual(git(work.clone, "status", "--porcelain"), "")
 
 
 class UnsuitableRepositoryTests(Base):

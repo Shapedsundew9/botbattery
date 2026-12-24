@@ -274,8 +274,9 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 * **Decision:** Send `settingSources: []`, the rules in `settings`, and a short `tools` list; set mode `default` straight after
   the session starts; answer with `allow_once` only. Every write, command and fetch asks; plan mode and worktrees are denied.
   The modes a session offers still come from settings files, so the harness also writes `disableAutoMode` and
-  `disableBypassPermissionsMode` to the per-run directory and refuses a base commit with its own `.claude/` settings or
-  `.mcp.json`. This last addition was not tested together with the rest.
+  `disableBypassPermissionsMode` to the per-run directory. The repository's own `.claude/settings*.json` and `.mcp.json` are
+  left out of the worker's clone and put back by the tree hash; a change to them is always refused. These last additions
+  were not tested with a real worker.
 * **Rationale:** The rest held as one configuration in 3 runs with allow rules, hooks and an MCP server planted everywhere.
 * **Reopen If:** The adapter or Claude Code changes version. Repeat spike 2 then.
 
