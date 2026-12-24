@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Python-Base"
 requires-python = ">=3.14"
 dependencies = [
+    "pydantic>=2.13,<3",
 ]
 
 [project.optional-dependencies]

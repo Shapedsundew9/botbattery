@@ -1,0 +1,581 @@
+"""Everything the harness does with Git and with a worker's files.
+
+The user's repository only ever gets one branch and, for refused work, one ref. Each run has
+two folders below the data folder: `clones/<run-id>/`, which the worker writes and which is
+hostile afterwards, and `judges/<run-id>/`, a bare Git folder that only the harness writes.
+Once the worker has started, no Git command uses the clone's `.git`: the clone only gives files.
+"""
+
+import contextlib
+import io
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import time
+import unicodedata
+import uuid
+from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
+from typing import IO, Any, Self
+
+from tools.harness import hostile
+
+GIT_TIMEOUT = 60  # seconds for one Git call
+MAX_ENTRIES = 100_000  # files and folders in a clone, ignored ones included
+MAX_DEPTH = 64
+MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_IGNORED = 1000  # names returned by `Workspace.ignored_files`
+IDENTITY_NAME = "Botbattery"
+IDENTITY_EMAIL = "botbattery@localhost"
+
+# Git settings of the judge. The worker cannot reach them.
+_JUDGE_CONFIG = {
+    "core.bare": "false",
+    "core.fileMode": "true",
+    "core.autocrlf": "false",
+    "core.fsmonitor": "false",
+    "core.untrackedCache": "false",
+    "core.hooksPath": "/dev/null",
+    "core.excludesFile": "/dev/null",
+    "core.attributesFile": "/dev/null",
+    "core.symlinks": "true",
+    "core.sparseCheckout": "false",
+}
+# $GIT_DIR/info/attributes beats every .gitattributes file, so bytes are taken as they are.
+_ATTRIBUTES = "* -text -eol -ident -filter -working-tree-encoding -export-ignore -export-subst\n"
+# For commands in the user's repository: none of its hooks or maintenance may run.
+_QUIET_REPO = (
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+    "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
+)
+_GITLINK = b"160000"
+_SAVED_MARK = "harness-saved"
+_FULL_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_SAFE_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
+# A line that could pass for a trailer of ours, or that makes Git stop looking for trailers.
+_FORGED_LINE = re.compile(r"\s*(botbattery-[\w-]*\s*:|---)", re.IGNORECASE)
+
+
+class WorkspaceError(Exception):
+    """A Git or file operation of the workspace failed, or the workspace cannot be trusted."""
+
+
+class UnsuitableBase(WorkspaceError):
+    """The base commit holds something the harness does not work with."""
+
+
+class BranchTaken(WorkspaceError):
+    """The ref to create already exists with other content."""
+
+
+class NotSaved(WorkspaceError):
+    """The workspace may hold work that has not been saved."""
+
+
+def git(
+    folder: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    data: bytes | None = None,
+    stdout: IO[bytes] | None = None,
+) -> bytes:
+    """Run Git in ``folder`` and return its output, or write it to ``stdout``.
+
+    Inherited ``GIT_*`` variables are dropped, and the system and user configuration are
+    not read. ``env`` adds variables, ``data`` is the input. Raises WorkspaceError if Git
+    fails or takes longer than ``GIT_TIMEOUT``.
+    """
+    clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    clean |= {
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    }
+    command = " ".join(args)
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(folder), *args],
+            env=clean | (env or {}),
+            input=data or b"",
+            stdout=stdout or subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=GIT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise WorkspaceError(f"git {command} took over {GIT_TIMEOUT} s") from error
+    if done.returncode:
+        message = done.stderr.decode(errors="replace").strip()
+        raise WorkspaceError(f"git {command} failed: {message}")
+    return done.stdout or b""
+
+
+def resolve_base(repo: Path, base: str | None = None) -> str:
+    """Return the full commit ID of ``base`` in ``repo``, of ``HEAD`` if it is None."""
+    name = f"{base or 'HEAD'}^{{commit}}"
+    return git(repo, "rev-parse", "--verify", "--end-of-options", name).decode().strip()
+
+
+class Workspace:
+    """The clone and the judge of one run."""
+
+    def __init__(self, repo: Path, data: Path, run_id: str, base: str) -> None:
+        """Only compute the paths. Use `create` or `reopen`."""
+        if not _SAFE_ID.fullmatch(run_id):
+            raise WorkspaceError(f"not a usable run ID: {run_id!r}")
+        if not _FULL_ID.fullmatch(base):
+            raise WorkspaceError(f"the base must be a full commit ID, not {base!r}")
+        self.repo = Path(repo).resolve()
+        data = Path(data).resolve()
+        self.run_id, self.base = run_id, base
+        self.clone = data / "clones" / run_id
+        self.judge = data / "judges" / run_id
+
+    @classmethod
+    def create(cls, repo: Path, data: Path, run_id: str, base: str) -> Self:
+        """Make the judge and then the clone of ``base``. On failure both are removed.
+
+        Raises UnsuitableBase if the base commit cannot be worked on.
+        """
+        workspace = cls(repo, data, run_id, base)
+        workspace._check_repo()
+        for folder in (workspace.judge, workspace.clone):
+            if os.path.lexists(folder):
+                raise WorkspaceError(f"the folder exists already: {folder}")
+        try:
+            workspace._make_judge()
+            workspace._check_base()
+            workspace._make_clone()
+        except BaseException:
+            for folder in (workspace.clone, workspace.judge):
+                if folder.exists():
+                    shutil.rmtree(folder)
+            raise
+        return workspace
+
+    @classmethod
+    def reopen(cls, repo: Path, data: Path, run_id: str, base: str) -> Self:
+        """Return the workspace that an earlier process created, for recovery."""
+        workspace = cls(repo, data, run_id, base)
+        if not workspace.judge.is_dir():
+            raise WorkspaceError(f"there is no judge folder {workspace.judge}")
+        # Without a clone, `create` stopped early. With the mark, `remove` may have.
+        if workspace.clone.exists() and not (workspace.judge / _SAVED_MARK).exists():
+            found = git(workspace.judge, "--git-dir=.", "rev-parse", "refs/judge/base")
+            if found.decode().strip() != base:
+                raise WorkspaceError(f"the judge of run {run_id} was made for another base")
+        return workspace
+
+    def _check_repo(self) -> None:
+        out = git(self.repo, "rev-parse", "--is-shallow-repository", "--show-object-format")
+        shallow, object_format = out.decode().split()
+        if shallow == "true":
+            raise UnsuitableBase("the repository is shallow: fetch its full history first")
+        if object_format != "sha1":
+            raise UnsuitableBase(f"{object_format} repositories are not supported, only sha1")
+
+    def _make_judge(self) -> None:
+        self.judge.mkdir(parents=True)
+        git(self.judge, "init", "--quiet", "--bare", "--template=")
+        for name, value in _JUDGE_CONFIG.items():
+            git(self.judge, "config", name, value)
+        _write_attributes(self.judge)
+        git(self.judge, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+            str(self.repo), self.base)
+        git(self.judge, "update-ref", "refs/judge/base", self.base)
+
+    def _check_base(self) -> None:
+        listing = git(self.judge, "ls-tree", "-r", "-t", "-z", self.base)
+        for entry in listing.split(b"\0")[:-1]:
+            info, _, raw = entry.partition(b"\t")
+            mode, path = info.split()[0], os.fsdecode(raw)
+            top, _, rest = path.partition("/")
+            folded = top.casefold()
+            second = rest.partition("/")[0].casefold()
+            if mode == _GITLINK:
+                reason = "a submodule"
+            elif folded == ".mcp.json":
+                reason = "an MCP configuration"
+            elif folded == ".claude" and (top != ".claude" or (not rest and mode != b"040000")):
+                reason = "a .claude entry that is not a plain folder of that name"
+            elif folded == ".claude" and second.startswith("settings") and second.endswith(".json"):
+                reason = "Claude settings"
+            else:
+                continue
+            raise UnsuitableBase(f"the base commit holds {reason}: {path!r}")
+
+    def _make_clone(self) -> None:
+        self.clone.mkdir(parents=True)
+        git(self.clone, "init", "--quiet", "--template=", "--initial-branch=work")
+        git(self.clone, "config", "user.name", "Botbattery worker")
+        git(self.clone, "config", "user.email", "worker@localhost")
+        # As in the judge, so that a fresh checkout has exactly the bytes of the base.
+        _write_attributes(self.clone / ".git")
+        git(self.clone, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+            str(self.judge), "refs/judge/base")
+        git(self.clone, "-c", "core.attributesFile=/dev/null",
+            "checkout", "--quiet", "-B", "work", self.base)
+
+    def _check_files(self) -> None:
+        """Fail on anything Git would leave out without an error or wait on, and on excess."""
+        entries = total = 0
+        folders = [(str(self.clone), 0)]
+        try:
+            if not stat.S_ISDIR(os.lstat(self.clone).st_mode):
+                raise WorkspaceError(f"the clone is not a folder: {self.clone}")
+            while folders:
+                folder, depth = folders.pop()
+                with os.scandir(folder) as listing:
+                    for entry in listing:
+                        if depth == 0 and entry.name == ".git":
+                            continue
+                        if entry.name.casefold() == ".git":
+                            raise WorkspaceError(f"nested Git repository: {entry.path!r}")
+                        entries += 1
+                        if entries > MAX_ENTRIES:
+                            raise WorkspaceError(f"more than {MAX_ENTRIES} files and folders")
+                        if depth >= MAX_DEPTH:
+                            raise WorkspaceError(f"folders nested over {MAX_DEPTH} deep")
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(info.st_mode):
+                            folders.append((entry.path, depth + 1))
+                        elif stat.S_ISREG(info.st_mode):
+                            total += info.st_size
+                            if total > MAX_TOTAL_BYTES:
+                                raise WorkspaceError(f"files over {MAX_TOTAL_BYTES} bytes in total")
+                            _check_readable(entry.path)
+                        elif not stat.S_ISLNK(info.st_mode):
+                            raise WorkspaceError(
+                                f"special file (pipe, socket or device): {entry.path!r}"
+                            )
+        except OSError as error:
+            raise WorkspaceError(f"cannot read {error.filename!r}: {error.strerror}") from error
+
+    @contextlib.contextmanager
+    def _index(self) -> Iterator[dict[str, str]]:
+        """Give the environment for a temporary index that holds the base."""
+        with tempfile.TemporaryDirectory(prefix="botbattery-index-") as temp:
+            # An index made from the base has no flags and no file times to trust.
+            env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
+            self._on_files(env, "read-tree", self.base)
+            yield env
+
+    def _on_files(self, env: dict[str, str], *args: str) -> bytes:
+        """Run Git with the judge's settings on the clone's files."""
+        return git(self.clone, f"--git-dir={self.judge}", f"--work-tree={self.clone}",
+                   *args, env=env)
+
+    def tree(self) -> str:
+        """Return the Git tree of everything in the clone that is not ignored.
+
+        Files of the base count even if an ignore rule matches them. The tree and its
+        files are written to the judge. Raises WorkspaceError if the tree could not
+        show everything.
+        """
+        self._check_files()
+        with self._index() as env:
+            self._on_files(env, "add", "-A")
+            tree = self._on_files(env, "write-tree").decode().strip()
+        for mode, _, path in self._entries(tree):
+            if mode == _GITLINK:
+                raise WorkspaceError(f"the tree holds a submodule: {path!r}")
+        return tree
+
+    def _entries(self, tree: str) -> Iterator[tuple[bytes, str, str]]:
+        """Yield mode, object ID and path of every file of a tree."""
+        listing = git(self.judge, "ls-tree", "-r", "-z", "--full-tree", tree)
+        for entry in listing.split(b"\0")[:-1]:
+            info, _, path = entry.partition(b"\t")
+            mode, _, oid = info.split()
+            yield mode, oid.decode(), os.fsdecode(path)
+
+    def changed_files(self, tree: str) -> list[str]:
+        """Return the paths that differ between the base and ``tree``; a rename gives two."""
+        out = git(self.judge, "diff-tree", "-r", "-z", "--no-renames", "--name-only",
+                  self.base, tree)
+        return [os.fsdecode(path) for path in out.split(b"\0")[:-1]]
+
+    def ignored_files(self) -> list[str]:
+        """Return up to ``MAX_IGNORED`` ignored paths; a wholly ignored folder ends in ``/``."""
+        self._check_files()
+        with self._index() as env:
+            out = self._on_files(env, "ls-files", "-z", "--others", "--ignored",
+                                 "--exclude-standard", "--directory")
+        return [os.fsdecode(path) for path in out.split(b"\0")[:-1][:MAX_IGNORED]]
+
+    def export(self, tree: str, out: IO[bytes]) -> None:
+        """Write the files of ``tree``, byte for byte, to ``out`` as a tar stream."""
+        entries = list(self._entries(tree))
+        with tempfile.TemporaryFile() as blobs:
+            wanted = "".join(f"{oid}\n" for _, oid, _ in entries).encode()
+            git(self.judge, "cat-file", "--batch", data=wanted, stdout=blobs)
+            blobs.seek(0)
+            with tarfile.open(
+                fileobj=out, mode="w|", format=tarfile.GNU_FORMAT,
+                encoding="utf-8", errors="surrogateescape",
+            ) as tar:
+                folders: set[str] = set()
+                for mode, oid, path in entries:
+                    header = blobs.readline().split()
+                    if header[:2] != [oid.encode(), b"blob"]:
+                        raise WorkspaceError(f"cannot read the file {path!r} of the tree")
+                    content = blobs.read(int(header[2]))
+                    blobs.read(1)  # the newline after each object
+                    parts = path.split("/")
+                    for end in range(1, len(parts)):
+                        folder = "/".join(parts[:end])
+                        if folder not in folders:
+                            folders.add(folder)
+                            tar.addfile(_tar_info(folder, tarfile.DIRTYPE, 0o755))
+                    if mode == b"120000":
+                        info = _tar_info(path, tarfile.SYMTYPE, 0o777)
+                        info.linkname = os.fsdecode(content)
+                        tar.addfile(info)
+                    else:
+                        permissions = 0o755 if mode == b"100755" else 0o644
+                        info = _tar_info(path, tarfile.REGTYPE, permissions)
+                        info.size = len(content)
+                        tar.addfile(info, io.BytesIO(content))
+
+    def commit_plan(self, tree: str, message: str, run_id: str, task_id: str) -> dict[str, Any]:
+        """Return all fields of the commit of ``tree``, ready to be stored as JSON.
+
+        ``message`` may come from the worker: it cannot add or fake a trailer.
+        """
+        for value in (run_id, task_id):
+            if not _SAFE_ID.fullmatch(value):
+                raise WorkspaceError(f"not a usable ID: {value!r}")
+        text = _clean_message(message) or f"Botbattery task {task_id}"
+        return {
+            "tree": tree,
+            "parent": self.base,
+            "message": f"{text}\n\nBotbattery-Task: {task_id}\nBotbattery-Run: {run_id}\n",
+            "name": IDENTITY_NAME,
+            "email": IDENTITY_EMAIL,
+            "time": int(time.time()),
+        }
+
+    def commit(self, plan: dict[str, Any], branch: str) -> str:
+        """Commit the plan and create ``branch`` in the user's repository. Return the commit.
+
+        Repeating it gives the same commit. Raises BranchTaken, and changes nothing, if
+        the branch exists with something else.
+        """
+        ref = f"refs/heads/{branch}"
+        git(self.repo, "check-ref-format", ref)
+        commit = self._commit_tree(plan)
+        self._publish(commit, ref)
+        return commit
+
+    def _commit_tree(self, plan: dict[str, Any]) -> str:
+        env = {}
+        for role in ("AUTHOR", "COMMITTER"):
+            env[f"GIT_{role}_NAME"] = plan["name"]
+            env[f"GIT_{role}_EMAIL"] = plan["email"]
+            env[f"GIT_{role}_DATE"] = f"@{plan['time']} +0000"
+        out = git(self.judge, "commit-tree", plan["tree"], "-p", plan["parent"], "-F", "-",
+                  env=env, data=plan["message"].encode())
+        return out.decode().strip()
+
+    def _ref_value(self, ref: str) -> str | None:
+        out = git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", ref)
+        for line in os.fsdecode(out).splitlines():
+            name, _, value = line.partition(" ")
+            if name == ref:
+                return value
+        return None
+
+    def _disabled_hooks(self) -> dict[str, str]:
+        """Return the environment that switches off the hooks of the repository's config.
+
+        `core.hooksPath` does not stop these. The settings go in variables, because a
+        `-c` option would cut a hook name at its first `=`.
+        """
+        out = git(self.repo, "config", "--null", "--list", "--name-only")
+        names = set()
+        for key in os.fsdecode(out).split("\0"):
+            section, _, rest = key.partition(".")
+            name, dot, _ = rest.rpartition(".")
+            if section == "hook" and dot:
+                names.add(name)
+        env = {"GIT_CONFIG_COUNT": str(len(names))}
+        for number, name in enumerate(sorted(names)):
+            env[f"GIT_CONFIG_KEY_{number}"] = f"hook.{name}.enabled"
+            env[f"GIT_CONFIG_VALUE_{number}"] = "false"
+        return env
+
+    def _publish(self, commit: str, ref: str) -> None:
+        """Bring ``commit`` into the user's repository and create ``ref`` for it."""
+        existing = self._ref_value(ref)
+        if existing == commit:
+            return
+        if existing is not None:
+            raise BranchTaken(f"{ref} exists already with other content")
+        git(self.judge, "update-ref", "refs/judge/commit", commit)
+        quiet = self._disabled_hooks()
+        git(self.repo, *_QUIET_REPO, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+            "--no-recurse-submodules", "--no-auto-maintenance",
+            str(self.judge), "refs/judge/commit", env=quiet)
+        identity = {"GIT_COMMITTER_NAME": IDENTITY_NAME, "GIT_COMMITTER_EMAIL": IDENTITY_EMAIL}
+        try:
+            # The old value of zeros means: only if the ref does not exist.
+            git(self.repo, *_QUIET_REPO, "update-ref", "--no-deref", ref, commit,
+                "0" * len(commit), env=quiet | identity)
+        except WorkspaceError:
+            existing = self._ref_value(ref)
+            if existing is None:
+                raise
+            if existing != commit:
+                raise BranchTaken(f"{ref} exists already with other content") from None
+
+    def salvage(self) -> str | None:
+        """Save the clone's files under ``refs/harness/rejected/<run-id>`` and return the ref.
+
+        Returns None if they equal the base. The commit takes its time from the base
+        commit, so the same content gives the same commit. Raises WorkspaceError if the
+        files cannot be read completely, BranchTaken if the ref holds other work.
+        """
+        tree = self.tree()
+        if tree == git(self.judge, "rev-parse", f"{self.base}^{{tree}}").decode().strip():
+            return None
+        base_time = git(self.judge, "show", "-s", "--format=%ct", self.base).decode().strip()
+        plan = {
+            "tree": tree,
+            "parent": self.base,
+            "message": f"Botbattery: refused work\n\nBotbattery-Run: {self.run_id}\n",
+            "name": IDENTITY_NAME,
+            "email": IDENTITY_EMAIL,
+            "time": int(base_time),
+        }
+        ref = f"refs/harness/rejected/{self.run_id}"
+        self._publish(self._commit_tree(plan), ref)
+        return ref
+
+    def copy_logs(
+        self, source_parts: Sequence[str], dest: Path, secrets: Iterable[str]
+    ) -> hostile.CopyReport:
+        """Copy the ``.jsonl`` files below ``source_parts`` of the clone into ``dest``."""
+        return hostile.copy_files(self.clone, source_parts, dest, ".jsonl", secrets)
+
+    def mark_saved(self) -> None:
+        """Record on disk that salvage and log copy are done, which allows `remove`."""
+        with open(self.judge / _SAVED_MARK, "wb") as mark:
+            os.fsync(mark.fileno())
+        folder = os.open(self.judge, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+    def remove(self) -> None:
+        """Delete the clone and the judge. Raises NotSaved without `mark_saved`.
+
+        It may be repeated after a crash. No link is followed.
+        """
+        for parent in (self.clone.parent, self.judge.parent):
+            if parent.is_symlink():
+                raise WorkspaceError(f"will not delete through a link: {parent}")
+        saved = os.path.lexists(self.judge / _SAVED_MARK)
+        untouched = os.path.lexists(self.clone) or (
+            self.judge.is_dir() and any(self.judge.iterdir())
+        )
+        if not saved and untouched:
+            raise NotSaved(f"the work of run {self.run_id} has not been marked as saved")
+        try:
+            _delete(self.clone)
+            _delete(self.judge, last=_SAVED_MARK)  # the mark stays until the end
+        except OSError as error:
+            raise WorkspaceError(f"cannot delete {error.filename!r}: {error.strerror}") from error
+
+
+def _write_attributes(git_dir: Path) -> None:
+    (git_dir / "info").mkdir(exist_ok=True)
+    (git_dir / "info" / "attributes").write_text(_ATTRIBUTES)
+
+
+def _check_readable(path: str) -> None:
+    # O_NONBLOCK: if the file has become a pipe, opening it must not wait for a writer.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise WorkspaceError(f"special file (pipe, socket or device): {path!r}")
+    finally:
+        os.close(fd)
+
+
+def _clean_message(message: str) -> str:
+    """Drop control and invisible characters and defuse lines that look like trailers."""
+    text = message.encode("utf-8", "replace").decode().replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(
+        char for char in text
+        if char in "\n\t" or unicodedata.category(char) not in ("Cc", "Cf", "Zl", "Zp")
+    )
+    # A "scissors" line, whatever its comment character, makes Git ignore all below it.
+    text = text.replace("- >8 -", "- > 8 -")
+    lines = (f"> {line}" if _FORGED_LINE.match(line) else line for line in text.split("\n"))
+    return "\n".join(lines).strip()
+
+
+def _tar_info(name: str, kind: bytes, mode: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type, info.mode = kind, mode
+    info.uid = info.gid = 1000
+    info.mtime = 0
+    return info
+
+
+def _open_folder(name: str | Path, parent: int | None = None) -> int:
+    """Open a folder, not a link to one, and give its owner all rights on it."""
+    fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        # Through the descriptor: this works without read permission and cannot hit a link.
+        os.chmod(f"/proc/self/fd/{fd}", 0o700)
+        return os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_DIRECTORY)
+    finally:
+        os.close(fd)
+
+
+def _is_folder(name: str, parent: int) -> bool:
+    return stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+
+
+def _delete(path: Path, last: str | None = None) -> None:
+    """Delete ``path`` and all in it, without following links. ``last`` goes last.
+
+    Deeper folders are first moved up into ``path``, so any depth needs neither
+    recursion nor long paths.
+    """
+    if not os.path.lexists(path):
+        return
+    if not stat.S_ISDIR(os.lstat(path).st_mode):
+        path.unlink()
+        return
+    top = _open_folder(path)
+    try:
+        while names := [name for name in os.listdir(top) if name != last]:
+            for name in names:
+                if not _is_folder(name, top):
+                    os.unlink(name, dir_fd=top)
+                    continue
+                folder = _open_folder(name, top)
+                try:
+                    for child in os.listdir(folder):
+                        if _is_folder(child, folder):
+                            os.close(_open_folder(child, folder))  # moving needs write rights
+                            os.rename(child, f".deleting-{uuid.uuid4().hex}",
+                                      src_dir_fd=folder, dst_dir_fd=top)
+                        else:
+                            os.unlink(child, dir_fd=folder)
+                finally:
+                    os.close(folder)
+                os.rmdir(name, dir_fd=top)
+        if last is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(last, dir_fd=top)
+    finally:
+        os.close(top)
+    path.rmdir()

@@ -1,0 +1,175 @@
+"""The task file, which the user gives, and the contract, which the base commit holds.
+
+A protected pattern is matched against the whole path from the repository root, ignoring
+case: `*` and `?` stay within one path segment and a `**` segment stands for any number of
+segments, so `folder/**` protects what is in a folder and `**/name` a name at any depth.
+"""
+
+import re
+import tomllib
+from collections.abc import Iterable
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Any
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+
+from tools.harness.workspace import WorkspaceError, git
+
+MAX_CONTRACT_BYTES = 64 * 1024
+_NAME = r"[a-z0-9-]{1,40}"
+_ALWAYS_PROTECTED = (".harness", ".harness/**")
+
+
+class ContractError(Exception):
+    """A task or contract file is missing or wrong."""
+
+
+def _no_control_characters(value: str) -> str:
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("control characters are not allowed")
+    return value
+
+
+def _no_nul(value: str) -> str:
+    if "\0" in value:
+        raise ValueError("NUL is not allowed")
+    return value
+
+
+def _pattern(value: str) -> str:
+    segments = value.split("/")
+    if (
+        "\\" in value
+        or any(segment in ("", ".", "..") for segment in segments)
+        or any("**" in segment and segment != "**" for segment in segments)
+    ):
+        raise ValueError(f"bad path pattern {value!r}")
+    return _no_control_characters(value)
+
+
+Name = Annotated[str, Field(pattern=f"^{_NAME}$")]
+EnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+Text = Annotated[str, Field(min_length=1), AfterValidator(_no_nul)]
+Minutes = Annotated[int, Field(ge=1, le=30)]
+Turns = Annotated[int, Field(ge=1, le=60)]
+Tokens = Annotated[int, Field(ge=1)]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+
+class Limits(_Strict):
+    """What one run may use."""
+
+    minutes: Minutes
+    turns: Turns
+    tokens: Tokens
+
+
+class TaskLimits(_Strict):
+    """Limits of a task file, which may only lower those of the contract."""
+
+    minutes: Minutes | None = None
+    turns: Turns | None = None
+    tokens: Tokens | None = None
+
+
+class TaskFile(_Strict):
+    """A task as the user wrote it. ``base`` None means ``HEAD``."""
+
+    id: Name
+    title: Text
+    contract: Name
+    prompt: Text
+    base: Text | None = None
+    limits: TaskLimits = TaskLimits()
+
+
+class Check(_Strict):
+    """One command the harness runs to judge the work."""
+
+    name: Text
+    command: Annotated[list[Annotated[str, AfterValidator(_no_nul)]], Field(min_length=1)]
+    timeout_seconds: Annotated[int, Field(ge=1, le=1800)]
+    env: dict[EnvName, Annotated[str, AfterValidator(_no_control_characters)]] = {}
+
+
+def _unique_names(checks: list[Check]) -> list[Check]:
+    names = [check.name for check in checks]
+    if len(set(names)) != len(names):
+        raise ValueError(f"duplicate check name in {names}")
+    return checks
+
+
+class Contract(_Strict):
+    """The rules of a repository for one kind of task."""
+
+    version: Annotated[int, Field(ge=1, le=1)]
+    limits: Limits
+    checks: Annotated[list[Check], Field(min_length=1), AfterValidator(_unique_names)]
+    protected: list[Annotated[str, AfterValidator(_pattern)]] = []
+
+
+def _parse[Model: _Strict](model: type[Model], data: bytes, source: str) -> Model:
+    try:
+        values: dict[str, Any] = tomllib.loads(data.decode())
+    except (ValueError, RecursionError) as error:  # ValueError also for a huge integer
+        raise ContractError(f"{source}: not valid TOML: {error}") from error
+    try:
+        return model.model_validate(values)
+    except ValidationError as error:
+        problems = "; ".join(
+            f"{'.'.join(map(str, problem['loc']))}: {problem['msg']}"
+            for problem in error.errors()
+        )
+        raise ContractError(f"{source}: {problems}") from error
+
+
+def load_task(path: Path) -> TaskFile:
+    """Read and check a task file."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        raise ContractError(f"cannot read the task file {path}: {error.strerror}") from error
+    return _parse(TaskFile, data, f"task file {path}")
+
+
+def load_contract(git_dir: Path, base: str, name: str) -> Contract:
+    """Read ``.harness/contracts/<name>.toml`` from the commit ``base``, never from files.
+
+    ``git_dir`` is the judge or the user's repository.
+    """
+    if not re.fullmatch(_NAME, name):
+        raise ContractError(f"not a contract name: {name!r}")
+    path = f".harness/contracts/{name}.toml"
+    try:
+        entry = git(git_dir, "ls-tree", "-l", "--full-tree", "--end-of-options", base, "--", path)
+        fields = entry.split(maxsplit=4)
+        if not fields or fields[0] not in (b"100644", b"100755"):
+            raise ContractError(f"the base commit has no contract file {path}")
+        if int(fields[3]) > MAX_CONTRACT_BYTES:
+            raise ContractError(f"{path} is over {MAX_CONTRACT_BYTES} bytes")
+        data = git(git_dir, "cat-file", "blob", fields[2].decode())
+    except WorkspaceError as error:
+        raise ContractError(f"cannot read {path}: {error}") from error
+    return _parse(Contract, data, path)
+
+
+def run_limits(task: TaskFile, contract: Contract) -> Limits:
+    """Return the contract's limits as lowered by the task. A higher value is an error."""
+    values = contract.limits.model_dump()
+    for key, value in task.limits.model_dump(exclude_none=True).items():
+        if value > values[key]:
+            raise ContractError(f"limits.{key}: the task may only lower {values[key]}")
+        values[key] = value
+    return Limits(**values)
+
+
+def protected_changes(contract: Contract, changed_files: Iterable[str]) -> list[str]:
+    """Return the changed files the worker was not allowed to change."""
+    patterns = (*_ALWAYS_PROTECTED, *contract.protected)
+    return [
+        path for path in changed_files
+        if any(PurePosixPath(path).full_match(p, case_sensitive=False) for p in patterns)
+    ]
