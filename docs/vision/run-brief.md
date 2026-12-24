@@ -14,7 +14,8 @@ write application code, read in bulk, or wait on slow commands. Nobody is there 
 ## 2. Hard limits
 
 - Work only on the local branch `m1-m2-run`. Never push, publish, or merge. Never open or change anything on GitHub.
-- Never edit `.shared/` or `.devcontainer/`, and never commit the user's uncommitted `.devcontainer/devcontainer.json`.
+- Never edit `.shared/` or `.devcontainer/`, and never commit a change to either. If the user has edited a file there,
+  leave it as it is.
 - Claude models only. No `agy`, no Gemini.
 - Install only established packages: Python ones declared in `pyproject.toml`, and the ACP adapter pinned in
   `spikes/package.json`. No existing orchestrators.
@@ -39,11 +40,11 @@ write application code, read in bulk, or wait on slow commands. Nobody is there 
 4. **Gate:** run the package's checks and the whole test suite yourself. Read the diff.
 5. **Review:** a fresh `reviewer` agent, given the requirements and the files.
 6. **Repair:** once, by the same implementer if it finished within the last hour (`SendMessage`; load it with `ToolSearch`).
-   Check the repair yourself. A second review is needed only if the first found wrong behaviour, not for missing tests. Otherwise, or if that fails, use a fresh agent
-   one tier up (`model: opus`) with the brief, the diff and the failure. If that fails too, record it and take the next
-   independent package.
+   If it finished longer ago, or its repair fails, use a fresh agent one tier up (`model: opus`) with the brief, the diff and
+   the failure. If that fails too, record it and take the next independent package. Check each repair yourself. A second
+   review is needed only if the first found wrong behaviour, not for missing tests.
 7. **Commit:** add files by name. Then `.venv/bin/python -m tools.commit_check --expect <file> ...` must exit 0, and
-   `git status --short` must still show `.devcontainer/devcontainer.json` as modified.
+   `git status --short` must show nothing except changes that were there before the run started.
 8. **Record:** the quota again (`<WP>-after`), and one line in `run-report.md` with the tokens from
    `.venv/bin/python -m tools.usage_report --since <start>`.
 
