@@ -36,8 +36,11 @@ TOKEN_NAME = "CLAUDE_CODE_OAUTH_TOKEN"
 LINE_LIMIT = 16 * 1024 * 1024
 STOP_TIMEOUT = 5.0  # seconds to wait after each step of stopping the adapter
 METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
 
 Decide = Callable[[dict[str, Any]], bool]
+McpHandler = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 def read_token(path: Path = TOKEN_FILE) -> str:
@@ -111,8 +114,13 @@ class WireTransport:
     """
 
     def __init__(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, log: MessageLog
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        log: MessageLog,
+        mcp: McpHandler | None = None,
     ) -> None:
+        self._mcp = mcp
         self._reader = reader
         self._writer = writer
         self._log = log
@@ -143,6 +151,9 @@ class WireTransport:
                 continue
             if not isinstance(message, dict) or self._is_extension(message):
                 continue
+            if self._mcp and message.get("method") == "mcp/message" and "id" in message:
+                await self._serve_mcp(message)
+                continue
             if self._is_unsupported(message):
                 await self._refuse(message)
                 continue
@@ -166,6 +177,29 @@ class WireTransport:
             and "method" in message
             and message["method"] != "session/request_permission"
         )
+
+    async def _serve_mcp(self, request: dict[str, Any]) -> None:
+        """Answer one MCP-over-ACP request with what the handler returns.
+
+        The request comes from the worker's side. Malformed params, or a handler
+        that fails, get a JSON-RPC error, and the session goes on.
+        """
+        answer: dict[str, Any] = {"jsonrpc": "2.0", "id": request["id"]}
+        params = request.get("params")
+        inner = params.get("params") if isinstance(params, dict) else None
+        arguments = inner.get("arguments") if isinstance(inner, dict) else None
+        if not (
+            isinstance(params, dict)
+            and isinstance(inner, dict | None)
+            and isinstance(arguments, dict | None)
+        ):
+            answer["error"] = {"code": INVALID_PARAMS, "message": "Invalid params"}
+        else:
+            try:
+                answer["result"] = self._mcp(params)
+            except Exception:  # whatever the handler does, the session goes on
+                answer["error"] = {"code": INTERNAL_ERROR, "message": "Internal error"}
+        await self.send(answer)
 
     async def _refuse(self, request: dict[str, Any]) -> None:
         error = {"code": METHOD_NOT_FOUND, "message": "Method not found"}
@@ -303,13 +337,16 @@ async def open_session(
     session_cwd: str | None = None,
     mode: str | None = "default",
     client: PermissionClient | None = None,
+    mcp_over_acp: McpHandler | None = None,
 ) -> AsyncIterator[Session]:
     """Start the adapter, open one session in ``workspace`` and yield it.
 
     The session is put in permission mode ``default``, so that tool calls
     which need permission reach ``decide``. A ``mode`` of None leaves the mode
     the session started in. ``client`` replaces the permission client, and
-    ``decide`` is then not used.
+    ``decide`` is then not used. ``mcp_over_acp`` serves the ``mcp/message``
+    requests for MCP servers of type ``acp``; it gets their params and returns
+    ``{"result": ...}`` or ``{"error": ...}``.
 
     ``command`` replaces how the adapter is started. ``meta_options`` are
     merged into ``_meta.claudeCode.options``. Adapter stderr goes to
@@ -334,7 +371,7 @@ async def open_session(
             errors = asyncio.create_task(
                 _copy_stderr(process.stderr, log_path.with_suffix(".stderr.log"), log)
             )
-            transport = WireTransport(process.stdout, process.stdin, log)
+            transport = WireTransport(process.stdout, process.stdin, log, mcp_over_acp)
             client = client or PermissionClient(decide)
             connection = ClientSideConnection(client, transport)
             try:
