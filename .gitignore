@@ -212,3 +212,6 @@ __marimo__/
 
 scratchpad/
 .codegraph/
+
+# Botbattery run data: quota log, transcripts, database
+.botbattery/

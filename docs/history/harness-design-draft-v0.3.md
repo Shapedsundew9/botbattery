@@ -1,5 +1,7 @@
 # AI Software Development Harness — Architecture & Design Document
 
+> **Superseded.** Kept as history only. The current design is in [docs/vision/](../vision/). Do not implement from this file.
+
 **Status:** Draft v0.3  
 **Execution Model:** Sequential-First (`max_workers = 1`), Parallel-Ready  
 **Primary Use Case:** Individual developer orchestrating heterogeneous LLM CLIs, local models, and deterministic Python workers across standard and scientific software repositories.
@@ -26,7 +28,7 @@ Modern multi-agent coding setups frequently fail due to long-lived stateful runt
 Because API quota limits—not wall-clock concurrency—are the primary constraint for a solo developer, Phase 1 enforces **strictly sequential execution** while preserving the abstractions needed for future parallelism.
 
 | Capability | Phase 1 (Sequential MVP) | Deferred (Phase 2+) |
-|---|---|---|
+| --- | --- | --- |
 | **Concurrency** | `max_workers = 1` (strictly sequential) | `max_workers = N` with path-glob scope locking and merge gating |
 | **Workspace Isolation** | 1 managed `git worktree` cell with shared package caches | Multi-cell worktree pool (`N` concurrent branches) |
 | **Worker Adapters** | Shared `AcpWorkerAdapter` covering **Antigravity CLI (`agy acp`)** & **Claude Code (`claude-agent-acp`)** + direct `MechanicalPythonAdapter` | Codex CLI (`codex-acp`), GitHub Copilot CLI (`copilot --acp`), local Ollama (`opencode acp` / Pydantic AI ACP) |
@@ -218,7 +220,7 @@ WorkerAdapter (Protocol)
 ### 5.2 Core Subsystems & Responsibilities
 
 | Protocol Interface | Primary Methods | Key Invariants |
-|---|---|---|
+| --- | --- | --- |
 | **`BoardStore`** | `claim_next_task()`, `post_message()`, `get_thread()`, `get_handoff()`, `park_for_quota()`, `transition_task()` | Atomic claiming via `FOR UPDATE SKIP LOCKED`; immutable append-only message log. |
 | **`TelemetryStore`** | `record_run()`, `record_trace_events()`, `record_provenance()`, `embed_reasoning_chunks()`, `list_cache_cliffs()`, `search_reasoning()` | Lossless `JSONB` raw vendor logs; `pgvector` embeddings restricted strictly to reasoning, decisions, and handoffs (never raw compiler/test `stdout`). |
 | **`ContractRegistry`** | `get_contract()`, `render_prompt_instructions()`, `validate_handoff()` | Loads versioned project contracts from `.harness/contracts/`; runs JSON Schema + pluggable Python `EvidenceChecker`s. |
@@ -240,7 +242,7 @@ WorkerAdapter (Protocol)
 ## 6. Technologies & Tooling Stack
 
 | Layer | Selected Technology | Rationale |
-|---|---|---|
+| --- | --- | --- |
 | **Core Language & Typing** | Python 3.12+ & Pydantic v2 | Native ecosystem for scientific tooling, strict `extra="forbid"` validation, and zero-friction mechanical workers. |
 | **Agent Transport** | `agent-client-protocol` (Official Python SDK) | Standardized stdio JSON-RPC client with Pydantic models and `asyncio` transport; covers Antigravity (`agy acp`), Claude Code, Codex, Copilot, and local ACP runners. |
 | **Database & Search** | PostgreSQL 18 + `JSONB` + `pgvector` + `psycopg 3` | Single self-hosted engine covering relational telemetry, lossless document archive, full-text log search (`tsvector`), semantic reasoning search, and real-time `LISTEN/NOTIFY`. |
@@ -268,7 +270,7 @@ The items below are ranked from **least defined (highest priority to elaborate)*
 
 ### Priority 2 — Partially Defined (Elaborate Before v1 Freeze)
 
-4. **Thrash Detection & Cache-Cliff Heuristics**
+1. **Thrash Detection & Cache-Cliff Heuristics**
    * *What's undefined:* Concrete quantitative thresholds for file-churn loops, command-retry storms, and high reasoning-to-progress ratios, plus how `harness run-check` wraps slow commands to record receipts and offload long runs to mechanical workers.
 2. **Worktree Dependency Cache Sharing & Cleanup Policy**
    * *What's undefined:* Standardized per-repo setup hooks for sharing immutable caches (`uv`, `pip`, `pnpm`, compiled build artifacts) inside a worktree without polluting `git status` or inflating `git write-tree` hashes.
@@ -277,7 +279,7 @@ The items below are ranked from **least defined (highest priority to elaborate)*
 
 ### Priority 3 — Well-Defined / Deferred to Post-MVP
 
-7. **Reusable Marimo Analysis Notebooks & `harness watch` UX**
+1. **Reusable Marimo Analysis Notebooks & `harness watch` UX**
    * *What's undefined:* Standard `.py` Marimo notebook templates for nested run/turn drill-down, cache-cliff timelines, and cross-model replay comparisons, plus the terminal layout for `harness watch`. Deferred until real Postgres telemetry exists to explore.
 2. **Parallel Execution, Scope Locking & Merge Gating**
    * *What's undefined:* Path-glob conflict resolution rules, multi-cell worktree pooling, and automated rebase/merge coordinator workers. Explicitly deferred until sequential v1 is battle-tested.

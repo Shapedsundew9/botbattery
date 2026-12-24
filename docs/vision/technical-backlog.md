@@ -1,0 +1,48 @@
+# Botbattery: Technical Backlog
+
+Component-level work. Each item names the milestone that needs it. Items move to a phase plan when that phase is
+planned, and shrink to one line when done.
+
+| ID | Item | Needed by | State |
+| :--- | :--- | :--- | :--- |
+| TB-1 | Quota guard: read plan limits, decide pause or continue, sleep outside the model | M0 | In progress |
+| TB-2 | Usage report: tokens, cache reads and writes, and model per worker from Claude's logs | M0 | In progress |
+| TB-3 | Tree hash through a temporary Git index, so unstaged and new files count | M1 | Open |
+| TB-4 | ACP client wrapper: start, prompt, permission replies, cancel, close | M1 | Open |
+| TB-5 | MCP server with `submit`, injected into the worker's session | M1 | Open |
+| TB-6 | Worker environment allowlist, so no secret is inherited by default | M1 | Open |
+| TB-7 | Workspace isolation beyond a worktree: container or sandbox | M1 | Open |
+| TB-8 | SQLite schema for tasks, runs, receipts and events; JSONL files for transcripts | M2 | Open |
+| TB-9 | Contract format, loaded from the base commit | M2 | Open |
+| TB-10 | Crash recovery: reconcile database, workspace and processes at start-up | M2 | Open |
+| TB-11 | Cancellation, timeouts and spend limits per run | M2 | Open |
+| TB-12 | Harness-run checks, with output returned as a short summary | M2 | Open |
+| TB-13 | Quota parking inside the scheduler | M3 | Open |
+| TB-14 | Handoff rendering: one role's accepted payload into the next role's brief | M3 | Open |
+| TB-15 | Human approval points in the task state machine | M3 | Open |
+| TB-16 | Dependency caches shared into workspaces without dirtying the tree hash | M3 | Open |
+| TB-17 | Thrash and cache-loss rules, set from recorded runs | M4 | Deferred |
+| TB-18 | Read-only notebooks over the flight recorder | M4 | Deferred |
+
+## Notes
+
+### TB-3: tree hash
+
+The draft used `git write-tree` on the normal index, which misses unstaged edits and new files. Copy the index to a
+temporary file, set `GIT_INDEX_FILE` to it, run `git add -A`, then `git write-tree`. The real index is untouched.
+Ignored files are not covered, so a check must not depend on them.
+
+### TB-6: environment
+
+This container exposes about 20 credentials to every child process, `GITHUB_TOKEN` among them. A worker should start
+from an empty environment plus a named allowlist. Removing variables one by one would miss the next one added.
+
+### TB-9: contracts
+
+Contracts, checks and the commands that run them are read from the task's base commit. A worker that edits them in its
+workspace changes a proposed file, not the rules it is judged by.
+
+### TB-12: slow commands
+
+Agents should not wait on slow commands: the prompt cache expires while they do. The harness runs them and returns the
+exit code, the counts and the first failures.
