@@ -1,0 +1,12 @@
+# Run Report: M1, then M2
+
+Status: in progress. Started 24 December 2026, 18:01 UTC, on branch `m1-m2-run`.
+
+## 1. Work packages
+
+Cost is API-equivalent at list price, including the orchestrator. Quota is what was left of the five-hour window and of the week, before
+and after the package.
+
+| Package | Result | Review and repair | Requests | Tokens in (cache share) | Tokens out | Cost | Quota 5 h | Quota week |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
+| WP-1.1 | Spike 1 **PASS** | Clean-up tests were too weak; repaired once | 42 | 2.97 M (93%) | 66 k | $2.00 | 98% → 87% | 42% → 41% |

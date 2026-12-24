@@ -215,3 +215,6 @@ scratchpad/
 
 # Botbattery run data: quota log, transcripts, database
 .botbattery/
+
+# Node packages for the spikes
+node_modules/
