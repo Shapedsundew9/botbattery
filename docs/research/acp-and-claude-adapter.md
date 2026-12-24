@@ -78,6 +78,11 @@ Versions (as of this date):
 - #1843: macOS binary is ad-hoc signed and not notarized. <https://github.com/agentclientprotocol/claude-agent-acp/issues/1843>
 - #1869: AskUserQuestion "Other" field loses its question. <https://github.com/agentclientprotocol/claude-agent-acp/issues/1869>
 
+## Orchestrator's note
+
+Checked against the npm registry on 2026-12-24: 0.120.0 is not published there, so M1 pins **0.119.2**. Line numbers above are
+from the 0.120.0 source and may differ slightly. PyPI confirms the Python SDK 1.1.0, which requires Pydantic 2.7 or later.
+
 ## Not verified
 
 - Stdio and http shapes of `mcpServers` entries.
