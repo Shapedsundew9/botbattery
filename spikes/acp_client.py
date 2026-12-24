@@ -301,11 +301,15 @@ async def open_session(
     extra_env: Mapping[str, str | None] | None = None,
     token: str | None = None,
     session_cwd: str | None = None,
+    mode: str | None = "default",
+    client: PermissionClient | None = None,
 ) -> AsyncIterator[Session]:
     """Start the adapter, open one session in ``workspace`` and yield it.
 
     The session is put in permission mode ``default``, so that tool calls
-    which need permission reach ``decide``.
+    which need permission reach ``decide``. A ``mode`` of None leaves the mode
+    the session started in. ``client`` replaces the permission client, and
+    ``decide`` is then not used.
 
     ``command`` replaces how the adapter is started. ``meta_options`` are
     merged into ``_meta.claudeCode.options``. Adapter stderr goes to
@@ -331,7 +335,7 @@ async def open_session(
                 _copy_stderr(process.stderr, log_path.with_suffix(".stderr.log"), log)
             )
             transport = WireTransport(process.stdout, process.stdin, log)
-            client = PermissionClient(decide)
+            client = client or PermissionClient(decide)
             connection = ClientSideConnection(client, transport)
             try:
                 async with asyncio.timeout(60):
@@ -343,9 +347,10 @@ async def open_session(
                         claudeCode={"options": options},
                     )
                     # The adapter may start in "auto", which never asks the client.
-                    await connection.set_session_mode(
-                        session_id=response.session_id, mode_id="default"
-                    )
+                    if mode is not None:
+                        await connection.set_session_mode(
+                            session_id=response.session_id, mode_id=mode
+                        )
                 client.session_id = response.session_id
                 yield Session(connection, transport, response.session_id, process.pid)
             finally:

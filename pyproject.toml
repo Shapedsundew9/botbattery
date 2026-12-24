@@ -14,7 +14,7 @@ dependencies = [
 dev = [
     "pytest",
 ]
-spikes = ["agent-client-protocol==1.1.0"]
+spikes = ["agent-client-protocol==1.1.0", "mcp==2.4.1"]
 
 [project.scripts]
 protoproject = "cli:main"
