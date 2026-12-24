@@ -1,0 +1,14 @@
+# Phase 2 Decision Record: Walking Skeleton
+
+Choices the orchestrator made during the unattended M2 run. All can be reversed.
+
+| ID | Decision | Why | Undo |
+| :--- | :--- | :--- | :--- |
+| DEC-2.1 | The harness lives in `src/tools/harness/`, with a new command `botbattery` next to `protoproject` | Repository rule for package code; renaming is only to be proposed | Move the folder |
+| DEC-2.2 | Checks run in a container without network, token or mount | They run code that the worker wrote, and the harness sits next to the Docker socket and the user's credentials | `CheckRunner` in the harness |
+| DEC-2.3 | Accepted work lands on its own branch, `botbattery/<task>`, and is never merged by the harness | INV-10: the harness leaves the user's branches alone | A setting later |
+| DEC-2.4 | The commit is made from recorded fields with a fixed time, so repeating it gives the same commit ID | A kill while committing cannot make a second commit | — |
+| DEC-2.5 | The single-harness lock is a file lock next to the database, not a row in it | The kernel drops it when the process is killed, so no stale lock is left | `Store` |
+| DEC-2.6 | A run gets one repair prompt in total, for a missing or stale receipt or a failing check | The scope allows one repair | Contract setting later |
+| DEC-2.7 | After three interrupted runs a task waits for a human | Otherwise a task that crashes the harness repeats for ever | Constant in the engine |
+| DEC-2.8 | A real Claude worker starts only if the user's configuration accepts the token risk by name | Q-5 is the user's decision, and D-11 | Remove the setting |
