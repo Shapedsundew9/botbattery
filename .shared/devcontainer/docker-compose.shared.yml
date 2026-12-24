@@ -2,6 +2,8 @@ services:
   app:
     environment:
       GITHUB_TOKEN: ${COPILOT_GITHUB_TOKEN:-}
+      GIT_USER_NAME: ${GIT_USER_NAME:-}
+      GIT_USER_EMAIL: ${GIT_USER_EMAIL:-}
       GEMINI_API_KEY_SS: ${GEMINI_API_KEY_SS:-}
       GEMINI_API_KEY_AM: ${GEMINI_API_KEY_AM:-}
       GEMINI_API_KEY_JB: ${GEMINI_API_KEY_JB:-}
