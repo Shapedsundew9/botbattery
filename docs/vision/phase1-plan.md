@@ -1,6 +1,6 @@
 # Phase 1 Execution Plan: Spikes
 
-Status: draft for approval, 24 December 2026.
+Status: approved by the user, 24 December 2026.
 
 ## 1. Executive Summary & Deliverables Mapping
 

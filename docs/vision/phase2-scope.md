@@ -1,6 +1,6 @@
 # Phase 2 (M2) Scope and Limits: Walking Skeleton
 
-Status: draft for approval, 24 December 2026. Approving this replaces approval of a detailed M2 plan. The orchestrator writes
+Status: approved by the user, 24 December 2026. Approving this replaces approval of a detailed M2 plan. The orchestrator writes
 `phase2-plan.md` from it after M1 and carries on only if section 3 allows.
 
 ## 1. Goal and gate

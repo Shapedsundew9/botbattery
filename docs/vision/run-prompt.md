@@ -1,11 +1,12 @@
 # Launching the Unattended Run
 
-Status: draft for approval, 24 December 2026. The run does M1, then M2 if the spikes allow it. The rules are in
+Status: approved by the user, 24 December 2026. The run does M1, then M2 if the spikes allow it. The rules are in
 [run-brief.md](run-brief.md).
 
 ## 1. Before you start (about 5 minutes)
 
-1. **Approve** the [M1 plan](phase1-plan.md), the [M2 scope](phase2-scope.md) and the [run brief](run-brief.md).
+1. **Approval** of the [M1 plan](phase1-plan.md), the [M2 scope](phase2-scope.md) and the [run brief](run-brief.md): given on
+   24 December 2026.
 2. **Create the worker token.** Run the first command, sign in, and copy the token it shows. The second command waits for you
    to paste it and does not show it:
 

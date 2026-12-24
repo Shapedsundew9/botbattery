@@ -17,7 +17,7 @@ Choices the orchestrator made during M0, beyond the approved [plan](plan.md). Al
 | DEC-0.10 | Haiku workers compact at 100,000 tokens | Two of the first four researchers went over, where the price is five times higher | `.claude/agents/` |
 | DEC-0.11 | The Claude adapter is pinned to 0.119.2 | 0.120.0 has a GitHub release but is not on npm | `spikes/package.json` in M1 |
 | DEC-0.12 | Worker containers use a separate `claude setup-token` token | **User decision**, 24 December 2026 | Delete the token file |
-| DEC-0.13 | The same token also serves M1's spike workers that run outside a container | They need a clean settings directory, which hides the normal login. This goes slightly beyond DEC-0.12, so it needs the user's agreement | `phase1-plan.md` §1 |
+| DEC-0.13 | The same token also serves M1's spike workers that run outside a container | They need a clean settings directory, which hides the normal login. **User decision**, 24 December 2026 | `phase1-plan.md` §1 |
 | DEC-0.14 | The launcher gives each run its own session ID, and `--resume` reopens that one | `--continue` would open whichever session was used last | Launcher |
 
 The names `Python-Base` and `protoproject`, and the template README, are left as they are. Renaming is a proposal for the user.

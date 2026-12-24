@@ -1,6 +1,6 @@
 # Run Brief: M1, then M2
 
-Status: draft for approval, 24 December 2026. This is the standing instruction for the unattended session. Read it first, and
+Status: approved by the user, 24 December 2026. This is the standing instruction for the unattended session. Read it first, and
 again after every pause or context compaction.
 
 ## 1. Mission
