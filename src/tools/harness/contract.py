@@ -52,7 +52,7 @@ EnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 Text = Annotated[str, Field(min_length=1), AfterValidator(_no_nul)]
 Minutes = Annotated[int, Field(ge=1, le=30)]
 Turns = Annotated[int, Field(ge=1, le=60)]
-Tokens = Annotated[int, Field(ge=1)]
+Tokens = Annotated[int, Field(ge=1, le=10**12)]
 
 
 class _Strict(BaseModel):

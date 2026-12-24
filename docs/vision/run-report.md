@@ -15,7 +15,7 @@ and after the package.
 | WP-1.4 | Spike 5 **FAIL**: the worker's shell can read its own token; everything outside the container was refused | Log copy could be led outside the clone; repaired once. Robustness limits left and listed | 57 | 5.60 M (95%) | 104 k | $2.94 | 36% → 30% | 34% → 34% |
 | WP-1.5 | Design responses D-7 to D-11, M2 decision | Fact-checked by a fresh reviewer; 11 corrections made | 10 | 1.22 M (93%) | 21 k | $0.89 | 30% → 29% | 34% → 34% |
 | WP-2.1 | Store and recorder done | Approved at first review; missing tests and small guards added | 23 | 2.72 M (95%) | 74 k | $1.97 | 29% → 25% | 34% → 33% |
-| WP-2.2 | Workspace and contract built; second review still to do | No way through the trust boundary found; lost trailers and hooks defined in Git configuration repaired once | 25 | 3.00 M (94%) | 93 k | $2.13 | 25% → 20% | 33% → 32% |
+| WP-2.2 | Workspace and contract done | No way through the trust boundary found; lost trailers and hooks defined in Git configuration repaired once. Second review: repairs hold; one unbounded integer closed | 46 | 4.10 M (93%) | 122 k | $3.31 | 25% → 20%, then 100% → 96% | 33% → 32% |
 
 ## 2. Gates
 

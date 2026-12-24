@@ -12,3 +12,5 @@ Choices the orchestrator made during the unattended M2 run. All can be reversed.
 | DEC-2.6 | A run gets one repair prompt in total, for a missing or stale receipt or a failing check | The scope allows one repair | Contract setting later |
 | DEC-2.7 | After three interrupted runs a task waits for a human | Otherwise a task that crashes the harness repeats for ever | Constant in the engine |
 | DEC-2.8 | A real Claude worker starts only if the user's configuration accepts the token risk by name | Q-5 is the user's decision, and D-11 | Remove the setting |
+| DEC-2.9 | The worker adapter is a plain synchronous client without the ACP SDK | We use six methods, and the spike already had to handle most messages before the SDK saw them; one loop makes limits and cancelling simple, and it saves a dependency | Put the SDK behind the `Worker` interface |
+| DEC-2.10 | When the harness is killed in `checking` and the checks then fail, the run counts as interrupted and the task starts again | The session is gone, so the one repair cannot be given in the same session (D-10); a fresh run is fairer than a refusal | `recover` in the engine |

@@ -111,6 +111,16 @@ class ContractTests(Base):
         with self.assertRaisesRegex(ContractError, "TOML"):
             self.task(TASK + f"[limits]\ntokens = {huge}\n")
 
+    def test_huge_hexadecimal_integer(self):
+        # Hexadecimal has no digit limit in Python, so the model must bound it.
+        huge = "0x" + "f" * 5000
+        with self.assertRaisesRegex(ContractError, "tokens"):
+            self.contract(CONTRACT.replace("tokens = 1000", f"tokens = {huge}"))
+        with self.assertRaisesRegex(ContractError, "tokens"):
+            self.task(TASK + f"[limits]\ntokens = {huge}\n")
+        with self.assertRaisesRegex(ContractError, "minutes"):
+            self.task(TASK + f"[limits]\nminutes = {huge}\n")
+
     def test_longest_timeout_is_allowed(self):
         self.contract(CONTRACT.replace("timeout_seconds = 60", "timeout_seconds = 1800"))
 
