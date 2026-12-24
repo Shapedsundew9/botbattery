@@ -104,6 +104,8 @@
 		"GEMINI_API_KEY_SS": "${localEnv:GEMINI_API_KEY_SS}",
 		"GEMINI_API_KEY_AM": "${localEnv:GEMINI_API_KEY_AM}",
 		"GEMINI_API_KEY_JB": "${localEnv:GEMINI_API_KEY_JB}",
-		"GROQ_API_KEY": "${localEnv:GROQ_API_KEY}"
+		"GROQ_API_KEY": "${localEnv:GROQ_API_KEY}",
+		"GIT_USER_NAME": "${localEnv:GIT_USER_NAME}",
+		"GIT_USER_EMAIL": "${localEnv:GIT_USER_EMAIL}"
 	}
 }
