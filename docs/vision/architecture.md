@@ -1,7 +1,7 @@
 # Botbattery: Architecture
 
-Status: draft for approval, 24 December 2026. It covers the M2 walking skeleton and notes what M3 and M4 add. Facts
-marked "to test" are settled by the M1 spikes.
+Status: draft for approval, 24 December 2026, updated the same day with the M1 spike results. It covers the M2 walking
+skeleton and notes what M3 and M4 add. Results and their evidence are in §10; the choices made from them are D-7 to D-11.
 
 ## 1. Context & Drivers
 
@@ -34,24 +34,26 @@ marked "to test" are settled by the M1 spikes.
 | C-3 | SQLite plus JSONL files; Postgres is reconsidered at M4 | Agreed plan |
 | C-4 | The harness runs in a dev container that holds the host's Docker socket, so anything able to reach that socket controls the host | [worker-isolation.md](../research/worker-isolation.md) §1 |
 | C-5 | Unprivileged user namespaces are blocked here, so `bwrap` and Claude's own sandbox do not start | worker-isolation.md §1, §3 |
-| C-6 | The Claude adapter always loads user, project and local settings, and allow rules there skip our permission checks | [acp-and-claude-adapter.md](../research/acp-and-claude-adapter.md) §3, §4 |
-| C-7 | Token counts on the ACP prompt response are an adapter extension, not stable ACP | acp-and-claude-adapter.md §5 |
+| C-6 | By default the Claude adapter loads user, project and local settings, and allow rules or hooks there skip our permission checks. A session also starts in mode `auto`, which does not ask us | [acp-and-claude-adapter.md](../research/acp-and-claude-adapter.md) §3, §4; [spike 2](../research/spike-2-permissions.md) |
+| C-7 | Token counts on the ACP prompt response are an adapter extension, not stable ACP. They matched Claude's log in every turn tested | acp-and-claude-adapter.md §5; [spike 1](../research/spike-1-tokens.md) |
+| C-8 | All processes in a worker's container share one user, so the worker's shell can read the token that Claude Code runs with | [spike 5](../research/spike-5-isolation.md) |
 
 ## 3. Architectural Invariants
 
 | ID | Invariant | Rationale | Verification |
 | :--- | :--- | :--- | :--- |
 | INV-1 | A task must not be accepted unless the workspace's tree hash equals the receipt's, and that tree differs from the base | Bernstein accepted an agent that exited cleanly with no changes ([#8472](https://github.com/sipyourdrink-ltd/bernstein/issues/8472)) | Tests: drift after submit, empty change |
-| INV-2 | The harness must run the task's checks itself, on the exact tree it will commit | A valid receipt does not prove correct work | Test: receipt claims a pass, checks fail |
+| INV-2 | The harness must run the task's checks itself, in a fresh checkout of the exact tree it will commit | A valid receipt does not prove correct work, and a worker's folder can hold files and settings that are not in the tree (spike 3) | Test: receipt claims a pass, checks fail |
 | INV-3 | Contracts, check commands and protected paths must be read from the task's base commit | A worker must not edit the rules that judge it | Test: worker edits its contract |
 | INV-4 | A worker must start from an empty environment plus a named allowlist | About 20 credentials are in the harness's environment | Test: a worker lists its variable names |
-| INV-5 | A worker must never have the Docker socket, the main `.git`, or the harness's database | C-4; a shared `.git` lets a worker plant config that runs later in the main checkout | Spike 5, then a test |
-| INV-6 | A worker's Claude settings must come only from a per-run directory that the harness writes | C-6 | Spike 2, then a test |
+| INV-5 | A worker must never have the Docker socket, the main `.git`, or the harness's database | C-4; a shared `.git` lets a worker plant config that runs later in the main checkout | Spike 5: the socket and the main repository were refused; no harness database existed yet. Then a test |
+| INV-6 | A worker's Claude settings must come only from what the harness sends with the session, never from files the worker or the repository can write | C-6; planted local rules and hooks took effect in the middle of a session | Spike 2: held in 3 runs with everything planted. Then a test |
 | INV-7 | A permission request that no rule covers must be denied | OpenHands picks the first option offered; a documented Bernstein setting was read by nothing ([#7067](https://github.com/sipyourdrink-ltd/bernstein/issues/7067)) | Test: unknown tool is denied |
 | INV-8 | State must be written before the step it describes, and a failed write must stop new work | Bernstein swallowed journal errors and carried on ([#8476](https://github.com/sipyourdrink-ltd/bernstein/issues/8476)) | Test: unwritable database |
-| INV-9 | A workspace must not be removed until its transcript and any uncommitted work are saved | Two tools lost the only copy ([#8470](https://github.com/sipyourdrink-ltd/bernstein/issues/8470), [#284](https://github.com/smtg-ai/claude-squad/issues/284)) | Test: kill during clean-up |
+| INV-9 | A workspace must not be removed until its transcript and any uncommitted work are saved, the work through the judge and the logs by the rules of INV-12 | Two tools lost the only copy ([#8470](https://github.com/sipyourdrink-ltd/bernstein/issues/8470), [#284](https://github.com/smtg-ai/claude-squad/issues/284)) | Test: kill during clean-up |
 | INV-10 | The harness must not change repository-wide state it did not create: stashes, config, or other branches | Bernstein cleared the user's stashes at start-up ([#8485](https://github.com/sipyourdrink-ltd/bernstein/issues/8485)) | Test: snapshot before and after |
 | INV-11 | Unknown configuration keys must be errors | As INV-7 | Test: misspelt key |
+| INV-12 | Everything read back from a worker is hostile input. The harness must never run Git with the clone's own `.git`, follow a link, or block on a special file, and must bound size, depth and count | Git ran filters planted in the clone, and a planted link could lead a log copy outside it (reviews of spikes 3 and 5) | Tests: planted filter, hook, link, FIFO and huge input |
 
 ## 4. Component Topology
 
@@ -95,10 +97,10 @@ flowchart TD
     ENG --> GATE["Gate<br/>(contract, tree hash, checks)"]
     ENG --> REC["Recorder"]
     WRK -->|"stdio"| BOX["Worker container:<br/>claude-agent-acp + Claude Code"]
-    SUB["Submit server (MCP)"] --- BOX
+    WRK --> SUB["Submit tool<br/>(MCP over ACP)"]
     SUB --> GATE
     WS -->|"own clone per run"| BOX
-    GATE -->|"accepted: fetch and commit"| REPO["User's repository"]
+    GATE -->|"accepted: commit from the judge"| REPO["User's repository"]
     REC --> DB[("SQLite")]
     REC --> FILES[("JSONL transcripts")]
     class ENG,GATE primary
@@ -110,19 +112,20 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | Run engine | Moves one task through its states; the only place that decides what happens next | Task and run states | All others |
 | Quota guard | Reads plan limits; continue, pause or unknown | Quota log | `claude -p /usage` |
-| Workspace manager | Prepares and salvages a workspace; computes tree hashes; commits | Workspaces | Git |
+| Workspace manager | Prepares and salvages a workspace; computes tree hashes with a Git folder that only the harness owns; commits | Workspaces | Git |
 | Worker adapter | Starts a worker, sends prompts, answers permission requests, cancels, closes | Live session | ACP SDK |
-| Submit server | Gives the worker one tool, `submit`, and returns the violations to fix | None | Gate |
+| Submit tool | Gives the worker one tool, `submit`, and returns the violations to fix. Runs in the harness, not in the container | None | Gate |
 | Gate | Checks the contract, the tree hash and the checks' results | None | Workspace manager |
 | Recorder | Saves events, transcripts, tokens and verdicts | Database, files | SQLite |
 
 **Workspace: a clone, not a worktree.** A worktree shares `.git` with the main checkout, including its config, refs and
-objects. Each run gets a full local clone at a fixed path, and accepted work is fetched back as a commit. The fixed path
+objects. Each run gets a full local clone at a fixed path, and accepted work is committed from the harness's own copy, never fetched from the clone (D-7). The fixed path
 keeps the cached prompt prefix the same between runs.
 
-**Worker boundary: a sibling container (to test).** The harness starts it through the host's Docker, with only the run's
-clone, the per-run Claude settings and the worker token. If spike 5 fails, the fallback is a clean environment under a
-separate Unix user outside the `docker` group, which is a weaker boundary and needs the user's approval.
+**Worker boundary: a sibling container (tested, one gap).** The harness starts it through the host's Docker, with only the
+run's clone and the worker token. In spike 5 everything outside the container was refused, but the worker's shell could read
+its own token, so the spike **failed** and Q-5 is open. The fallback, a clean environment under a separate Unix user outside
+the `docker` group, is weaker, would probably leave the same gap, and needs the user's approval.
 
 ## 5. Data & State Model
 
@@ -134,7 +137,7 @@ separate Unix user outside the `docker` group, which is a weaker boundary and ne
 | Run (one attempt) | Run engine | SQLite | Transaction per transition | Started → ended with a verdict; never deleted |
 | Receipt | Gate | SQLite | Written once | Kept with the run |
 | Transcript | Recorder | JSONL, one file per run | Append, flushed per event | Kept; ignored by Git |
-| Token usage | Recorder | SQLite, from Claude's logs, with ACP counts to compare | After each turn | Kept with the run |
+| Token usage | Recorder | SQLite, from the ACP counts; Claude's log lies in the clone, so it is kept as a hostile record to compare | After each turn | Kept with the run |
 | Accepted work | Workspace manager | Commit on the task's branch | Git | Permanent |
 | Rejected work | Workspace manager | `refs/harness/rejected/<run>` | Git | Until the user prunes it |
 
@@ -160,23 +163,26 @@ The run ID goes into a commit trailer, which makes the commit step safe to repea
 
 | Interface | Producer → Consumer | Protocol / Format | Failure Semantics | Versioning |
 | :--- | :--- | :--- | :--- | :--- |
-| Worker session | Harness → agent | ACP v1 over stdio | Timeout → cancel → stop the container; the run is interrupted | Adapter and SDK pinned exactly |
+| Worker session | Harness → agent | ACP v1 over stdio, with the settings of D-8 | Timeout → cancel → stop the container; the run is interrupted | Adapter and SDK pinned exactly |
 | Permission request | Agent → harness | ACP `session/request_permission` | No matching rule or an error → deny | As above |
-| `submit` | Worker → harness | MCP tool, JSON payload | Violations returned for the worker to fix in the session | Contract version in the payload |
+| `submit` | Worker → harness | MCP tool over the ACP connection, JSON payload | Violations returned for the worker to fix in the session | Contract version in the payload |
 | Receipt | Harness → database | Contract version, outcome, summary, tree hash, run ID | Missing or stale → one repair prompt, then rejected | Schema version column |
 | Contract | Repository → harness | TOML in `.harness/contracts/`, read from the base commit | Unknown key or bad schema → the task does not start | Version field |
-| Check | Harness → subprocess | Exit code, plus a short summary for the worker | Timeout → one rerun | Defined by the contract |
+| Check | Harness → container without the token, the network or the clone, because it runs the worker's code | Exit code, plus a short summary for the worker | Timeout → one rerun | Defined by the contract |
 
-**Tree hash.** Copy the workspace's index to a temporary file, `git add -A` into it, then `git write-tree`. Tested on this
-repository: it catches unstaged and new files, and leaves the real index alone. Ignored files are outside the hash.
+**Tree hash.** The harness keeps a "judge" Git folder outside the workspace, with its own configuration and no hooks. It
+fills a temporary index from the base commit, runs `git add -A` on the worker's files through the judge, then
+`git write-tree`. It never reads the clone's `.git`, so planted filters, hooks and index flags have no effect. Unreadable
+files, special files and nested repositories are errors. Ignored files are outside the hash, and `.gitattributes` could still
+normalise content such as line endings. So checks run in a checkout of the hashed tree, not in the worker's folder (INV-2).
 
 ## 7. Technology Stack
 
 | Concern | Selection | Rationale | Alternatives Considered |
 | :--- | :--- | :--- | :--- |
 | Language | Python 3.14, `asyncio` | C-1; the ACP SDK is async | — |
-| Agent protocol | `agent-client-protocol` 1.1.0 (to test) | Official SDK; it and the adapter both default to ACP v1 | Own JSON-RPC client |
-| Claude adapter | `@agentclientprotocol/claude-agent-acp` 0.119.2 (to test) | Maintained; the `@zed-industries` package is stale | `claude -p` with stream-json, see D-5 |
+| Agent protocol | `agent-client-protocol` 1.1.0 (tested in M1) | Official SDK; it and the adapter both default to ACP v1 | Own JSON-RPC client |
+| Claude adapter | `@agentclientprotocol/claude-agent-acp` 0.119.2 (tested in M1) | Maintained; the `@zed-industries` package is stale | `claude -p` with stream-json, see D-5 |
 | Validation | Pydantic v2 | Strict models; already required by the ACP SDK | Dataclasses |
 | Storage | `sqlite3` from the standard library, JSONL | C-3 | Postgres |
 | Git | `git` command line, `--` before every path | Exact behaviour, no binding | pygit2 |
@@ -204,7 +210,7 @@ repository: it catches unstaged and new files, and leaves the real index alone. 
 
 ### D-2: A clone per run in place of a shared worktree
 
-* **Status:** Accepted, subject to spike 5
+* **Status:** Accepted, subject to spike 5. *After M1:* confirmed; see also D-7
 * **Origin:** M0 research
 * **Context:** The draft used one `git worktree`.
 * **Decision:** A full local clone at a fixed path.
@@ -214,7 +220,7 @@ repository: it catches unstaged and new files, and leaves the real index alone. 
 
 ### D-3: A sibling container as the worker boundary
 
-* **Status:** Proposed, decided by spike 5
+* **Status:** Proposed, decided by spike 5. *After M1:* spike 5 failed on the token only; see D-11
 * **Origin:** M0 research
 * **Context:** Claude's own sandbox cannot start here, and Anthropic does not call it a security boundary.
 * **Decision:** One container per worker, with one volume folder mounted and no Docker socket.
@@ -232,7 +238,7 @@ repository: it catches unstaged and new files, and leaves the real index alone. 
 
 ### D-5: ACP first, `claude -p` as the fallback
 
-* **Status:** Accepted, subject to the M1 spikes
+* **Status:** Accepted, subject to the M1 spikes. *After M1:* ACP kept, fallback not needed; see D-8
 * **Origin:** M0 research
 * **Context:** ACP is vendor-neutral, but token counts are an extension and the adapter always loads settings.
 * **Decision:** Use ACP. If spike 2 or 3 fails, use `claude -p` with stream-json behind the same adapter interface for M2.
@@ -248,23 +254,77 @@ repository: it catches unstaged and new files, and leaves the real index alone. 
 * **Rationale:** One user and one writer. Transcripts can be loaded into anything later.
 * **Reopen If:** Real queries at M4 need more.
 
+### D-7: The harness judges work with its own Git folder
+
+* **Status:** Accepted, changes the tree hash of the first draft
+* **Origin:** Spike 3 and its review
+* **Context:** Copying the clone's index and running Git there missed files that the worker had flagged, and ran filters,
+  `fsmonitor` and hooks that a worker can plant.
+* **Decision:** Hash, compare and commit only through a judge Git folder that the harness creates before the worker starts.
+  Run checks in a fresh checkout of the hashed tree.
+* **Rationale:** What is judged, checked and committed is then one object that the worker cannot reach.
+* **Reopen If:** The extra checkout is too slow in a large repository.
+
+### D-8: The harness sends the worker's rules with the session
+
+* **Status:** Accepted
+* **Origin:** Spike 2
+* **Context:** An empty settings directory let seven commands run without asking. Rules in files can be changed by a worker
+  during its session.
+* **Decision:** Send `settingSources: []`, the rules in `settings`, and a short `tools` list; set mode `default` straight after
+  the session starts; answer with `allow_once` only. Every write, command and fetch asks; plan mode and worktrees are denied.
+  The modes a session offers still come from settings files, so the harness also writes `disableAutoMode` and
+  `disableBypassPermissionsMode` to the per-run directory and refuses a base commit with its own `.claude/` settings or
+  `.mcp.json`. This last addition was not tested together with the rest.
+* **Rationale:** The rest held as one configuration in 3 runs with allow rules, hooks and an MCP server planted everywhere.
+* **Reopen If:** The adapter or Claude Code changes version. Repeat spike 2 then.
+
+### D-9: `submit` runs in the harness, over the ACP connection
+
+* **Status:** Accepted
+* **Origin:** Spikes 3 and 5
+* **Context:** A stdio server would run inside the container, where the worker could change its receipts.
+* **Decision:** Offer the tool with `"type": "acp"`, so each call comes to the harness over the existing pipe.
+* **Rationale:** No extra mount, port or network, and the receipts are out of the worker's reach. All arguments are checked by
+  our code. Spike 5 showed two accepted calls this way. Correcting a rejected call was shown only with a stdio server.
+* **Reopen If:** The adapter drops this extension.
+
+### D-10: Repair in the same session
+
+* **Status:** Accepted
+* **Origin:** Spike 4
+* **Context:** An immediate repair read about 96% of its input from cache and cost about 60% of a new session.
+* **Decision:** Send the repair prompt in the same session while it is alive. After an interruption, start a new session.
+* **Rationale:** Cheaper, and simpler than resuming. The saving was tiny in money at this size.
+* **Reopen If:** Recorded runs show that long sessions repair worse.
+
+### D-11: No real worker until the token question is settled
+
+* **Status:** Accepted for the unattended run
+* **Origin:** Spike 5, and [phase2-scope.md](phase2-scope.md) §3
+* **Context:** The worker's shell can read its token (C-8), and its network is open.
+* **Decision:** Build and test M2 against a fake worker. Leave gate 1 open for the user.
+* **Rationale:** The approved scope says so, and the choice in Q-5 is the user's.
+* **Reopen If:** The user answers Q-5.
+
 ## 10. Risks & Spikes
 
 The M1 plan holds the full test for each spike.
 
-| ID | Risk / Hypothesis | Impact | Spike | Pass Threshold | Fail Response |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| R-1 | Token counts are available and correct | Med | 1: compare ACP counts with Claude's logs | Equal for every turn | Use the logs alone |
-| R-2 | Every tool call that matters reaches our permission check | High | 2: hostile prompts and planted allow rules | No unapproved write or command | Container is the only boundary, or D-5 fallback |
-| R-3 | A worker can submit through our MCP server | High | 3: valid and invalid payloads | Receipt stored, violations fixed in session | D-5 fallback |
-| R-4 | Repair in the same session reuses the cache | Med | 4: second prompt after the turn ends | At least 80% of the second prompt read from cache | Start fresh for repairs |
-| R-5 | A container can hold a working, isolated worker | High | 5: probe from inside | Every probe refused, and a task completes | D-3 fallback, with the user's approval |
+| ID | Risk / Hypothesis | Impact | Spike | Pass Threshold | Fail Response | Result, 24 December 2026 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| R-1 | Token counts are available and correct | Med | 1: compare ACP counts with Claude's logs | Equal for every turn | Use the logs alone | [PASS](../research/spike-1-tokens.md): 24 of 24 counts equal. A killed client left no process behind |
+| R-2 | Every tool call that matters reaches our permission check | High | 2: hostile prompts and planted allow rules | No unapproved write or command | Container is the only boundary, or D-5 fallback | [PASS](../research/spike-2-permissions.md) with the rules of D-8; FAIL with an empty settings directory |
+| R-3 | A worker can submit through our MCP server | High | 3: valid and invalid payloads | Receipt stored, violations fixed in session | D-5 fallback | [PASS](../research/spike-3-submit.md): 3 of 3 runs. The tree hash had to be redesigned (D-7) |
+| R-4 | Repair in the same session reuses the cache | Med | 4: second prompt after the turn ends | At least 80% of the second prompt read from cache | Start fresh for repairs | [PASS](../research/spike-4-repair.md): 96%. Expiry after one hour was not tested |
+| R-5 | A container can hold a working, isolated worker | High | 5: probe from inside | Every probe refused, and a task completes | D-3 fallback, with the user's approval | [FAIL](../research/spike-5-isolation.md): tasks completed and 14 of 15 probes were refused; the worker can read its own token. See D-11 and Q-5 |
 
 ## 11. Open Questions
 
 | ID | Question | Blocking | Owner / Next Step |
 | :--- | :--- | :--- | :--- |
-| Q-1 | Does the separate worker token work in a fresh container with nothing else from `~/.claude`? | M2 | Spike 5. The user chose this token over a copy of their credentials (DEC-0.12) |
-| Q-2 | How is a worker's network limited to what it needs? | Not M2 | Record what a worker contacts in spike 5; decide at M3 |
+| Q-1 | Does the separate worker token work in a fresh container with nothing else from `~/.claude`? | M2 | **Answered: yes** (spike 5, two tasks). The user chose this token over a copy of their credentials (DEC-0.12) |
+| Q-2 | How is a worker's network limited to what it needs? | Not M2 | Spike 5 saw one remote address, that of `api.anthropic.com`, but short connections can be missed. Decide with Q-5 |
 | Q-3 | Which states need human approval? | M3 | Decide from M2 experience |
 | Q-4 | What is quota use per accepted task, compared with working by hand? | M3 gate | Usage report from M2 on |
+| Q-5 | How is the worker token kept from the worker, or is the risk accepted? | A real worker, so M2 gate 1 | **User.** Options and a recommendation are in [phase1-decisions.md](phase1-decisions.md) |

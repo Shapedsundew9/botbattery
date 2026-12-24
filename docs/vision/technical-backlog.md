@@ -7,11 +7,11 @@ planned, and shrink to one line when done.
 | :--- | :--- | :--- | :--- |
 | TB-1 | Quota guard: read plan limits, decide pause or continue, sleep outside the model | M0 | Done: `tools.quota_guard` |
 | TB-2 | Usage report: tokens, cache reads and writes, and model per worker from Claude's logs | M0 | Done: `tools.usage_report` |
-| TB-3 | Tree hash through a temporary Git index, so unstaged and new files count | M1 | Open |
-| TB-4 | ACP client wrapper: start, prompt, permission replies, cancel, close | M1 | Open |
-| TB-5 | MCP server with `submit`, injected into the worker's session | M1 | Open |
-| TB-6 | Worker environment allowlist, so no secret is inherited by default | M1 | Open |
-| TB-7 | Workspace isolation beyond a worktree: container or sandbox | M1 | Open |
+| TB-3 | Tree hash through a temporary Git index, so unstaged and new files count | M1 | Spiked: `spikes/tree_hash.py`; redesigned, see D-7. Real code in M2 |
+| TB-4 | ACP client wrapper: start, prompt, permission replies, cancel, close | M1 | Spiked: `spikes/acp_client.py`. Real code in M2 |
+| TB-5 | MCP server with `submit`, injected into the worker's session | M1 | Spiked; runs in the harness over ACP, see D-9. Real code in M2 |
+| TB-6 | Worker environment allowlist, so no secret is inherited by default | M1 | Spiked: `build_env` in `spikes/acp_client.py`. Real code in M2 |
+| TB-7 | Workspace isolation beyond a worktree: container or sandbox | M1 | Spiked: container works, token gap open (Q-5) |
 | TB-8 | SQLite schema for tasks, runs, receipts and events; JSONL files for transcripts | M2 | Open |
 | TB-9 | Contract format, loaded from the base commit | M2 | Open |
 | TB-10 | Crash recovery: reconcile database, workspace and processes at start-up | M2 | Open |
@@ -23,14 +23,17 @@ planned, and shrink to one line when done.
 | TB-16 | Dependency caches shared into workspaces without dirtying the tree hash | M3 | Open |
 | TB-17 | Thrash and cache-loss rules, set from recorded runs | M4 | Deferred |
 | TB-18 | Read-only notebooks over the flight recorder | M4 | Deferred |
+| TB-19 | Keep the worker token out of the worker's reach, and limit its network | Before a real worker | Open, waits for Q-5 |
+| TB-20 | Repeat spike 2 as an automatic check when the adapter or Claude Code changes version | M3 | Open |
 
 ## Notes
 
 ### TB-3: tree hash
 
-The draft used `git write-tree` on the normal index, which misses unstaged edits and new files. Copy the index to a
-temporary file, set `GIT_INDEX_FILE` to it, run `git add -A`, then `git write-tree`. The real index is untouched.
-Ignored files are not covered, so a check must not depend on them.
+The draft used `git write-tree` on the normal index, which misses unstaged edits and new files. The next idea, a copy of the
+clone's index, missed files that the worker had flagged and ran commands planted in the clone's `.git`. The hash now goes
+through a Git folder that only the harness owns (architecture.md §6, D-7). Ignored files are not covered, so a check must not
+depend on them.
 
 ### TB-6: environment
 

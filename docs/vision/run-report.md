@@ -13,3 +13,19 @@ and after the package.
 | WP-1.2 | Spike 2 **PASS** with harness-written rules; an empty settings directory fails | `decide` could be led to configuration through links; repaired once, second review, three small edits | 74 | 6.65 M (94%) | 131 k | $3.40 | 87% → 58% | 41% → 37% |
 | WP-1.3 | Spikes 3 and 4 **PASS** | The first tree hash ran commands planted by a worker; rewritten, then a hang and a cut receipt fixed by a worker one tier up | 53 | 4.37 M (94%) | 101 k | $2.84 | 58% → 36% | 37% → 34% |
 | WP-1.4 | Spike 5 **FAIL**: the worker's shell can read its own token; everything outside the container was refused | Log copy could be led outside the clone; repaired once. Robustness limits left and listed | 57 | 5.60 M (95%) | 104 k | $2.94 | 36% → 30% | 34% → 34% |
+| WP-1.5 | Design responses D-7 to D-11, M2 decision | Fact-checked by a fresh reviewer; 11 corrections made | 10 | 1.22 M (93%) | 21 k | $0.89 | 30% → 29% | 34% → 34% |
+
+## 2. Gates
+
+### M1: met
+
+Every spike has a result against its fixed threshold, and each has a design response in [architecture.md](architecture.md) §9 and
+§10. Spike 5 failed, so M2 is built against a fake worker only ([phase1-decisions.md](phase1-decisions.md)).
+
+| Command from phase1-plan.md §4.2 | Output, 24 December 2026, 20:27 UTC |
+| :--- | :--- |
+| `.venv/bin/python -m unittest discover -s tests` | `Ran 216 tests in 16.790s`, `OK` |
+| `grep -HE '^\*\*Result:\*\* (PASS\|FAIL\|BLOCKED)' docs/research/spike-[1-5]-*.md` | Five lines: spikes 1 to 4 PASS, spike 5 FAIL |
+| `docker ps --all --filter label=botbattery.spike=1 --format '{{.Names}}'` | Empty |
+| `grep -n 'to test' docs/vision/architecture.md` | Empty |
+| `grep -n 'not tested (blocked)' docs/vision/architecture.md` | Empty, and no spike is BLOCKED |
