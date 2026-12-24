@@ -15,6 +15,7 @@ answering. **Result: passed.**
 | Guard applies to subagents | Yes: it refused one of the reviewer's commands |
 | One work package: build, gate, review, one repair, commit | Commit `6b3f751`, `tools.commit_check`, 25 tests |
 | Simulated quota pause | Woke 3 seconds after the guard finished, exit code 0 |
+| 70-minute simulated pause, 15:21 to 16:31 UTC | Seven paused readings, 10 minutes apart; woke 3 seconds after the eighth, exit code 0 |
 | Quota used | 3% of the five-hour window for the package |
 
 ## What it changed
@@ -37,7 +38,7 @@ Without the pinned workers and clean launcher, a worker started at about 27,000 
 
 ## Not shown
 
-- A pause longer than 3 minutes. A 70-minute test was started afterwards; its result is added below when it ends.
+- A pause longer than 70 minutes. A real one can last up to five hours, or days for the weekly limit.
 - A real usage limit reached in the middle of a turn.
 
 Resume was tested separately: a session was started through the launcher, killed, and reopened with `--resume`. It still knew
