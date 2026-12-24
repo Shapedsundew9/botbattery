@@ -11,3 +11,4 @@ and after the package.
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
 | WP-1.1 | Spike 1 **PASS** | Clean-up tests were too weak; repaired once | 42 | 2.97 M (93%) | 66 k | $2.00 | 98% → 87% | 42% → 41% |
 | WP-1.2 | Spike 2 **PASS** with harness-written rules; an empty settings directory fails | `decide` could be led to configuration through links; repaired once, second review, three small edits | 74 | 6.65 M (94%) | 131 k | $3.40 | 87% → 58% | 41% → 37% |
+| WP-1.3 | Spikes 3 and 4 **PASS** | The first tree hash ran commands planted by a worker; rewritten, then a hang and a cut receipt fixed by a worker one tier up | 53 | 4.37 M (94%) | 101 k | $2.84 | 58% → 36% | 37% → 34% |
