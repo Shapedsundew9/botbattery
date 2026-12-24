@@ -43,7 +43,8 @@ write application code, read in bulk, or wait on slow commands. Nobody is there 
    If it finished longer ago, or its repair fails, use a fresh agent one tier up (`model: opus`) with the brief, the diff and
    the failure. If that fails too, record it and take the next independent package. Check each repair yourself. A second
    review is needed only if the first found wrong behaviour, not for missing tests.
-7. **Commit:** add files by name. Then `.venv/bin/python -m tools.commit_check --expect <file> ...` must exit 0, and
+7. **Commit:** add files by name. Then `.venv/bin/python -m tools.commit_check --expect <file>` must exit 0, with
+   `--expect` repeated for each file, and
    `git status --short` must show nothing except changes that were there before the run started.
 8. **Record:** the quota again (`<WP>-after`), and one line in `run-report.md` with the tokens from
    `.venv/bin/python -m tools.usage_report --since <start>`.
