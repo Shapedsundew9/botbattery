@@ -1,0 +1,722 @@
+"""SQLite state of the harness: tasks, runs, events, receipts, commit plans and usage.
+
+Every change is one transaction and is on disk when the call returns. A task changes state
+only through `Store.transition`, which also opens and closes its run, so a crash can never
+leave a final task with an open run or a working task without one.
+"""
+
+import contextlib
+import fcntl
+import json
+import os
+import secrets
+import sqlite3
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Self
+
+
+class State(StrEnum):
+    """State of a task."""
+
+    READY = "ready"
+    PREPARING = "preparing"
+    WORKING = "working"
+    CHECKING = "checking"
+    COMMITTING = "committing"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    WAITING_HUMAN = "waiting_human"
+    WAITING_QUOTA = "waiting_quota"  # reserved: no transition leads to it
+
+
+class Verdict(StrEnum):
+    """How a run ended."""
+
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    INTERRUPTED = "interrupted"
+    CANCELLED = "cancelled"
+
+
+TRANSITIONS: dict[State, frozenset[State]] = {
+    State.READY: frozenset({State.PREPARING, State.CANCELLED, State.WAITING_HUMAN}),
+    State.PREPARING: frozenset(
+        {State.WORKING, State.READY, State.REJECTED, State.CANCELLED}
+    ),
+    State.WORKING: frozenset(
+        {State.CHECKING, State.READY, State.REJECTED, State.CANCELLED}
+    ),
+    State.CHECKING: frozenset(
+        {
+            State.COMMITTING,
+            State.WORKING,  # the one repair of a run
+            State.READY,
+            State.REJECTED,
+            State.CANCELLED,
+        }
+    ),
+    State.COMMITTING: frozenset({State.ACCEPTED, State.REJECTED}),
+    State.WAITING_HUMAN: frozenset({State.READY, State.CANCELLED}),
+}
+FINAL_STATES = frozenset({State.ACCEPTED, State.REJECTED, State.CANCELLED})
+
+# The state a task moves to when its run ends with a verdict, and the reverse.
+_STATE_AFTER = {
+    Verdict.ACCEPTED: State.ACCEPTED,
+    Verdict.REJECTED: State.REJECTED,
+    Verdict.INTERRUPTED: State.READY,
+    Verdict.CANCELLED: State.CANCELLED,
+}
+_VERDICT_OF = {state: verdict for verdict, state in _STATE_AFTER.items()}
+
+_APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
+_SCHEMA_VERSION = 1
+_BUSY_SECONDS = 5.0
+_CANCEL_BUSY_SECONDS = 2.0
+_HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
+
+_SCHEMA = (
+    """CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        base_commit TEXT NOT NULL,
+        contract TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        limits TEXT NOT NULL,
+        state TEXT NOT NULL,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE runs (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (id),
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        verdict TEXT,
+        reason TEXT,
+        repair_used INTEGER NOT NULL DEFAULT 0,
+        turns INTEGER NOT NULL DEFAULT 0
+    )""",
+    "CREATE UNIQUE INDEX one_open_run ON runs (task_id) WHERE ended_at IS NULL",
+    """CREATE TRIGGER runs_are_kept BEFORE DELETE ON runs
+        BEGIN SELECT RAISE(ABORT, 'runs are never deleted'); END""",
+    """CREATE TABLE events (
+        id INTEGER PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (id),
+        run_id TEXT REFERENCES runs (id),
+        time TEXT NOT NULL,
+        from_state TEXT NOT NULL,
+        to_state TEXT NOT NULL,
+        reason TEXT NOT NULL
+    )""",
+    """CREATE TABLE receipts (
+        id INTEGER PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs (id),
+        time TEXT NOT NULL,
+        tree TEXT NOT NULL,
+        base TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        files TEXT NOT NULL,
+        contract_version TEXT NOT NULL
+    )""",
+    """CREATE TRIGGER receipts_are_fixed BEFORE UPDATE ON receipts
+        BEGIN SELECT RAISE(ABORT, 'receipts are never changed'); END""",
+    """CREATE TRIGGER receipts_are_kept BEFORE DELETE ON receipts
+        BEGIN SELECT RAISE(ABORT, 'receipts are never deleted'); END""",
+    """CREATE TABLE commit_plans (
+        run_id TEXT PRIMARY KEY REFERENCES runs (id),
+        fields TEXT NOT NULL
+    )""",
+    """CREATE TABLE usage (
+        id INTEGER PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs (id),
+        turn INTEGER NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL,
+        cache_write INTEGER NOT NULL,
+        model TEXT NOT NULL
+    )""",
+    f"PRAGMA application_id = {_APPLICATION_ID}",
+    f"PRAGMA user_version = {_SCHEMA_VERSION}",
+)
+
+
+class StoreError(Exception):
+    """The database could not be opened, read or written."""
+
+
+class HarnessRunning(StoreError):
+    """Another harness process holds the lock."""
+
+
+class UnknownTask(StoreError):
+    """There is no task with this ID."""
+
+
+class UnknownRun(StoreError):
+    """There is no run with this ID."""
+
+
+class TaskConflict(StoreError):
+    """A task with this ID exists with other content."""
+
+
+class WrongState(StoreError):
+    """The task or run is not in the state the caller expected."""
+
+
+class BadTransition(StoreError):
+    """This change of state is not allowed."""
+
+
+@dataclass(frozen=True)
+class Task:
+    """A task as stored."""
+
+    id: str
+    title: str
+    base_commit: str
+    contract: str
+    prompt: str
+    branch: str
+    limits: dict[str, Any]
+    state: State
+    created_at: str
+
+
+@dataclass(frozen=True)
+class Run:
+    """One attempt at a task. It is open while `ended_at` is None."""
+
+    id: str
+    task_id: str
+    started_at: str
+    ended_at: str | None
+    verdict: Verdict | None
+    reason: str | None
+    repair_used: bool
+    turns: int
+
+
+@dataclass(frozen=True)
+class Event:
+    """One change of state of a task."""
+
+    time: str
+    run_id: str | None
+    from_state: State
+    to_state: State
+    reason: str
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """What one submission of a run held."""
+
+    run_id: str
+    time: str
+    tree: str
+    base: str
+    outcome: str
+    summary: str
+    files: list[str]
+    contract_version: str
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Token totals of a run."""
+
+    input_tokens: int
+    output_tokens: int
+    cache_read: int
+    cache_write: int
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _storable(text: str) -> str:
+    """Escape lone surrogates, which SQLite cannot hold; worker text may have them."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+@contextlib.contextmanager
+def _database_errors() -> Iterator[None]:
+    try:
+        yield
+    except (sqlite3.Error, OverflowError, UnicodeError) as error:
+        raise StoreError(f"database error: {error}") from error
+
+
+@contextlib.contextmanager
+def _transaction(db: sqlite3.Connection) -> Iterator[None]:
+    """Run the block as one write transaction: all of it is committed, or nothing."""
+    with _database_errors():
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            db.execute("COMMIT")
+        finally:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+
+
+def _connect(path: Path, mode: str, timeout: float = _BUSY_SECONDS) -> sqlite3.Connection:
+    """Open the database file with an SQLite URI mode: ro, rw or rwc."""
+    with _database_errors():
+        db = sqlite3.connect(
+            f"{path.as_uri()}?mode={mode}",
+            uri=True,
+            timeout=timeout,
+            isolation_level=None,  # transactions are begun explicitly
+        )
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def _has_schema(db: sqlite3.Connection, path: Path) -> bool:
+    """Return True for our database, False for a blank one; refuse anything else."""
+    with _database_errors():
+        application = db.execute("PRAGMA application_id").fetchone()[0]
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        objects = db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
+    if application == _APPLICATION_ID:
+        if version != _SCHEMA_VERSION:
+            age = "newer" if version > _SCHEMA_VERSION else "older"
+            raise StoreError(
+                f"{path} has schema version {version}, {age} than the supported"
+                f" version {_SCHEMA_VERSION}"
+            )
+        return True
+    if application == 0 and version == 0 and objects == 0:
+        return False
+    raise StoreError(f"{path} is not a harness database; it was left unchanged")
+
+
+def _open_existing(
+    path: Path, mode: str, timeout: float = _BUSY_SECONDS
+) -> sqlite3.Connection:
+    db = _connect(path, mode, timeout)
+    try:
+        if not _has_schema(db, path):
+            raise StoreError(f"{path} holds no harness database yet")
+    except StoreError:
+        db.close()
+        raise
+    return db
+
+
+def _lock(path: Path) -> int:
+    """Take the single-harness lock and return its file descriptor.
+
+    The kernel drops the lock when the process dies. `os.open` makes the descriptor
+    close-on-exec, so programs started by the harness do not keep it.
+    """
+    try:
+        descriptor = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as error:
+        raise StoreError(f"cannot open the lock file of {path}: {error}") from error
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        os.close(descriptor)
+        raise HarnessRunning(f"another harness is using {path}") from error
+    except OSError as error:
+        os.close(descriptor)
+        raise StoreError(f"cannot lock {path}: {error}") from error
+    return descriptor
+
+
+def request_cancel(path: Path | str, task_id: str) -> bool:
+    """Ask the harness to cancel a task; works from another process while it runs.
+
+    Return False if the task is already final, so there is nothing to cancel.
+    """
+    path = Path(path).resolve()
+    db = _open_existing(path, "rw", _CANCEL_BUSY_SECONDS)
+    try:
+        with _transaction(db):
+            row = db.execute(
+                "SELECT state FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                raise UnknownTask(f"no task {task_id!r}")
+            if row["state"] in FINAL_STATES:
+                return False
+            db.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = ?", (task_id,))
+        return True
+    finally:
+        db.close()
+
+
+class Store:
+    """The harness database. Use `open` or `open_readonly`, then `close`."""
+
+    def __init__(self, db: sqlite3.Connection, lock: int | None) -> None:
+        self._db = db
+        self._lock_descriptor = lock
+
+    @classmethod
+    def open(cls, path: Path | str) -> Self:
+        """Open for the harness: take the lock and create the database if needed."""
+        path = Path(path).resolve()
+        lock = _lock(path)
+        try:
+            # Look at an existing file read-only first, so a foreign one is not changed.
+            size = path.stat().st_size if path.exists() else 0
+            if 0 < size < _HEADER_BYTES:
+                raise StoreError(
+                    f"{path} is not a harness database; it was left unchanged"
+                )
+            if size:
+                probe = _connect(path, "ro")
+                try:
+                    _has_schema(probe, path)
+                finally:
+                    probe.close()
+            db = _connect(path, "rwc")
+            try:
+                with _database_errors():
+                    # WAL lets `status` read while the harness writes, without either
+                    # blocking the other. FULL syncs the log on every commit.
+                    db.execute("PRAGMA journal_mode = WAL")
+                    db.execute("PRAGMA synchronous = FULL")
+                    db.execute("PRAGMA foreign_keys = ON")
+                with _transaction(db):
+                    if not _has_schema(db, path):
+                        for statement in _SCHEMA:
+                            db.execute(statement)
+            except BaseException:
+                db.close()
+                raise
+        except BaseException:
+            os.close(lock)
+            raise
+        return cls(db, lock)
+
+    @classmethod
+    def open_readonly(cls, path: Path | str) -> Self:
+        """Open to read only: no lock, and it works while a harness runs."""
+        return cls(_open_existing(Path(path).resolve(), "ro"), None)
+
+    def close(self) -> None:
+        """Close the database and release the lock. Safe to call twice."""
+        with _database_errors():
+            self._db.close()
+        if self._lock_descriptor is not None:
+            # Unlock explicitly: a child forked without exec shares the descriptor and
+            # would keep the lock. What remains: if the harness dies without `close`,
+            # such a child holds the lock until it ends, and a `close` in the child
+            # releases the lock of the harness.
+            fcntl.flock(self._lock_descriptor, fcntl.LOCK_UN)
+            os.close(self._lock_descriptor)
+            self._lock_descriptor = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def _rows(self, query: str, *values: object) -> list[sqlite3.Row]:
+        with _database_errors():
+            return self._db.execute(query, values).fetchall()
+
+    def _write(self, query: str, *values: object) -> None:
+        with _transaction(self._db):
+            self._db.execute(query, values)
+
+    def add_task(
+        self,
+        task_id: str,
+        *,
+        title: str,
+        base_commit: str,
+        contract: str,
+        prompt: str,
+        branch: str,
+        limits: dict[str, Any],
+    ) -> Task:
+        """Add a task in state ready.
+
+        The same ID with the same content returns the existing task; other content
+        raises `TaskConflict`.
+        """
+        content = (
+            title,
+            base_commit,
+            contract,
+            prompt,
+            branch,
+            json.dumps(limits, sort_keys=True),
+        )
+        with _transaction(self._db):
+            row = self._db.execute(
+                "SELECT title, base_commit, contract, prompt, branch, limits"
+                " FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                self._db.execute(
+                    "INSERT INTO tasks (id, title, base_commit, contract, prompt,"
+                    " branch, limits, state, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (task_id, *content, State.READY, _now()),
+                )
+            elif tuple(row) != content:
+                raise TaskConflict(f"task {task_id!r} exists with other content")
+        return self.task(task_id)
+
+    def task(self, task_id: str) -> Task:
+        """Return one task."""
+        rows = self._rows("SELECT * FROM tasks WHERE id = ?", task_id)
+        if not rows:
+            raise UnknownTask(f"no task {task_id!r}")
+        return self._to_task(rows[0])
+
+    def tasks(self) -> list[Task]:
+        """Return all tasks, oldest first."""
+        return [self._to_task(row) for row in self._rows("SELECT * FROM tasks ORDER BY rowid")]
+
+    @staticmethod
+    def _to_task(row: sqlite3.Row) -> Task:
+        fields = dict(row)
+        del fields["cancel_requested"]
+        fields["limits"] = json.loads(fields["limits"])
+        fields["state"] = State(fields["state"])
+        return Task(**fields)
+
+    def cancel_requested(self, task_id: str) -> bool:
+        """Return whether someone asked to cancel this task."""
+        rows = self._rows("SELECT cancel_requested FROM tasks WHERE id = ?", task_id)
+        if not rows:
+            raise UnknownTask(f"no task {task_id!r}")
+        return bool(rows[0][0])
+
+    def transition(
+        self,
+        task_id: str,
+        from_state: State,
+        to_state: State,
+        reason: str,
+        *,
+        turns: int | None = None,
+    ) -> str | None:
+        """Change the state of a task, with its open run, in one transaction.
+
+        Moving to preparing starts a run. Moving to ready, accepted, rejected or
+        cancelled ends the open run, if there is one. Moving from checking back to
+        working uses the run's one repair. `turns` sets the turn count of the open run.
+
+        Return the ID of the run concerned, or None if the task has no open run.
+        Raise `WrongState` or `BadTransition` and change nothing otherwise.
+        """
+        reason = _storable(reason)
+        with _transaction(self._db):
+            row = self._db.execute(
+                "SELECT state FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                raise UnknownTask(f"no task {task_id!r}")
+            if row["state"] != from_state:
+                raise WrongState(
+                    f"task {task_id!r} is {row['state']}, not {from_state}"
+                )
+            if to_state not in TRANSITIONS.get(from_state, ()):
+                raise BadTransition(f"{from_state} to {to_state} is not allowed")
+            run = self._db.execute(
+                "SELECT id, repair_used FROM runs"
+                " WHERE task_id = ? AND ended_at IS NULL",
+                (task_id,),
+            ).fetchone()
+            run_id = run["id"] if run else None
+            now = _now()
+            if to_state == State.PREPARING:
+                run_id = f"run-{secrets.token_hex(6)}"
+                self._db.execute(
+                    "INSERT INTO runs (id, task_id, started_at) VALUES (?, ?, ?)",
+                    (run_id, task_id, now),
+                )
+            if from_state == State.CHECKING and to_state == State.WORKING:
+                if run["repair_used"]:
+                    raise BadTransition(f"run {run_id} has already used its repair")
+                self._db.execute(
+                    "UPDATE runs SET repair_used = 1 WHERE id = ?", (run_id,)
+                )
+            if turns is not None:
+                if run_id is None:
+                    raise BadTransition(f"task {task_id!r} has no run to count turns")
+                self._db.execute(
+                    "UPDATE runs SET turns = ? WHERE id = ?", (turns, run_id)
+                )
+            if to_state in _VERDICT_OF:
+                self._db.execute(
+                    "UPDATE runs SET ended_at = ?, verdict = ?, reason = ?"
+                    " WHERE task_id = ? AND ended_at IS NULL",
+                    (now, _VERDICT_OF[to_state], reason, task_id),
+                )
+            self._db.execute(
+                "UPDATE tasks SET state = ?,"
+                " cancel_requested = cancel_requested AND ? WHERE id = ?",
+                (to_state, to_state not in FINAL_STATES, task_id),
+            )
+            self._db.execute(
+                "INSERT INTO events (task_id, run_id, time, from_state, to_state,"
+                " reason) VALUES (?, ?, ?, ?, ?, ?)",
+                (task_id, run_id, now, from_state, to_state, reason),
+            )
+        return run_id
+
+    def start_run(self, task_id: str, reason: str = "run started") -> str:
+        """Start a run of a ready task (ready to preparing) and return its ID."""
+        return self.transition(task_id, State.READY, State.PREPARING, reason)
+
+    def end_run(self, run_id: str, verdict: Verdict, reason: str) -> None:
+        """End an open run and move its task to the state that fits the verdict."""
+        run = self.run(run_id)
+        if run.ended_at is not None:
+            raise WrongState(f"run {run_id} has already ended")
+        state = self.task(run.task_id).state
+        self.transition(run.task_id, state, _STATE_AFTER[verdict], reason)
+
+    def run(self, run_id: str) -> Run:
+        """Return one run."""
+        rows = self._rows("SELECT * FROM runs WHERE id = ?", run_id)
+        if not rows:
+            raise UnknownRun(f"no run {run_id!r}")
+        return self._to_run(rows[0])
+
+    def runs(self, task_id: str) -> list[Run]:
+        """Return the runs of a task, oldest first."""
+        rows = self._rows("SELECT * FROM runs WHERE task_id = ? ORDER BY rowid", task_id)
+        return [self._to_run(row) for row in rows]
+
+    @staticmethod
+    def _to_run(row: sqlite3.Row) -> Run:
+        fields = dict(row)
+        fields["repair_used"] = bool(fields["repair_used"])
+        if fields["verdict"] is not None:
+            fields["verdict"] = Verdict(fields["verdict"])
+        return Run(**fields)
+
+    def interrupted_runs(self, task_id: str) -> int:
+        """Return how many runs of a task ended as interrupted."""
+        return self._rows(
+            "SELECT count(*) FROM runs WHERE task_id = ? AND verdict = ?",
+            task_id,
+            Verdict.INTERRUPTED,
+        )[0][0]
+
+    def events(self, task_id: str) -> list[Event]:
+        """Return the changes of state of a task, oldest first."""
+        rows = self._rows(
+            "SELECT time, run_id, from_state, to_state, reason FROM events"
+            " WHERE task_id = ? ORDER BY id",
+            task_id,
+        )
+        return [
+            Event(
+                row["time"],
+                row["run_id"],
+                State(row["from_state"]),
+                State(row["to_state"]),
+                row["reason"],
+            )
+            for row in rows
+        ]
+
+    def add_receipt(
+        self,
+        run_id: str,
+        *,
+        tree: str,
+        base: str,
+        outcome: str,
+        summary: str,
+        files: list[str],
+        contract_version: str,
+    ) -> None:
+        """Record one submission. A receipt is never changed."""
+        self._write(
+            "INSERT INTO receipts (run_id, time, tree, base, outcome, summary, files,"
+            " contract_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            run_id,
+            _now(),
+            tree,
+            base,
+            _storable(outcome),
+            _storable(summary),
+            json.dumps(files),
+            contract_version,
+        )
+
+    def latest_receipt(self, run_id: str) -> Receipt | None:
+        """Return the newest receipt of a run, or None."""
+        rows = self._rows(
+            "SELECT run_id, time, tree, base, outcome, summary, files,"
+            " contract_version FROM receipts WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+            run_id,
+        )
+        if not rows:
+            return None
+        fields = dict(rows[0])
+        fields["files"] = json.loads(fields["files"])
+        return Receipt(**fields)
+
+    def set_commit_plan(self, run_id: str, fields: dict[str, Any]) -> None:
+        """Record what will be committed, before the commit is made."""
+        self._write(
+            "INSERT INTO commit_plans (run_id, fields) VALUES (?, ?)"
+            " ON CONFLICT (run_id) DO UPDATE SET fields = excluded.fields",
+            run_id,
+            json.dumps(fields),
+        )
+
+    def commit_plan(self, run_id: str) -> dict[str, Any] | None:
+        """Return the commit plan of a run, or None."""
+        rows = self._rows("SELECT fields FROM commit_plans WHERE run_id = ?", run_id)
+        return json.loads(rows[0][0]) if rows else None
+
+    def add_usage(
+        self,
+        run_id: str,
+        *,
+        turn: int,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read: int,
+        cache_write: int,
+        model: str,
+    ) -> None:
+        """Record the tokens used in one turn of a run."""
+        self._write(
+            "INSERT INTO usage (run_id, turn, input_tokens, output_tokens, cache_read,"
+            " cache_write, model) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            run_id,
+            turn,
+            input_tokens,
+            output_tokens,
+            cache_read,
+            cache_write,
+            _storable(model),
+        )
+
+    def usage_totals(self, run_id: str) -> Usage:
+        """Return the token totals of a run."""
+        row = self._rows(
+            "SELECT coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0),"
+            " coalesce(sum(cache_read), 0), coalesce(sum(cache_write), 0)"
+            " FROM usage WHERE run_id = ?",
+            run_id,
+        )[0]
+        return Usage(*row)

@@ -14,6 +14,7 @@ and after the package.
 | WP-1.3 | Spikes 3 and 4 **PASS** | The first tree hash ran commands planted by a worker; rewritten, then a hang and a cut receipt fixed by a worker one tier up | 53 | 4.37 M (94%) | 101 k | $2.84 | 58% → 36% | 37% → 34% |
 | WP-1.4 | Spike 5 **FAIL**: the worker's shell can read its own token; everything outside the container was refused | Log copy could be led outside the clone; repaired once. Robustness limits left and listed | 57 | 5.60 M (95%) | 104 k | $2.94 | 36% → 30% | 34% → 34% |
 | WP-1.5 | Design responses D-7 to D-11, M2 decision | Fact-checked by a fresh reviewer; 11 corrections made | 10 | 1.22 M (93%) | 21 k | $0.89 | 30% → 29% | 34% → 34% |
+| WP-2.1 | Store and recorder done | Approved at first review; missing tests and small guards added | 23 | 2.72 M (95%) | 74 k | $1.97 | 29% → 25% | 34% → 33% |
 
 ## 2. Gates
 
