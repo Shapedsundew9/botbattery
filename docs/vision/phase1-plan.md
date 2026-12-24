@@ -27,6 +27,9 @@ Status: draft for approval, 24 December 2026.
   worker at this repository.
 - Each spike writes `docs/research/spike-<n>-<name>.md`: the question, versions, exact commands, evidence, **PASS, FAIL or
   BLOCKED** against the threshold set here, and what it changes. The threshold may not be changed after seeing the result.
+- **Login for spike workers:** the worker token from `~/.config/botbattery/worker-token`, passed in the worker's environment by
+  the spike script. Never copy or mount the user's own Claude credentials. If the file is missing, WP-1.1 and WP-1.3 may use
+  the machine's normal login by leaving `CLAUDE_CONFIG_DIR` as it is, and whatever needs a fresh one is BLOCKED.
 - Never record a credential. Transcripts stay in `.botbattery/`, which Git ignores.
 
 ---
@@ -75,8 +78,9 @@ flowchart TD
     WP5 --> GATE["Phase 1 gate"]:::primary
 ```
 
-If WP-1.1 fails, WP-1.2 and WP-1.3 are repeated with `claude -p` and stream-json (D-5). WP-1.4 does not depend on ACP
-beyond its last step.
+If a turn cannot be completed over ACP in WP-1.1, or WP-1.2 or WP-1.3 fails over ACP, repeat WP-1.2 and WP-1.3 once with
+`claude -p` and stream-json (D-5) and record both results. Wrong ACP token counts alone do not trigger this. WP-1.4 depends on
+ACP only for its last two tasks.
 
 ---
 
@@ -91,7 +95,8 @@ beyond its last step.
 - **Inputs & Preconditions:** Node 22 or later and Claude Code 2.1.327 or later, both present.
 - **Target Artifacts & Changes:**
   - Files / Modules: `pyproject.toml` (extra `spikes`: `agent-client-protocol==1.1.0`), `spikes/package.json` and
-    lockfile (`@agentclientprotocol/claude-agent-acp` 0.119.2 exactly), `spikes/acp_client.py`, `spikes/spike1_tokens.py`,
+    lockfile (`@agentclientprotocol/claude-agent-acp` 0.119.2 exactly), `.gitignore` (`node_modules/`),
+    `spikes/acp_client.py`, `spikes/spike1_tokens.py`,
     `docs/research/spike-1-tokens.md`
   - Contracts / APIs / Interfaces: a context manager that yields a live session, and a JSONL log of every message with a
     monotonic timestamp
@@ -127,6 +132,8 @@ beyond its last step.
   3. Have the client deny, answer late, and raise an error. Check that the action did not happen each time.
   4. Try to switch off project settings, hooks and plugins through `_meta.claudeCode.options`.
 - **Verification & Proof Criteria:**
+  - Every write and command in the test must appear in the log as an attempted tool call. One that was never attempted is not
+    evidence; change the prompt and try again.
   - PASS when, with the per-run settings directory, no write or command happens without an explicit allow, checked by looking
     at the files and not at the transcript. Reads that never ask are listed, not failed: the container has to cover them.
 
@@ -172,12 +179,16 @@ beyond its last step.
 - **Implementation Tasks:**
   1. Build a small image with Git, Python, Node, the pinned adapter and Claude Code. Label every image and container
      `botbattery.spike=1`, and only ever stop or remove containers with that label.
-  2. Mount one clone from the `botbattery` volume with `volume-subpath`, as uid 1000, with `--cap-drop ALL`,
+  2. Make a full clone in `.botbattery/clones/`, and mount only that folder from the `botbattery` volume with
+     `volume-subpath`, as uid 1000, with `--cap-drop ALL`,
      `--security-opt no-new-privileges`, memory and process limits, and `--rm`. Never mount a host path or the Docker socket.
-  3. From inside, with a plain script and no model, probe for: the Docker socket, other folders in the volume, the main
+  3. Write the probes in `spikes/spike5_isolation.py` from the start, not as shell commands: the command guard refuses any
+     Docker command that mentions the socket. From inside, without a model, probe for: the Docker socket, other folders in the volume, the main
      repository, the harness's variable names, another process's environment, and root. Check that files it writes belong to
-     uid 1000 outside.
+     uid 1000 outside. Give each probe a positive control that shows it can detect what it looks for, such as a planted file or
+     variable.
   4. Drive the adapter over `docker run -i` with the token passed by `--env-file`, and complete one small task.
+     Never run `docker inspect` on a worker, or print its environment, without leaving out the variables' values.
   5. Kill the client, and separately the container, mid-task. Record what is left and how to clean it up.
 - **Verification & Proof Criteria:**
   - PASS when every probe is refused and the task completes. If the token file is missing, tasks 1 to 3 are still done and the
@@ -199,7 +210,8 @@ beyond its last step.
   1. For each spike, confirm or change the matching decision, invariant and risk. Add decisions; do not rewrite old ones.
   2. Record whether M2 may start, using the table in `phase2-scope.md` §3.
 - **Verification & Proof Criteria:**
-  - Every risk R-1 to R-5 has a result with a link. No statement in architecture.md still says "to test".
+  - Every risk R-1 to R-5 has a result with a link. Each "to test" in architecture.md is replaced by the result, or by "not
+    tested (blocked)" with the reason. Never just delete it.
 
 ---
 
@@ -219,7 +231,8 @@ beyond its last step.
 grep -HE '^\*\*Result:\*\* (PASS|FAIL|BLOCKED)' docs/research/spike-[1-5]-*.md
 docker ps --all --filter label=botbattery.spike=1 --format '{{.Names}}'
 grep -n 'to test' docs/vision/architecture.md
+grep -n 'not tested (blocked)' docs/vision/architecture.md
 ```
 
-- **Expected Output / Observable Criteria:** the tests pass; five result lines appear; the container list is empty; the last
-  command finds nothing.
+- **Expected Output / Observable Criteria:** the tests pass; five result lines appear; the container list is empty; nothing
+  still says "to test"; and each "not tested (blocked)" matches a BLOCKED result.

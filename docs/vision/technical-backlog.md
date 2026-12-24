@@ -5,8 +5,8 @@ planned, and shrink to one line when done.
 
 | ID | Item | Needed by | State |
 | :--- | :--- | :--- | :--- |
-| TB-1 | Quota guard: read plan limits, decide pause or continue, sleep outside the model | M0 | In progress |
-| TB-2 | Usage report: tokens, cache reads and writes, and model per worker from Claude's logs | M0 | In progress |
+| TB-1 | Quota guard: read plan limits, decide pause or continue, sleep outside the model | M0 | Done: `tools.quota_guard` |
+| TB-2 | Usage report: tokens, cache reads and writes, and model per worker from Claude's logs | M0 | Done: `tools.usage_report` |
 | TB-3 | Tree hash through a temporary Git index, so unstaged and new files count | M1 | Open |
 | TB-4 | ACP client wrapper: start, prompt, permission replies, cancel, close | M1 | Open |
 | TB-5 | MCP server with `submit`, injected into the worker's session | M1 | Open |

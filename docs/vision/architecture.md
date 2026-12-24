@@ -121,7 +121,7 @@ objects. Each run gets a full local clone at a fixed path, and accepted work is 
 keeps the cached prompt prefix the same between runs.
 
 **Worker boundary: a sibling container (to test).** The harness starts it through the host's Docker, with only the run's
-clone, the per-run Claude settings and the login it needs. If spike 5 fails, the fallback is a clean environment under a
+clone, the per-run Claude settings and the worker token. If spike 5 fails, the fallback is a clean environment under a
 separate Unix user outside the `docker` group, which is a weaker boundary and needs the user's approval.
 
 ## 5. Data & State Model
@@ -264,7 +264,7 @@ The M1 plan holds the full test for each spike.
 
 | ID | Question | Blocking | Owner / Next Step |
 | :--- | :--- | :--- | :--- |
-| Q-1 | How should a worker container get the Claude login with the least exposure? | M2 | Spike 5 compares a copied credentials file with a token from `claude setup-token`; the user would have to create that token |
+| Q-1 | Does the separate worker token work in a fresh container with nothing else from `~/.claude`? | M2 | Spike 5. The user chose this token over a copy of their credentials (DEC-0.12) |
 | Q-2 | How is a worker's network limited to what it needs? | Not M2 | Record what a worker contacts in spike 5; decide at M3 |
 | Q-3 | Which states need human approval? | M3 | Decide from M2 experience |
 | Q-4 | What is quota use per accepted task, compared with working by hand? | M3 gate | Usage report from M2 on |
