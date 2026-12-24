@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "denyInsteadOfPrompting": true,
+    "deny": [
+      "Bash(git push *)",
+      "Bash(git push)",
+      "Edit(/.shared/**)",
+      "Edit(/.devcontainer/**)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.venv/bin/python -m tools.command_guard --unattended",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}
