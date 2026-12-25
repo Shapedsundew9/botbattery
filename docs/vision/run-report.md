@@ -80,7 +80,8 @@ with the fake worker.
 
 ## 3. Decisions for you, most important first
 
-Answered on 25 December 2026: 1 yes, for this one task; 2 done; 3 by hand for now; 4 confirmed; 5 done. Item 6 is open. The setting of
+Answered on 25 December 2026: 1 yes, for this one task; 2 done; 3 by hand for now; 4 confirmed; 5 done; 6 merged
+into the local `main`, together with `botbattery/version-option`, and not pushed. The setting of
 item 2 was removed after the task, so another real task needs it again. The list is kept as it was written at the end of the run.
 
 1. **The worker's token (Q-5).** It decides whether gate 1 can run. The options are in [phase1-decisions.md](phase1-decisions.md).

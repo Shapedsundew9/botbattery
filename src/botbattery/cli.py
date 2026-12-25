@@ -44,7 +44,7 @@ EXIT_HUMAN = 3
 EXIT_RUNNING = 4
 EXIT_SIGNAL = 130
 LOCK_WAIT = 2.0  # seconds: the children of a killed harness hold its lock for a moment
-DISTRIBUTION = "Python-Base"  # the name of the distribution in pyproject.toml
+DISTRIBUTION = "botbattery"  # the name of the distribution in pyproject.toml
 
 
 class _VersionAction(argparse.Action):

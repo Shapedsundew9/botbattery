@@ -312,17 +312,17 @@ class VersionTests(unittest.TestCase):
     def test_prints_the_installed_version_and_exits_0(self):
         code, out, err, lookup = self.run_version("--version", version="1.2.3")
         self.assertEqual((code, out, err), (0, "botbattery 1.2.3\n", ""))
-        lookup.assert_called_once_with("Python-Base")
+        lookup.assert_called_once_with("botbattery")
 
     def test_without_an_installed_package_it_says_so_and_exits_2(self):
         from importlib.metadata import PackageNotFoundError
 
         code, out, err, _ = self.run_version(
-            "--version", error=PackageNotFoundError("Python-Base"),
+            "--version", error=PackageNotFoundError("botbattery"),
         )
         self.assertEqual((code, out), (2, ""))
         self.assertEqual(err.count("\n"), 1)
-        self.assertIn("Python-Base", err)
+        self.assertIn("botbattery", err)
         self.assertIn("not installed", err)
 
     def test_the_version_is_not_looked_up_for_other_commands(self):
