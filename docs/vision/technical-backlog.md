@@ -23,7 +23,7 @@ planned, and shrink to one line when done.
 | TB-16 | Dependency caches shared into workspaces without dirtying the tree hash | M3 | Open |
 | TB-17 | Thrash and cache-loss rules, set from recorded runs | M4 | Deferred |
 | TB-18 | Read-only notebooks over the flight recorder | M4 | Deferred |
-| TB-19 | Keep the worker token out of the worker's reach, and limit its network | Before a real worker | Open, waits for Q-5 |
+| TB-19 | Keep the worker token out of the worker's reach, and limit its network | M3, before unattended workers | Open; the risk is accepted for the first real task only (Q-5) |
 | TB-20 | Repeat spike 2 as an automatic check when the adapter or Claude Code changes version | M3 | Open |
 
 ## Notes

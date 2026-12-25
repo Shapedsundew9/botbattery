@@ -17,3 +17,9 @@ Choices the orchestrator made during the unattended M2 run. All can be reversed.
 | DEC-2.11 | `.claude/settings*.json` and `.mcp.json` of the base commit are left out of the worker's clone and put back by the tree hash; changing them is always refused | D-8 refused such a base, and botbattery's own repository has these files, so gate 1 could never run here. The purpose of D-8 is kept: the worker's settings come only from the harness | Refuse the base commit again (`_check_base`) |
 | DEC-2.12 | The harness deletes stale Git lock files in its own judge folder, never in the user's repository; there it names the file and says what to do | Another Git command of the user may hold that lock | `_publish` in `workspace.py` |
 | DEC-2.13 | `botbattery` refuses to run in a linked worktree | It would have its own database and lock, so two harnesses could run on one repository | Share the data folder of the main checkout |
+
+## Decided by the user, 25 December 2026
+
+- **Token risk (Q-5):** accepted for the first real task, while the user watches.
+- **Settings files (DEC-2.11, D-8):** confirmed. They are left out of the worker's clone and put back in the commit.
+- **Merging (DEC-2.3):** by hand for now. The user reads the diff of `botbattery/<task>`, tests included, and merges it.

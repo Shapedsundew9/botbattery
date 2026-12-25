@@ -2,9 +2,9 @@
 
 Status: finished, 25 December 2026. Started 24 December 2026, 18:01 UTC, on the local branch `m1-m2-run`. Nothing was pushed.
 
-**In short:** M1 is done and its gate is met. M2 is built, and gates 2 and 3 are met with a fake worker. **Gate 1 is open and waits for
-you:** spike 5 showed that a worker can read its own token, and the approved scope then allows no real worker. No real Claude worker has
-run through the harness yet. M3 was not started.
+**In short:** M1 is done and its gate is met. M2 is built, and all three gates are met. The unattended run stopped with gate 1 open,
+because spike 5 showed that a worker can read its own token. The user then accepted that risk for one watched task, and it passed at the
+first attempt. M3 was not started.
 
 ## 1. Work packages
 
@@ -43,7 +43,7 @@ Every spike has a result against its fixed threshold, and each has a design resp
 | `grep -n 'to test' docs/vision/architecture.md` | Empty |
 | `grep -n 'not tested (blocked)' docs/vision/architecture.md` | Empty, and no spike is BLOCKED |
 
-### M2: gates 2 and 3 met with a fake worker, gate 1 open
+### M2: gates 2 and 3 met with a fake worker, gate 1 met with a real one
 
 Commands from phase2-plan.md §4.2, run on commit `934af9e`, 25 December 2026, 01:36 UTC:
 
@@ -54,8 +54,12 @@ Commands from phase2-plan.md §4.2, run on commit `934af9e`, 25 December 2026, 0
 | `.venv/bin/python scripts/m2_demo.py` | Exit 0, `all steps as expected, 12 s`; output below |
 | `docker ps --all --filter label=botbattery.run=1` | Empty; the same for `botbattery.spike=1` |
 
-- **Gate 1, a real change through the harness: open.** Reason: [phase2-scope.md](phase2-scope.md) §3, spike 5 is not PASS: "Build and
-  test everything against a fake worker. Do not run a real worker, and leave gate 1 open for the user."
+- **Gate 1, a real change through the harness: met** on 25 December 2026, 02:31 to 02:33 UTC, after the unattended run. That run had left it
+  open for the user, as [phase2-scope.md](phase2-scope.md) §3 demands when spike 5 is not PASS. `botbattery run
+  .harness/tasks/version-option.toml` ended with exit code 0 and commit `403d917` on the local branch `botbattery/version-option`:
+  - Haiku 5.5 did it in 7 turns and 35 seconds, with 127 k tokens, 77% of them read from cache, and no repair.
+  - The harness's check ran 490 tests in 128 seconds, and they passed.
+  - The transcript and Claude's own log were saved. No container, clone or judge was left, and the token is in no record.
 - **Gate 2, a killed harness: met.** A real harness process gets SIGKILL in `preparing`, `working`, `checking` (3 tests) and `committing`
   (before the commit exists, and after the branch was made). Starting it again ends in `accepted`, with one commit, all transcripts
   readable, and no clone, judge, lock or process left. The second review of the engine added 624 random kills without a failure.
@@ -71,11 +75,13 @@ Commands from phase2-plan.md §4.2, run on commit `934af9e`, 25 December 2026, 0
 all steps as expected, 12 s
 ```
 
-**What this does not show.** The fake worker speaks the messages that the spikes recorded, but the finished adapter has never talked to the
-real one. The first real run may show differences. The gate tests replace containers by local processes; the demonstration uses real
-containers, but calls the engine and not the `botbattery` command.
+**What this does not show.** One small real task passed at the first attempt. A repair, a cancel, a limit and a kill have been tried only
+with the fake worker.
 
 ## 3. Decisions for you, most important first
+
+Answered on 25 December 2026: 1 yes, for this one task; 2 done; 3 by hand for now; 4 confirmed. Items 5 and 6 are open. The setting of
+item 2 was removed after the task, so another real task needs it again. The list is kept as it was written at the end of the run.
 
 1. **The worker's token (Q-5).** It decides whether gate 1 can run. The options are in [phase1-decisions.md](phase1-decisions.md).
    Recommended: accept the risk for the one small change of gate 1 while you watch, and build the proxy that keeps the token out of the

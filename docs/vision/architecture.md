@@ -301,7 +301,7 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 
 ### D-11: No real worker until the token question is settled
 
-* **Status:** Accepted for the unattended run
+* **Status:** Accepted for the unattended run. *After it:* the user accepted the risk for one watched task (Q-5), which passed
 * **Origin:** Spike 5, and [phase2-scope.md](phase2-scope.md) §3
 * **Context:** The worker's shell can read its token (C-8), and its network is open.
 * **Decision:** Build and test M2 against a fake worker. Leave gate 1 open for the user.
@@ -328,4 +328,4 @@ The M1 plan holds the full test for each spike.
 | Q-2 | How is a worker's network limited to what it needs? | Not M2 | Spike 5 saw one remote address, that of `api.anthropic.com`, but short connections can be missed. Decide with Q-5 |
 | Q-3 | Which states need human approval? | M3 | Decide from M2 experience |
 | Q-4 | What is quota use per accepted task, compared with working by hand? | M3 gate | Usage report from M2 on |
-| Q-5 | How is the worker token kept from the worker, or is the risk accepted? | A real worker, so M2 gate 1 | **User.** Options and a recommendation are in [phase1-decisions.md](phase1-decisions.md) |
+| Q-5 | How is the worker token kept from the worker, or is the risk accepted? | Unattended workers (M3) | **Answered by the user, 25 December 2026:** the risk is accepted for the first real task, watched. A proxy that keeps the token out of the container comes before workers run unattended (TB-19) |
