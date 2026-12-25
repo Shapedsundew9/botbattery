@@ -13,7 +13,7 @@ from typing import Annotated, Any
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
-from tools.harness.workspace import WorkspaceError, git
+from botbattery.workspace import WorkspaceError, git
 
 MAX_CONTRACT_BYTES = 64 * 1024
 _NAME = r"[a-z0-9-]{1,40}"

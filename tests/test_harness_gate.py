@@ -1,4 +1,4 @@
-"""Tests for tools.harness.gate, on real temporary repositories."""
+"""Tests for botbattery.gate, on real temporary repositories."""
 
 import json
 import os
@@ -9,10 +9,10 @@ from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
-from tools.harness import workspace as workspace_module
-from tools.harness.checks import CheckResult, CheckStatus
-from tools.harness.contract import Contract
-from tools.harness.gate import (
+from botbattery import workspace as workspace_module
+from botbattery.checks import CheckResult, CheckStatus
+from botbattery.contract import Contract
+from botbattery.gate import (
     Accepted,
     Problem,
     ProblemKind,
@@ -22,8 +22,8 @@ from tools.harness.gate import (
     submit_schema,
     verify,
 )
-from tools.harness.store import Store
-from tools.harness.workspace import Workspace, WorkspaceError
+from botbattery.store import Store
+from botbattery.workspace import Workspace, WorkspaceError
 
 IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
 CONTRACT = Contract.model_validate({

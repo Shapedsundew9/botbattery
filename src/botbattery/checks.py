@@ -15,7 +15,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import IO, Protocol
 
-from tools.harness.containers import (
+from botbattery.containers import (
     LABEL,
     RUN_ID,
     RUN_LABEL,
@@ -24,9 +24,9 @@ from tools.harness.containers import (
     client_env,
     run_docker,
 )
-from tools.harness.containers import stop as cleanup
-from tools.harness.contract import Check, Contract
-from tools.harness.workspace import Workspace
+from botbattery.containers import stop as cleanup
+from botbattery.contract import Check, Contract
+from botbattery.workspace import Workspace
 
 MAX_OUTPUT = 16 * 1024 * 1024  # bytes of output kept of one check
 _TAIL = 64 * 1024  # of which the last bytes, when the output is longer

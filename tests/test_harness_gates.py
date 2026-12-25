@@ -19,9 +19,9 @@ import uuid
 from pathlib import Path
 
 from tests import harness_child
-from tools.harness.recorder import read_transcript
-from tools.harness.store import State, Store, Verdict
-from tools.harness.workspace import git
+from botbattery.recorder import read_transcript
+from botbattery.store import State, Store, Verdict
+from botbattery.workspace import git
 
 IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
 WAIT = 30  # seconds that one child process may take

@@ -1,4 +1,4 @@
-"""Tests for tools.harness.engine: a scripted worker and check runner on real repositories."""
+"""Tests for botbattery.engine: a scripted worker and check runner on real repositories."""
 
 import contextlib
 import multiprocessing
@@ -11,14 +11,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.harness import engine as engine_module
-from tools.harness.checks import CheckResult, CheckStatus
-from tools.harness.containers import DockerError
-from tools.harness.engine import Engine, EngineError
-from tools.harness.recorder import read_transcript
-from tools.harness.store import State, Store, StoreError, Verdict, request_cancel
-from tools.harness.worker import StopReason, TurnResult, Usage, WorkerError
-from tools.harness.workspace import UnsuitableBase, Workspace, WorkspaceError, git
+from botbattery import engine as engine_module
+from botbattery.checks import CheckResult, CheckStatus
+from botbattery.containers import DockerError
+from botbattery.engine import Engine, EngineError
+from botbattery.recorder import read_transcript
+from botbattery.store import State, Store, StoreError, Verdict, request_cancel
+from botbattery.worker import StopReason, TurnResult, Usage, WorkerError
+from botbattery.workspace import UnsuitableBase, Workspace, WorkspaceError, git
 
 IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
 CONTRACT = """version = 1

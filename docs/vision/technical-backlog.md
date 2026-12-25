@@ -7,16 +7,16 @@ planned, and shrink to one line when done.
 | :--- | :--- | :--- | :--- |
 | TB-1 | Quota guard: read plan limits, decide pause or continue, sleep outside the model | M0 | Done: `tools.quota_guard` |
 | TB-2 | Usage report: tokens, cache reads and writes, and model per worker from Claude's logs | M0 | Done: `tools.usage_report` |
-| TB-3 | Tree hash through a temporary Git index, so unstaged and new files count | M1 | Done: `tools.harness.workspace`, see D-7 |
-| TB-4 | ACP client wrapper: start, prompt, permission replies, cancel, close | M1 | Done: `tools.harness.acp_worker`, tried with a fake agent only |
-| TB-5 | MCP server with `submit`, injected into the worker's session | M1 | Done: `tools.harness.gate`, over ACP, see D-9 |
-| TB-6 | Worker environment allowlist, so no secret is inherited by default | M1 | Done: `tools.harness.containers` |
-| TB-7 | Workspace isolation beyond a worktree: container or sandbox | M1 | Done: `tools.harness.containers`; token gap open (Q-5) |
-| TB-8 | SQLite schema for tasks, runs, receipts and events; JSONL files for transcripts | M2 | Done: `tools.harness.store` and `recorder` |
-| TB-9 | Contract format, loaded from the base commit | M2 | Done: `tools.harness.contract` |
-| TB-10 | Crash recovery: reconcile database, workspace and processes at start-up | M2 | Done: `tools.harness.engine` |
-| TB-11 | Cancellation, timeouts and spend limits per run | M2 | Done: `tools.harness.engine`; the limits are in the contract |
-| TB-12 | Harness-run checks, with output returned as a short summary | M2 | Done: `tools.harness.checks` |
+| TB-3 | Tree hash through a temporary Git index, so unstaged and new files count | M1 | Done: `botbattery.workspace`, see D-7 |
+| TB-4 | ACP client wrapper: start, prompt, permission replies, cancel, close | M1 | Done: `botbattery.acp_worker`, tried with a fake agent only |
+| TB-5 | MCP server with `submit`, injected into the worker's session | M1 | Done: `botbattery.gate`, over ACP, see D-9 |
+| TB-6 | Worker environment allowlist, so no secret is inherited by default | M1 | Done: `botbattery.containers` |
+| TB-7 | Workspace isolation beyond a worktree: container or sandbox | M1 | Done: `botbattery.containers`; token gap open (Q-5) |
+| TB-8 | SQLite schema for tasks, runs, receipts and events; JSONL files for transcripts | M2 | Done: `botbattery.store` and `recorder` |
+| TB-9 | Contract format, loaded from the base commit | M2 | Done: `botbattery.contract` |
+| TB-10 | Crash recovery: reconcile database, workspace and processes at start-up | M2 | Done: `botbattery.engine` |
+| TB-11 | Cancellation, timeouts and spend limits per run | M2 | Done: `botbattery.engine`; the limits are in the contract |
+| TB-12 | Harness-run checks, with output returned as a short summary | M2 | Done: `botbattery.checks` |
 | TB-13 | Quota parking inside the scheduler | M3 | Open |
 | TB-14 | Handoff rendering: one role's accepted payload into the next role's brief | M3 | Open |
 | TB-15 | Human approval points in the task state machine | M3 | Open |

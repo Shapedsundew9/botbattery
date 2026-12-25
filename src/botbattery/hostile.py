@@ -13,7 +13,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tools.harness.recorder import redact
+from botbattery.recorder import redact
 
 MAX_ENTRIES = 20_000  # folder entries looked at, copied or not
 MAX_NAMED_SKIPS = 1000

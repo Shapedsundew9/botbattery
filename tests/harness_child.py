@@ -25,11 +25,11 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from tools.harness.acp_worker import AcpSession, Timings
-from tools.harness.checks import CheckResult, CheckStatus
-from tools.harness.cli import main
-from tools.harness.containers import DockerError
-from tools.harness.workspace import Workspace
+from botbattery.acp_worker import AcpSession, Timings
+from botbattery.checks import CheckResult, CheckStatus
+from botbattery.cli import main
+from botbattery.containers import DockerError
+from botbattery.workspace import Workspace
 
 MARK = "BOTBATTERY_GATE"  # in the environment of every process of one test
 RUN_MARK = "BOTBATTERY_GATE_RUN"  # in that of a worker or check, with its run ID

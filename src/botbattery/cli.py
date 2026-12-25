@@ -10,9 +10,9 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
-from tools.harness import containers
-from tools.harness.checks import CheckRunner, ContainerCheckRunner
-from tools.harness.config import (
+from botbattery import containers
+from botbattery.checks import CheckRunner, ContainerCheckRunner
+from botbattery.config import (
     CONFIG_PATH,
     DATABASE,
     Config,
@@ -20,11 +20,11 @@ from tools.harness.config import (
     data_folder,
     load_config,
 )
-from tools.harness.containers import TOKEN_RISK, ClaudeContainerWorker, clean_output
-from tools.harness.contract import TaskFile, load_task
-from tools.harness.engine import Engine, EngineError
-from tools.harness.recorder import redact
-from tools.harness.store import (
+from botbattery.containers import TOKEN_RISK, ClaudeContainerWorker, clean_output
+from botbattery.contract import TaskFile, load_task
+from botbattery.engine import Engine, EngineError
+from botbattery.recorder import redact
+from botbattery.store import (
     FINAL_STATES,
     HarnessRunning,
     State,
@@ -33,8 +33,8 @@ from tools.harness.store import (
     UnknownTask,
     request_cancel,
 )
-from tools.harness.worker import Worker
-from tools.harness.workspace import git, resolve_base
+from botbattery.worker import Worker
+from botbattery.workspace import git, resolve_base
 
 EXIT_ACCEPTED = 0
 EXIT_REFUSED = 1  # rejected, cancelled or interrupted

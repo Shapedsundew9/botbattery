@@ -24,14 +24,14 @@ import uuid
 from functools import partial
 from pathlib import Path
 
-from tools.harness import containers
-from tools.harness.checks import CheckStatus, ContainerCheckRunner
-from tools.harness.containers import ContainerWorker, DockerError, run_docker
-from tools.harness.contract import Check
-from tools.harness.engine import Engine
-from tools.harness.recorder import read_transcript
-from tools.harness.store import State, Store
-from tools.harness.workspace import git, resolve_base
+from botbattery import containers
+from botbattery.checks import CheckStatus, ContainerCheckRunner
+from botbattery.containers import ContainerWorker, DockerError, run_docker
+from botbattery.contract import Check
+from botbattery.engine import Engine
+from botbattery.recorder import read_transcript
+from botbattery.store import State, Store
+from botbattery.workspace import git, resolve_base
 
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE = "botbattery-worker"

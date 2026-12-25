@@ -13,10 +13,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from tools.harness import gate
-from tools.harness.checks import CheckResult, CheckRunner, CheckStatus, run_checks
-from tools.harness.containers import DockerError
-from tools.harness.contract import (
+from botbattery import gate
+from botbattery.checks import CheckResult, CheckRunner, CheckStatus, run_checks
+from botbattery.containers import DockerError
+from botbattery.contract import (
     Contract,
     ContractError,
     Limits,
@@ -25,10 +25,10 @@ from tools.harness.contract import (
     load_contract,
     run_limits,
 )
-from tools.harness.permissions import decide
-from tools.harness.recorder import Recorder, RecorderError, redact
-from tools.harness.store import FINAL_STATES, Receipt, State, Store, StoreError, Task
-from tools.harness.worker import (
+from botbattery.permissions import decide
+from botbattery.recorder import Recorder, RecorderError, redact
+from botbattery.store import FINAL_STATES, Receipt, State, Store, StoreError, Task
+from botbattery.worker import (
     Handlers,
     StopReason,
     Worker,
@@ -36,7 +36,7 @@ from tools.harness.worker import (
     WorkerSession,
     WorkerSpec,
 )
-from tools.harness.workspace import (
+from botbattery.workspace import (
     BranchTaken,
     NotSaved,
     UnsuitableBase,

@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "Python-Base"
+name = "botbattery"
 version = "0.1.0"
-description = "Python-Base"
+description = "Give one coding task to one AI worker, check the work, and commit it"
 requires-python = ">=3.14"
 dependencies = [
     "pydantic>=2.13,<3",
@@ -18,8 +18,7 @@ dev = [
 spikes = ["agent-client-protocol==1.1.0", "mcp==2.4.1"]
 
 [project.scripts]
-protoproject = "cli:main"
-botbattery = "tools.harness.cli:main"
+botbattery = "botbattery.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -22,9 +22,9 @@ from pathlib import Path
 from secrets import randbits
 from typing import Any
 
-from tools.harness.permissions import SUBMIT_NAME, SUBMIT_SERVER, worker_options
-from tools.harness.recorder import redact
-from tools.harness.worker import (
+from botbattery.permissions import SUBMIT_NAME, SUBMIT_SERVER, worker_options
+from botbattery.recorder import redact
+from botbattery.worker import (
     Handlers,
     StopReason,
     TurnResult,
@@ -407,7 +407,7 @@ class AcpSession:
     def _mcp(self, params: dict[str, Any]) -> dict[str, Any]:
         """Serve one request to the `submit` MCP server."""
         # Imported here: `gate` imports `checks`, which imports the module that imports us.
-        from tools.harness.gate import submit_schema
+        from botbattery.gate import submit_schema
 
         if params.get("serverId") != self._server_id:
             return {"error": {"code": _INVALID_PARAMS, "message": "unknown server"}}

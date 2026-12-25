@@ -1,4 +1,4 @@
-"""Tests for tools.harness.checks, with a fake Docker client.
+"""Tests for botbattery.checks, with a fake Docker client.
 
 The class at the end uses real Docker and runs only with BOTBATTERY_DOCKER_TESTS=1.
 """
@@ -16,8 +16,8 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from tools.harness import checks as module
-from tools.harness.checks import (
+from botbattery import checks as module
+from botbattery.checks import (
     CheckResult,
     CheckStatus,
     ContainerCheckRunner,
@@ -25,8 +25,8 @@ from tools.harness.checks import (
     cleanup,
     run_checks,
 )
-from tools.harness.contract import Check, Contract
-from tools.harness.workspace import Workspace, git
+from botbattery.contract import Check, Contract
+from botbattery.workspace import Workspace, git
 
 TEST_TIMEOUT = 60
 IMAGE = "botbattery-worker"

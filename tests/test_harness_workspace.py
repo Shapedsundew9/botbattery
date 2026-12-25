@@ -1,4 +1,4 @@
-"""Tests for tools.harness.workspace, on real temporary repositories."""
+"""Tests for botbattery.workspace, on real temporary repositories."""
 
 import io
 import os
@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.harness import workspace as module
-from tools.harness.workspace import (
+from botbattery import workspace as module
+from botbattery.workspace import (
     BranchTaken,
     NotSaved,
     UnsuitableBase,

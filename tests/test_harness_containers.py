@@ -1,4 +1,4 @@
-"""Tests for tools.harness.containers, with a fake Docker client.
+"""Tests for botbattery.containers, with a fake Docker client.
 
 The class at the end uses real Docker and runs only with BOTBATTERY_DOCKER_TESTS=1.
 """
@@ -15,9 +15,9 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from tools.harness import containers as module
-from tools.harness.acp_worker import Timings
-from tools.harness.containers import (
+from botbattery import containers as module
+from botbattery.acp_worker import Timings
+from botbattery.containers import (
     ClaudeContainerWorker,
     ContainerWorker,
     DockerError,
@@ -25,10 +25,10 @@ from tools.harness.containers import (
     volume_subpath,
     worker_command,
 )
-from tools.harness.contract import Limits
-from tools.harness.permissions import worker_settings_file
-from tools.harness.worker import Handlers, StopReason, WorkerError, WorkerSpec
-from tools.harness.workspace import Workspace, git
+from botbattery.contract import Limits
+from botbattery.permissions import worker_settings_file
+from botbattery.worker import Handlers, StopReason, WorkerError, WorkerSpec
+from botbattery.workspace import Workspace, git
 
 TEST_TIMEOUT = 60
 REPO = Path(__file__).resolve().parent.parent

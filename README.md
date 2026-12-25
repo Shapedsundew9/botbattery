@@ -1,15 +1,9 @@
-# Python Template
+# Botbattery
 
-A lightweight Python project template for building small CLI-based applications and package-friendly code.
+Gives one coding task to one AI worker in a container, checks the work itself, and commits it on a branch of its own.
 
-## Overview
-
-This repository provides a minimal starting point with:
-
-- a Python package layout under `src/`
-- a simple CLI entry point in `src/cli.py`
-- project metadata in `pyproject.toml`
-- a docs folder for project notes and guidance
+The design and the plans are in [docs/vision](docs/vision), and the result of the last milestone is in
+[run-report.md](docs/vision/run-report.md).
 
 ## Running a task with botbattery
 
@@ -41,63 +35,25 @@ with `git merge --no-ff botbattery/<task>`: the checks run tests the worker may 
 
 ```text
 .
-├── .devcontainer/
-├── .github/
-├── docs/
+├── .harness/          contracts and task files
+├── docker/            the image of the worker and its checks
+├── docs/              vision, plans, research and instructions
+├── scripts/           one-off utilities and the demonstration
+├── spikes/            throwaway experiments of milestone 1
 ├── src/
-│   └── cli.py
-├── .gitignore
-├── .markdownlint-cli2.jsonc
-├── GEMINI.md
-├── LICENSE
-├── pyproject.toml
-├── README.md
-└── .venv/
-```
-
-## Getting Started
-
-1. Create or activate the project virtual environment.
-2. Install the project in editable mode:
-
-```bash
-python -m pip install -e .
-```
-
-1. Run the CLI:
-
-```bash
-protoproject
-```
-
-This currently prints:
-
-```text
-Hello World!
+│   ├── botbattery/    the harness and the `botbattery` command
+│   └── tools/         guards and reports for working on this repository
+└── tests/
 ```
 
 ## Development
 
-You can extend the template by adding modules under `src/` and updating the package configuration in `pyproject.toml`.
-
-### Example
-
-```python
-from cli import main
+```bash
+.venv/bin/python -m pip install --editable '.[dev,spikes]'
+.venv/bin/python -m unittest discover -s tests
+.venv/bin/python scripts/m2_demo.py   # the same path with real containers, without a model
 ```
-
-## Scripts and Tools
-
-The project is configured with a console script entry point:
-
-- `protoproject` -> `cli:main`
-
-This makes it easy to expose a CLI command without adding custom boilerplate.
 
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
-
-## Notes
-
-This is intentionally a simple starter repository. It is designed to be easy to customize for your own Python tools, scripts, or command-line apps.

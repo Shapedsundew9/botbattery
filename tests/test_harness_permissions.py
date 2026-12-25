@@ -2,8 +2,8 @@
 
 import unittest
 
-from tools.harness import permissions
-from tools.harness.permissions import SUBMIT_TOOL, decide
+from botbattery import permissions
+from botbattery.permissions import SUBMIT_TOOL, decide
 
 ROOT = "/work/repo"
 

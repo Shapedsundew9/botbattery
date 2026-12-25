@@ -8,8 +8,9 @@ Read `.shared/ai/core/common-instructions.md`.
 
 - This is a Python-only package repository.
 - The package project is configured by the repository-root `pyproject.toml`.
-- Use the `src` layout: reusable package code belongs in `src/tools/`.
-- Tests belong in `tests/` and should import the installed package as `tools`.
+- Use the `src` layout: the harness belongs in `src/botbattery/`, and the guards and reports for working on this repository in
+  `src/tools/`.
+- Tests belong in `tests/` and should import the installed packages as `botbattery` and `tools`.
 - Put one-off developer utilities in `scripts/`.
 - Keep build artifacts such as `dist/`, `build/`, and `*.egg-info/` out of commits unless the repository explicitly tracks them.
 - Be explicitly aware that GEMINI.md is a symbolic link to .github/copilot-instructions.md

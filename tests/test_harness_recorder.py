@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.harness.recorder import (
+from botbattery.recorder import (
     MAX_EVENT_BYTES,
     Recorder,
     RecorderError,

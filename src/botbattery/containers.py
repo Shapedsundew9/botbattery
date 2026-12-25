@@ -11,9 +11,9 @@ import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 
-from tools.harness.acp_worker import AcpSession, Timings
-from tools.harness.permissions import worker_settings_file
-from tools.harness.worker import Handlers, TurnResult, WorkerError, WorkerSpec
+from botbattery.acp_worker import AcpSession, Timings
+from botbattery.permissions import worker_settings_file
+from botbattery.worker import Handlers, TurnResult, WorkerError, WorkerSpec
 
 LABEL = "botbattery.run=1"
 RUN_LABEL = "botbattery.run-id"

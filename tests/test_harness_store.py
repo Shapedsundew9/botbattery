@@ -13,7 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
-from tools.harness.store import (
+from botbattery.store import (
     TRANSITIONS,
     BadTransition,
     HarnessRunning,
@@ -437,7 +437,7 @@ class FailureTests(StoreTestCase):
 class ProcessTests(StoreTestCase):
     def child(self, body: str, stderr: int | None = None) -> subprocess.Popen:
         code = "import os, signal, subprocess, sys, time\n"
-        code += "from tools.harness.store import *\n"
+        code += "from botbattery.store import *\n"
         code += f"store = Store.open({str(self.path)!r})\n"
         code += textwrap.dedent(body)
         process = subprocess.Popen(

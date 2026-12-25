@@ -1,4 +1,4 @@
-"""Tests for tools.harness.cli and tools.harness.config."""
+"""Tests for botbattery.cli and botbattery.config."""
 
 import contextlib
 import io
@@ -9,12 +9,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests import test_harness_engine as engine_tests
-from tools.harness import cli
-from tools.harness.cli import main
-from tools.harness.config import Config, ConfigError, load_config
-from tools.harness.store import State, Store, request_cancel
-from tools.harness.worker import StopReason, TurnResult
-from tools.harness.workspace import Workspace, WorkspaceError, git
+from botbattery import cli
+from botbattery.cli import main
+from botbattery.config import Config, ConfigError, load_config
+from botbattery.store import State, Store, request_cancel
+from botbattery.worker import StopReason, TurnResult
+from botbattery.workspace import Workspace, WorkspaceError, git
 
 TASK = """id = "t"
 title = "Title"
@@ -150,7 +150,7 @@ class RefusalTests(CliCase):
                 arguments = ["run", str(self.task_file)]
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err), mock.patch(
-                    "tools.harness.cli.ClaudeContainerWorker"
+                    "botbattery.cli.ClaudeContainerWorker"
                 ) as built:
                     code = main(arguments, config_path=self.config)
                 self.assertEqual(code, 2)

@@ -1,17 +1,17 @@
-"""Tests for tools.harness.contract."""
+"""Tests for botbattery.contract."""
 
 import tempfile
 import unittest
 from pathlib import Path
 
-from tools.harness.contract import (
+from botbattery.contract import (
     ContractError,
     load_contract,
     load_task,
     protected_changes,
     run_limits,
 )
-from tools.harness.workspace import Workspace, git
+from botbattery.workspace import Workspace, git
 
 TASK = 'id = "t-1"\ntitle = "T"\ncontract = "default"\nprompt = "Do it"\n'
 CONTRACT = """\

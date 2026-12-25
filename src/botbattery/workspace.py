@@ -25,7 +25,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import IO, Any, Self
 
-from tools.harness import hostile
+from botbattery import hostile
 
 GIT_TIMEOUT = 60  # seconds for one Git call
 MAX_ENTRIES = 100_000  # files and folders in a clone, ignored ones included

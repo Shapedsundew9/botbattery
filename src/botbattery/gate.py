@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
-from tools.harness.checks import CheckResult, CheckStatus
-from tools.harness.contract import Contract, protected_changes
-from tools.harness.permissions import SUBMIT_NAME
-from tools.harness.workspace import Workspace, WorkspaceError, is_settings_path
+from botbattery.checks import CheckResult, CheckStatus
+from botbattery.contract import Contract, protected_changes
+from botbattery.permissions import SUBMIT_NAME
+from botbattery.workspace import Workspace, WorkspaceError, is_settings_path
 
 MAX_SUMMARY = 4000
 MAX_FILES = 100_000

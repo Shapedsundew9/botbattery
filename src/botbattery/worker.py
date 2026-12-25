@@ -6,7 +6,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
-from tools.harness.contract import Limits
+from botbattery.contract import Limits
 
 
 class WorkerError(Exception):

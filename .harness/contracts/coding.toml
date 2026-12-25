@@ -19,7 +19,7 @@ tokens = 5000000  # all four counts together, cache reads included
 #
 # So that the tree cannot stand in for the standard library, `-P` keeps its root off
 # `sys.path`, its folders are appended at the end, and child processes of the tests find
-# `tools` through a .pth file (PYTHONPATH would come before the standard library).
+# the packages through a .pth file (PYTHONPATH would come before the standard library).
 # So that an early exit is no pass, the file /tmp/all-tests-ran is written only at the end.
 [[checks]]
 name = "unit"

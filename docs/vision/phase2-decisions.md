@@ -23,3 +23,6 @@ Choices the orchestrator made during the unattended M2 run. All can be reversed.
 - **Token risk (Q-5):** accepted for the first real task, while the user watches.
 - **Settings files (DEC-2.11, D-8):** confirmed. They are left out of the worker's clone and put back in the commit.
 - **Merging (DEC-2.3):** by hand for now. The user reads the diff of `botbattery/<task>`, tests included, and merges it.
+- **Names:** the distribution is now `botbattery` in place of `Python-Base`, the harness moved from `src/tools/harness/` to
+  `src/botbattery/`, and the template command `protoproject` with `src/cli.py` is gone. This replaces DEC-2.1. Plans and reports written
+  before keep the old names. The guards and reports stay in `src/tools/`.

@@ -1,4 +1,4 @@
-"""Tests for tools.harness.acp_worker, against the fake agent over real pipes."""
+"""Tests for botbattery.acp_worker, against the fake agent over real pipes."""
 
 import json
 import os
@@ -10,11 +10,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.harness import acp_worker as module
-from tools.harness.acp_worker import AcpSession, Timings
-from tools.harness.contract import Limits
-from tools.harness.permissions import worker_options
-from tools.harness.worker import Handlers, StopReason, Usage, WorkerError, WorkerSpec
+from botbattery import acp_worker as module
+from botbattery.acp_worker import AcpSession, Timings
+from botbattery.contract import Limits
+from botbattery.permissions import worker_options
+from botbattery.worker import Handlers, StopReason, Usage, WorkerError, WorkerSpec
 
 TEST_TIMEOUT = 30
 AGENT = str(Path(__file__).with_name("fake_acp_agent.py"))

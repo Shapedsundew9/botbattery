@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from tools.harness.workspace import WorkspaceError, git
+from botbattery.workspace import WorkspaceError, git
 
 CONFIG_PATH = Path("~/.config/botbattery/config.toml")
 DATA_FOLDER = ".botbattery"

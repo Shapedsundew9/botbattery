@@ -1,4 +1,4 @@
-"""Tests for tools.harness.hostile."""
+"""Tests for botbattery.hostile."""
 
 import os
 import signal
@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.harness import hostile
-from tools.harness.hostile import Limits, copy_files
+from botbattery import hostile
+from botbattery.hostile import Limits, copy_files
 
 
 def stop_test(signum, frame):
