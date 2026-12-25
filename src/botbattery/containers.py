@@ -301,7 +301,7 @@ class ClaudeContainerWorker(ContainerWorker):
         log_folder: Path | None = None,
         timings: Timings = Timings(),
     ) -> None:
-        """``accept_token_risk`` must be `TOKEN_RISK`, from the user's configuration."""
+        """``accept_token_risk`` must be `TOKEN_RISK`, from the project's settings."""
         super().__init__(
             image, ["claude-agent-acp"], volume=volume, docker=docker,
             mountinfo=mountinfo, log_folder=log_folder, timings=timings,
@@ -312,7 +312,8 @@ class ClaudeContainerWorker(ContainerWorker):
         """Return the token, to give to the `Recorder` as a secret. Raises WorkerError."""
         if self.accept_token_risk != TOKEN_RISK:
             raise WorkerError(
-                f"a Claude worker needs the accepted risk, exactly this text: {TOKEN_RISK!r}"
+                "a Claude worker needs the accepted risk in .harness/project.toml, "
+                f"exactly this text: {TOKEN_RISK!r}"
             )
         value = os.environ.get(_TOKEN_SOURCE, "").strip()
         if not value or not all("!" <= char <= "~" for char in value):

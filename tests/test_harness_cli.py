@@ -50,7 +50,9 @@ class CliCase(engine_tests.Case):
     def command(self, *argv, **replaced):
         """Run the command and return its exit code, output and errors."""
         arguments = {
-            "build_worker": lambda config, data: self.worker,
+            "build_worker": lambda config, project, data: self.worker,
+            "read_quota": self.quota,
+            "sleep": self.sleep,
             "build_check_runner": lambda config, run_id: self.runner,
             "stop_containers": self.stopped.append,
             "config_path": self.config,
@@ -59,6 +61,11 @@ class CliCase(engine_tests.Case):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = main([str(argument) for argument in argv], **arguments)
         return code, out.getvalue(), err.getvalue()
+
+    def commit_project(self, content):
+        (self.repo / ".harness" / "project.toml").write_text(content)
+        git(self.repo, "add", ".harness/project.toml")
+        git(self.repo, *engine_tests.IDENTITY, "commit", "--quiet", "-m", "settings")
 
     def run_command(self, *more, **replaced):
         return self.command("run", self.task_file, *more, **replaced)
@@ -142,28 +149,55 @@ class RunTests(CliCase):
         self.assertIn("cancelled:", out)
 
 
+class FinalTaskTests(CliCase):
+    def test_a_final_task_needs_no_settings_and_no_worker(self):
+        git(self.repo, "rm", "--quiet", ".harness/project.toml")
+        git(self.repo, *engine_tests.IDENTITY, "commit", "--quiet", "-m", "no settings")
+        base = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.data.mkdir()
+        with Store.open(self.database) as store:
+            store.add_task(
+                "t", title="Title", base_commit=base, contract="code", prompt="Do it.",
+                branch="botbattery/t", limits={},
+            )
+            store.transition("t", State.READY, State.CANCELLED, "by hand")
+        build_worker = mock.Mock()
+        code, out, err = self.run_command(build_worker=build_worker)
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("cancelled: by hand", out)
+        self.assertIn("is not run again", out)
+        self.task_file.write_text(TASK.replace("Do it.", "Do else."))
+        code, _, err = self.run_command(build_worker=build_worker)
+        self.assertEqual(code, 2)
+        self.assertIn("other content", err)
+        build_worker.assert_not_called()
+
+
 class RefusalTests(CliCase):
     def test_without_the_accepted_risk_nothing_is_created(self):
         for content in (None, 'accept_token_risk = "yes"\n'):
             with self.subTest(content):
                 if content:
-                    self.config.write_text(content)
+                    self.commit_project(content + engine_tests.PROJECT)
                 arguments = ["run", str(self.task_file)]
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err), mock.patch(
                     "botbattery.cli.ClaudeContainerWorker"
                 ) as built:
-                    code = main(arguments, config_path=self.config)
+                    code = main(arguments, config_path=self.config, read_quota=self.quota)
                 self.assertEqual(code, 2)
                 built.assert_not_called()
                 for text in ("Q-5", "docs/vision/phase1-decisions.md", "read its own token"):
                     self.assertIn(text, err.getvalue())
                 self.assertEqual(err.getvalue().count("\n"), 1)
+                self.assertIn(".harness/project.toml", err.getvalue())
                 self.assertFalse(self.data.exists())
                 self.assertEqual(git(self.repo, "for-each-ref").count(b"\n"), 1)
 
     def test_without_a_usable_token_nothing_is_created(self):
-        self.config.write_text('accept_token_risk = "the worker can read its own token"\n')
+        self.commit_project(
+            'accept_token_risk = "the worker can read its own token"\n' + engine_tests.PROJECT
+        )
         for value in ("", "made-up value"):
             with self.subTest(value), mock.patch("botbattery.containers.run_docker") as docker, \
                     mock.patch.dict(os.environ, {"BOTBATTERY_WORKER_TOKEN": value}):
@@ -349,9 +383,7 @@ class VersionTests(unittest.TestCase):
 class ConfigTests(CliCase):
     def test_defaults_and_values(self):
         self.assertEqual(load_config(self.config), Config())
-        self.assertEqual(Config().model, "claude-haiku-5-5")
         self.assertEqual(Config().image, "botbattery-worker")
-        self.assertIsNone(Config().accept_token_risk)
         self.config.write_text('image = "other"\n')
         self.assertEqual(load_config(self.config).image, "other")
 
@@ -360,6 +392,13 @@ class ConfigTests(CliCase):
             with self.subTest(content):
                 self.config.write_text(content)
                 with self.assertRaises(ConfigError):
+                    load_config(self.config)
+
+    def test_a_key_that_moved_is_refused_with_a_hint(self):
+        for content in ('model = "m"\n', 'accept_token_risk = "x"\n'):
+            with self.subTest(content):
+                self.config.write_text(content)
+                with self.assertRaisesRegex(ConfigError, "moved to .harness/project.toml"):
                     load_config(self.config)
 
 

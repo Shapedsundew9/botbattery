@@ -24,6 +24,8 @@ from botbattery.config import (
 from botbattery.containers import TOKEN_RISK, ClaudeContainerWorker, clean_output
 from botbattery.contract import TaskFile, load_task
 from botbattery.engine import Engine, EngineError
+from botbattery.project import Project, load_project
+from botbattery.quota import Reading, take_reading
 from botbattery.recorder import redact
 from botbattery.store import (
     FINAL_STATES,
@@ -65,17 +67,17 @@ class _VersionAction(argparse.Action):
         parser.exit()
 
 
-def claude_worker(config: Config, data: Path) -> Worker:
-    """Return the only worker the command builds, if the user has accepted its risk."""
-    if config.accept_token_risk != TOKEN_RISK:
+def claude_worker(config: Config, project: Project, data: Path) -> Worker:
+    """Return the only worker the command builds, if the project accepts its risk."""
+    if project.accept_token_risk != TOKEN_RISK:
         raise ConfigError(
             "no Claude worker without the accepted risk (question Q-5 in "
             "docs/vision/phase1-decisions.md): the worker can read its own token and, with "
             f'an open network, send it away. To accept, set accept_token_risk = "{TOKEN_RISK}" '
-            "in ~/.config/botbattery/config.toml"
+            "in .harness/project.toml and commit it"
         )
     return ClaudeContainerWorker(
-        config.image, accept_token_risk=config.accept_token_risk,
+        config.image, accept_token_risk=project.accept_token_risk,
         log_folder=data / "runs",
     )
 
@@ -143,6 +145,16 @@ def _outcome(store: Store, repo: Path, task_id: str) -> int:
     return EXIT_REFUSED
 
 
+def _not_run_again(store: Store, repo: Path, task_id: str) -> int:
+    """Print the outcome of a final task and that it stays as it is; return the exit code."""
+    code = _outcome(store, repo, task_id)
+    _say(
+        f"task {task_id} is {store.task(task_id).state} and is not run again; "
+        "for another attempt give it a new id"
+    )
+    return code
+
+
 @contextlib.contextmanager
 def _sigterm_as_interrupt() -> Iterator[None]:
     def interrupt(signum: int, frame: object) -> None:
@@ -159,24 +171,38 @@ def _run(
     args: argparse.Namespace,
     secrets: list[str],
     config_path: Path,
-    build_worker: Callable[[Config, Path], Worker],
+    build_worker: Callable[[Config, Project, Path], Worker],
     build_check_runner: Callable[[Config, str], CheckRunner],
     stop_containers: Callable[[str], None],
+    read_quota: Callable[[float, float], Reading],
+    sleep: Callable[[float], None],
 ) -> int:
     config = load_config(config_path)
     asked = load_task(args.task_file)
     repo = _repository()
     data = data_folder(repo)
-    # Before anything is created: a worker that may not be used stops here.
-    worker = build_worker(config, data)
+    base = asked.base
+    if (data / DATABASE).exists():
+        with _open_store(data / DATABASE) as store:
+            stored = None
+            with contextlib.suppress(UnknownTask):
+                stored = store.task(asked.id)
+            if stored and stored.state in FINAL_STATES:  # needs no settings and no worker
+                _add_task(store, repo, asked)  # other content under this ID is an error
+                return _not_run_again(store, repo, asked.id)
+        if base is None and stored:
+            base = stored.base_commit
+    # Before anything is created: bad settings or a worker that may not be used stop here.
+    project = load_project(repo, resolve_base(repo, base))
+    worker = build_worker(config, project, data)
     if hasattr(worker, "secrets"):
         secrets += worker.secrets()
     data.mkdir(exist_ok=True)
     with _open_store(data / DATABASE) as store, _sigterm_as_interrupt():
         engine = Engine(
             store, repo, data, worker, partial(build_check_runner, config),
-            stop_containers=stop_containers, model=config.model, secrets=secrets,
-            report=_say,
+            stop_containers=stop_containers, read_quota=read_quota, sleep=sleep,
+            secrets=secrets, report=_say,
         )
         for line in engine.recover():
             _say(f"recovery: {line}")
@@ -184,12 +210,7 @@ def _run(
             raise EngineError(f"the last run of {asked.id} could not be recovered: {reason}")
         task = _add_task(store, repo, asked)
         if task.state in FINAL_STATES:
-            code = _outcome(store, repo, task.id)
-            _say(
-                f"task {task.id} is {task.state} and is not run again; "
-                "for another attempt give it a new id"
-            )
-            return code
+            return _not_run_again(store, repo, task.id)
         if task.state == State.WAITING_HUMAN:
             if not args.retry:
                 return _outcome(store, repo, task.id)
@@ -215,10 +236,7 @@ def _status() -> int:
         _say("ID STATE RUNS TURNS TOKENS AGE REASON")
         for task in store.tasks():
             runs = store.runs(task.id)
-            tokens = sum(
-                usage.input_tokens + usage.output_tokens + usage.cache_read + usage.cache_write
-                for usage in (store.usage_totals(run.id) for run in runs)
-            )
+            tokens = sum(store.usage_totals(run.id).total for run in runs)
             events = store.events(task.id)
             _say(
                 f"{task.id} {task.state} {len(runs)} {sum(run.turns for run in runs)} "
@@ -245,7 +263,7 @@ def _cancel(task_id: str) -> int:
         return EXIT_ACCEPTED
     with store:
         state = store.task(task_id).state
-        if state in (State.READY, State.WAITING_HUMAN):
+        if state in (State.READY, State.WAITING_HUMAN, State.WAITING_QUOTA):
             store.transition(task_id, state, State.CANCELLED, "cancelled by the user")
             _say(f"{task_id} is cancelled")
         elif state == State.COMMITTING:
@@ -275,10 +293,12 @@ def _parser() -> argparse.ArgumentParser:
 def main(
     argv: Sequence[str] | None = None,
     *,
-    build_worker: Callable[[Config, Path], Worker] = claude_worker,
+    build_worker: Callable[[Config, Project, Path], Worker] = claude_worker,
     build_check_runner: Callable[[Config, str], CheckRunner] = container_check_runner,
     stop_containers: Callable[[str], None] = containers.stop,
     config_path: Path = CONFIG_PATH,
+    read_quota: Callable[[float, float], Reading] = take_reading,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Run the command and return its exit code.
 
@@ -295,7 +315,10 @@ def main(
             return _status()
         if args.command == "cancel":
             return _cancel(args.task_id)
-        return _run(args, secrets, config_path, build_worker, build_check_runner, stop_containers)
+        return _run(
+            args, secrets, config_path, build_worker, build_check_runner, stop_containers,
+            read_quota, sleep,
+        )
     except KeyboardInterrupt:
         code, message = EXIT_SIGNAL, "stopped; the next run recovers"
     except HarnessRunning as error:

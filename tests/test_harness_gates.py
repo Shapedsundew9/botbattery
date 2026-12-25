@@ -78,6 +78,9 @@ class GateCase(unittest.TestCase):
         )
         (self.repo / ".harness" / "contracts").mkdir(parents=True)
         (self.repo / ".harness" / "contracts" / "code.toml").write_text(self.contract)
+        (self.repo / ".harness" / "project.toml").write_text(
+            '[models]\ncoder = "fake"\nreviewer = "fake"\n'
+        )
         (self.repo / ".gitignore").write_text(".botbattery/\n")
         (self.repo / "a.txt").write_text("a\n")
         git(self.repo, "init", "--quiet", "--initial-branch=main", "--template=")
@@ -93,12 +96,12 @@ class GateCase(unittest.TestCase):
             except ProcessLookupError:
                 pass
 
-    def start(self, turns, hold=None):
+    def start(self, turns, hold=None, **more):
         """Start `botbattery run` as a process of its own."""
         plan = self.root / "plan.json"
         plan.write_text(json.dumps({
             "turns": turns, "hold": hold, "reached": str(self.reached),
-            "prompts": str(self.prompts),
+            "prompts": str(self.prompts), **more,
         }))
         environment = os.environ | {harness_child.MARK: self.mark, "TMPDIR": str(self.tmp)}
         with (self.root / "output").open("wb") as output:
@@ -336,6 +339,25 @@ class Gate2KilledHarnessTests(GateCase):
         self.assertEqual(self.output("rev-parse", "botbattery/t"), commit)
 
 
+class ParkedHarnessTests(GateCase):
+    """A harness that is killed while it waits for quota goes on when it is started again."""
+
+    def test_killed_while_parked(self):
+        process = self.start(GOOD, hold="parked", readings=["pause"])
+        self.wait_for(process, self.reached.exists)
+        self.assertEqual(self.state(), State.WAITING_QUOTA)
+        process.send_signal(signal.SIGKILL)
+        self.assertEqual(process.wait(WAIT), -signal.SIGKILL)
+        self.assertEqual((self.state(), self.runs()), (State.WAITING_QUOTA, []))
+        self.assertEqual(self.prompted(), [])
+
+        code, output = self.run_harness(GOOD)
+        self.assertEqual(code, 0, output)
+        self.assertIn("accepted: branch botbattery/t", output)
+        (run,) = self.runs()
+        self.assertEqual(run.verdict, Verdict.ACCEPTED)
+
+
 class Gate3BadWorkRefusedTests(GateCase):
     """Bad work gets one repair and is then rejected, with its cause, and no branch."""
 
@@ -351,7 +373,7 @@ class Gate3BadWorkRefusedTests(GateCase):
         self.assertIn("Write good into work.txt.", first)
         self.assertTrue(repair.startswith("Your work was not accepted."), repair)
         (run,) = self.runs()
-        self.assertEqual((run.verdict, run.repair_used), (Verdict.REJECTED, True))
+        self.assertEqual((run.verdict, run.check_repairs), (Verdict.REJECTED, 1))
 
         expected = {"refs/heads/main"}
         if saved:

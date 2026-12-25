@@ -12,11 +12,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from botbattery import store as store_module
 from botbattery.store import (
-    TRANSITIONS,
     BadTransition,
     HarnessRunning,
+    Role,
     State,
     Store,
     StoreError,
@@ -49,6 +51,7 @@ PATHS = {
         State.COMMITTING,
     ],
     State.WAITING_HUMAN: [State.WAITING_HUMAN],
+    State.WAITING_QUOTA: [State.WAITING_QUOTA],
     State.REJECTED: [State.PREPARING, State.REJECTED],
     State.CANCELLED: [State.CANCELLED],
 }
@@ -56,12 +59,13 @@ PATHS[State.ACCEPTED] = [*PATHS[State.COMMITTING], State.ACCEPTED]
 
 # The allowed pairs as the brief states them, written again on purpose.
 ALLOWED = {
-    "ready": "preparing cancelled waiting_human",
+    "ready": "preparing cancelled waiting_human waiting_quota",
     "preparing": "working ready rejected cancelled",
-    "working": "checking ready rejected cancelled",
+    "working": "checking ready rejected cancelled waiting_quota",
     "checking": "committing working ready rejected cancelled",
     "committing": "accepted rejected",
     "waiting_human": "ready cancelled",
+    "waiting_quota": "ready cancelled",
 }
 
 
@@ -116,10 +120,34 @@ class TransitionTests(StoreTestCase):
                             store.transition(task_id, source, target, "why")
                         self.assertEqual(snapshot(store, task_id), before)
 
-    def test_waiting_quota_is_known_but_unreachable(self):
-        self.assertNotIn(
-            State.WAITING_QUOTA, set().union(*TRANSITIONS.values(), TRANSITIONS)
-        )
+    def test_waiting_quota_from_working_ends_the_run_as_interrupted(self):
+        store = self.store_with_task(State.WORKING)
+        store.transition("a", State.WORKING, State.WAITING_QUOTA, "plan limit", turns=2)
+        (run,) = store.runs("a")
+        self.assertEqual((run.verdict, run.reason, run.turns), (Verdict.INTERRUPTED, "plan limit", 2))
+        self.assertIsNotNone(run.ended_at)
+        store.transition("a", State.WAITING_QUOTA, State.READY, "quota")
+        self.assertEqual(store.runs("a"), [run])
+
+    def test_a_run_has_as_many_repairs_as_asked_for(self):
+        for repairs in (0, 2):
+            with self.subTest(repairs):
+                store = self.open_store()
+                task_id = f"r{repairs}"
+                store.add_task(task_id, **TASK)
+                advance(store, task_id, State.CHECKING)
+                for _ in range(repairs):
+                    store.transition(task_id, State.CHECKING, State.WORKING, "r", repairs=repairs)
+                    store.transition(task_id, State.WORKING, State.CHECKING, "again")
+                with self.assertRaises(BadTransition):
+                    store.transition(task_id, State.CHECKING, State.WORKING, "r", repairs=repairs)
+                self.assertEqual(store.runs(task_id)[0].check_repairs, repairs)
+                store.close()
+
+    def test_a_run_has_a_role_and_a_model(self):
+        store = self.store_with_task()
+        run = store.run(store.start_run("a", model="m1"))
+        self.assertEqual((run.role, run.model), (Role.CODER, "m1"))
 
     def test_wrong_from_state_changes_nothing(self):
         store = self.store_with_task(State.WORKING)
@@ -136,10 +164,10 @@ class TransitionTests(StoreTestCase):
     def test_a_run_has_one_repair(self):
         store = self.store_with_task(State.CHECKING)
         run_id = store.runs("a")[0].id
-        self.assertFalse(store.run(run_id).repair_used)
+        self.assertEqual(store.run(run_id).check_repairs, 0)
         store.transition("a", State.CHECKING, State.WORKING, "repair", turns=3)
         self.assertEqual(
-            (store.run(run_id).repair_used, store.run(run_id).turns), (True, 3)
+            (store.run(run_id).check_repairs, store.run(run_id).turns), (1, 3)
         )
         store.transition("a", State.WORKING, State.CHECKING, "again")
         with self.assertRaises(BadTransition):
@@ -242,7 +270,22 @@ class RunTests(StoreTestCase):
                 cache_write=40,
                 model="m",
             )
-        self.assertEqual(store.usage_totals(run_id), Usage(20, 40, 60, 80))
+        self.assertEqual(store.usage_totals(run_id), Usage(20, 40, 60, 80, cost=None))
+        self.assertEqual(store.usage_totals(run_id).total, 200)
+
+    def test_a_row_of_the_same_turn_is_replaced_and_cost_is_summed(self):
+        store = self.store_with_task(State.WORKING)
+        run_id = store.runs("a")[0].id
+        row = {"input_tokens": 1, "output_tokens": 2, "cache_read": 3, "cache_write": 4,
+               "model": "m"}
+        store.add_usage(run_id, turn=1, **row, complete=False)
+        self.assertEqual(store.usage_totals(run_id), Usage(1, 2, 3, 4, None, False))
+        store.add_usage(run_id, turn=1, **row, cost=0.25)
+        self.assertEqual(store.usage_totals(run_id), Usage(1, 2, 3, 4, 0.25, True))
+        store.add_usage(run_id, turn=2, **row, cost=0.5)
+        self.assertEqual(store.usage_totals(run_id), Usage(2, 4, 6, 8, 0.75, True))
+        store.add_usage(run_id, turn=3, **row, complete=False)
+        self.assertEqual(store.usage_totals(run_id), Usage(3, 6, 9, 12, None, False))
 
     def test_receipts_cannot_be_changed_and_runs_cannot_be_deleted(self):
         store = self.store_with_task(State.CHECKING)
@@ -411,7 +454,7 @@ class FailureTests(StoreTestCase):
 
         def newer() -> None:
             Store.open(self.path).close()
-            database("PRAGMA user_version = 2")
+            database("PRAGMA user_version = 3")
 
         def older() -> None:
             Store.open(self.path).close()
@@ -432,6 +475,180 @@ class FailureTests(StoreTestCase):
                     with self.assertRaisesRegex(StoreError, message):
                         opener(self.path)
                 self.assertEqual(self.path.read_bytes(), content)
+
+
+# A database of version 1, written out so that later changes of the code do not change it.
+VERSION_1 = """
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, base_commit TEXT NOT NULL,
+    contract TEXT NOT NULL, prompt TEXT NOT NULL, branch TEXT NOT NULL,
+    limits TEXT NOT NULL, state TEXT NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks (id),
+    started_at TEXT NOT NULL, ended_at TEXT, verdict TEXT, reason TEXT,
+    repair_used INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX one_open_run ON runs (task_id) WHERE ended_at IS NULL;
+CREATE TRIGGER runs_are_kept BEFORE DELETE ON runs
+    BEGIN SELECT RAISE(ABORT, 'runs are never deleted'); END;
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks (id),
+    run_id TEXT REFERENCES runs (id), time TEXT NOT NULL, from_state TEXT NOT NULL,
+    to_state TEXT NOT NULL, reason TEXT NOT NULL);
+CREATE TABLE receipts (
+    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs (id), time TEXT NOT NULL,
+    tree TEXT NOT NULL, base TEXT NOT NULL, outcome TEXT NOT NULL, summary TEXT NOT NULL,
+    files TEXT NOT NULL, contract_version TEXT NOT NULL);
+CREATE TRIGGER receipts_are_fixed BEFORE UPDATE ON receipts
+    BEGIN SELECT RAISE(ABORT, 'receipts are never changed'); END;
+CREATE TRIGGER receipts_are_kept BEFORE DELETE ON receipts
+    BEGIN SELECT RAISE(ABORT, 'receipts are never deleted'); END;
+CREATE TABLE commit_plans (run_id TEXT PRIMARY KEY REFERENCES runs (id), fields TEXT NOT NULL);
+CREATE TABLE usage (
+    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs (id), turn INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read INTEGER NOT NULL,
+    cache_write INTEGER NOT NULL, model TEXT NOT NULL);
+PRAGMA application_id = 1651471458;
+PRAGMA user_version = 1;
+INSERT INTO tasks VALUES ('a', 't', 'abc', 'python', 'do it', 'task/1', '{"turns": 5}',
+    'accepted', 0, '2026-01-01T00:00:00+00:00');
+INSERT INTO runs VALUES ('run-1', 'a', 't0', 't1', 'accepted', 'ok', 1, 7);
+INSERT INTO events VALUES (1, 'a', 'run-1', 't0', 'ready', 'preparing', 'r1');
+INSERT INTO events VALUES (2, 'a', 'run-1', 't0', 'preparing', 'working', 'r2');
+INSERT INTO events VALUES (3, 'a', 'run-1', 't0', 'working', 'checking', 'r3');
+INSERT INTO events VALUES (4, 'a', 'run-1', 't0', 'checking', 'committing', 'r4');
+INSERT INTO events VALUES (5, 'a', 'run-1', 't1', 'committing', 'accepted', 'r5');
+INSERT INTO receipts VALUES (1, 'run-1', 't0', 'tree', 'abc', 'done', 's', '["a"]', '1');
+INSERT INTO commit_plans VALUES ('run-1', '{"tree": "tree"}');
+INSERT INTO usage VALUES (1, 'run-1', 1, 10, 20, 30, 40, 'old-model');
+"""
+TABLES = ("tasks", "runs", "events", "receipts", "commit_plans", "usage")
+
+
+def contents(path: Path) -> dict[str, list[tuple]]:
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        return {name: db.execute(f"SELECT * FROM {name}").fetchall() for name in TABLES}
+
+
+def schema(path: Path) -> tuple:
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        rows = db.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name")
+        # Without white space, in which the literal SQL below differs from the code's.
+        objects = [(kind, name, "".join((sql or "").split())) for kind, name, sql in rows]
+        columns = [db.execute(f"PRAGMA table_info({name})").fetchall() for name in TABLES]
+        return objects, columns, db.execute("PRAGMA user_version").fetchone()
+
+
+def make_version_1(path: Path) -> None:
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.executescript(VERSION_1)
+
+
+class UpgradeTests(StoreTestCase):
+    def setUp(self):
+        super().setUp()
+        make_version_1(self.path)
+        self.backup = self.folder / "state.db.v1.bak"
+        self.old = contents(self.path)
+
+    def assert_old(self, path):
+        self.assertEqual(schema(path)[2], (1,))
+        self.assertEqual(contents(path), self.old)
+
+    def assert_upgraded(self):
+        store = self.open_store()
+        (run,) = store.runs("a")
+        self.assertEqual(
+            (run.verdict, run.reason, run.check_repairs, run.turns, run.role, run.model),
+            (Verdict.ACCEPTED, "ok", 1, 7, Role.CODER, "old-model"),
+        )
+        self.assertEqual(store.task("a").state, State.ACCEPTED)
+        self.assertEqual([e.reason for e in store.events("a")], ["r1", "r2", "r3", "r4", "r5"])
+        self.assertEqual(store.latest_receipt("run-1").files, ["a"])
+        self.assertEqual(store.commit_plan("run-1"), {"tree": "tree"})
+        self.assertEqual(store.usage_totals("run-1"), Usage(10, 20, 30, 40, None, True))
+        store.close()
+
+    def test_every_value_is_kept_and_the_backup_is_the_old_database(self):
+        self.backup.write_text("an earlier one is replaced")
+        self.assert_upgraded()
+        self.assert_old(self.backup)
+        self.assertEqual(
+            sorted(path.name for path in self.folder.iterdir() if "bak" in path.name),
+            [self.backup.name],
+        )
+
+    def test_what_is_only_in_the_wal_file_is_in_the_backup(self):
+        other = sqlite3.connect(self.path, isolation_level=None)
+        self.addCleanup(other.close)  # an open connection keeps the WAL from the file
+        other.execute("PRAGMA wal_autocheckpoint = 0")
+        other.execute("UPDATE tasks SET title = 'only in the wal'")
+        self.assertNotIn(b"only in the wal", self.path.read_bytes())
+        self.open_store().close()
+        self.assertEqual(contents(self.backup)["tasks"][0][1], "only in the wal")
+
+    def test_new_and_upgraded_are_the_same(self):
+        self.open_store().close()
+        Store.open(self.folder / "new.db").close()
+        self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+    def test_readonly_and_cancel_do_not_upgrade(self):
+        content = self.path.read_bytes()
+        for call in (Store.open_readonly, lambda path: request_cancel(path, "a")):
+            with self.assertRaisesRegex(StoreError, "next `botbattery run` upgrades it"):
+                call(self.path)
+        self.assertEqual(self.path.read_bytes(), content)
+        self.assertFalse(self.backup.exists())
+
+    def test_without_a_backup_nothing_is_upgraded(self):
+        self.backup.mkdir()  # the rename onto it fails
+        with self.assertRaisesRegex(StoreError, "nothing is upgraded"):
+            Store.open(self.path)
+        self.assert_old(self.path)
+        self.backup.rmdir()
+        self.assert_upgraded()
+
+    def test_a_failing_statement_leaves_the_old_version(self):
+        (step,) = store_module._STEPS
+        broken = (step[:3] + ("SELECT * FROM missing",) + step[3:],)
+        with mock.patch.object(store_module, "_STEPS", broken):
+            with self.assertRaises(StoreError):
+                Store.open(self.path)
+        self.assert_old(self.path)
+        self.assert_upgraded()
+
+    def test_a_kill_at_any_moment_leaves_a_whole_database(self):
+        # The child dies when a statement with this text starts, or after the upgrade.
+        cases = {"before": "BEGIN IMMEDIATE", "inside": "one_row_per_turn", "after": None}
+        code = textwrap.dedent("""
+            import os, signal, sys
+            from botbattery import store
+            path, text = sys.argv[1], sys.argv[2]
+            real = store._connect
+            def connect(*args, **kwargs):
+                db = real(*args, **kwargs)
+                db.set_trace_callback(
+                    lambda sql: text and text in sql and os.kill(os.getpid(), signal.SIGKILL))
+                return db
+            store._connect = connect
+            opened = store.Store.open(path)
+            os.kill(os.getpid(), signal.SIGKILL)
+        """)
+        for name, text in cases.items():
+            with self.subTest(name):
+                for file in self.folder.iterdir():
+                    file.unlink()
+                make_version_1(self.path)
+                done = subprocess.run(
+                    [sys.executable, "-c", code, str(self.path), text or ""], timeout=30
+                )
+                self.assertEqual(done.returncode, -signal.SIGKILL)
+                self.assertEqual(schema(self.path)[2], (2,) if name == "after" else (1,))
+                if name != "after":
+                    self.assertEqual(contents(self.path), self.old)
+                self.assert_old(self.backup)
+                self.assert_upgraded()
 
 
 class ProcessTests(StoreTestCase):

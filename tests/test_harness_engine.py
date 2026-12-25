@@ -15,6 +15,7 @@ from botbattery import engine as engine_module
 from botbattery.checks import CheckResult, CheckStatus
 from botbattery.containers import DockerError
 from botbattery.engine import Engine, EngineError
+from botbattery.quota import Reading
 from botbattery.recorder import read_transcript
 from botbattery.store import State, Store, StoreError, Verdict, request_cancel
 from botbattery.worker import StopReason, TurnResult, Usage, WorkerError
@@ -32,6 +33,10 @@ name = "unit"
 command = ["run-tests"]
 timeout_seconds = 5
 """
+PROJECT = """[models]
+coder = "m"
+reviewer = "r"
+"""
 
 
 # In memory, if there is such a folder: the harness syncs to disk very often.
@@ -46,12 +51,14 @@ def setUpModule():
     (TEMPLATE / ".harness" / "contracts").mkdir(parents=True)
     (TEMPLATE / "locked").mkdir()
     (TEMPLATE / ".harness" / "contracts" / "code.toml").write_text(CONTRACT)
+    (TEMPLATE / ".harness" / "project.toml").write_text(PROJECT)
     (TEMPLATE / "locked" / "key").write_text("k\n")
     (TEMPLATE / "a.txt").write_text("a\n")
     (TEMPLATE / ".gitignore").write_text(".botbattery/\n*.log\n")
     git(TEMPLATE, "init", "--quiet", "--initial-branch=main", "--template=")
     git(TEMPLATE, "add", "-A")
-    git(TEMPLATE, *IDENTITY, "commit", "--quiet", "-m", "base")
+    # No maintenance in the background: the tests copy the folder at once.
+    git(TEMPLATE, *IDENTITY, "-c", "maintenance.auto=false", "commit", "--quiet", "-m", "base")
 
 
 class Crash(BaseException):
@@ -138,6 +145,19 @@ class Runner:
         return CheckResult(check.name, status, 0, 0.0, f"{status} output", output_path)
 
 
+class Quota:
+    """A scripted reader of the quota: the statuses in turn, the last one repeats."""
+
+    def __init__(self, *statuses):
+        self.statuses = list(statuses) or ["ok"]
+        self.calls = []  # the thresholds of each reading
+
+    def __call__(self, five_hour, week):
+        self.calls.append((five_hour, week))
+        status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        return Reading(status, 50, 50, reason="scripted s3cret")
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         if getattr(self, "store", None):  # called again for a subtest
@@ -152,6 +172,7 @@ class Case(unittest.TestCase):
         self.base = git(self.repo, "rev-parse", "HEAD").decode().strip()
         self.worker, self.runner = Worker(), Runner()
         self.stopped, self.now = [], 0.0
+        self.quota, self.slept, self.lines = Quota(), [], []
         self.store = None
         self.addCleanup(lambda: self.store and self.store.close())
         self.engine = self.restart()
@@ -164,13 +185,18 @@ class Case(unittest.TestCase):
         self.store = Store.open(self.database)
         self.engine = Engine(
             self.store, self.repo, self.data, self.worker, lambda run_id: self.runner,
-            stop_containers=self.stop, model="m", secrets=["s3cret"],
+            stop_containers=self.stop, secrets=["s3cret"], report=self.lines.append,
+            read_quota=lambda *thresholds: self.quota(*thresholds), sleep=self.sleep,
             clock=lambda: self.now,
         )
         return self.engine
 
     def stop(self, run_id):
         self.stopped.append(run_id)
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
 
     def add_task(self, **limits):
         if not limits:
@@ -339,7 +365,7 @@ class RepairTests(Case):
         self.assertEqual(len(session.prompts), 2)
         self.assertIn("unit", session.prompts[1])
         self.assertEqual(session.limits[1][1:], (18, 10000 - 15))
-        self.assertTrue(self.runs()[0].repair_used)
+        self.assertEqual(self.runs()[0].check_repairs, 1)
         self.assertEqual(self.runs()[0].turns, 4)
 
     def test_only_one_repair(self):
@@ -429,7 +455,7 @@ class LimitTests(Case):
                 self.setUp()
                 self.assert_rejected(self.run_task(over(kind)), f"{kind} limit")
                 self.assertIn("no repair of: check 'unit' failed", self.reason())
-                self.assertFalse(self.runs()[0].repair_used)
+                self.assertEqual(self.runs()[0].check_repairs, 0)
                 self.assertEqual(len(self.worker.sessions[0].prompts), 1)
                 self.assertLessEqual(self.runs()[0].turns, 20)
 
@@ -483,8 +509,16 @@ class InterruptedTests(Case):
         self.assertEqual(self.run_task(fail), State.WAITING_HUMAN)
 
     def test_the_plan_limit_is_interrupted(self):
-        self.assertEqual(self.run_task(lambda *_: TurnResult(StopReason.PLAN_LIMIT)), State.READY)
-        self.assertEqual(self.reason(), "the plan limit was reached")
+        def turn(number, session):
+            if len(self.worker.sessions) == 1:
+                return TurnResult(StopReason.PLAN_LIMIT)
+            return good_turn(number, session)
+
+        self.assertEqual(self.run_task(turn), State.ACCEPTED)
+        first = self.runs()[0]
+        self.assertEqual(
+            (first.verdict, first.reason), (Verdict.INTERRUPTED, "the plan limit was reached")
+        )
         self.assert_clean()
 
     def test_a_worker_that_dies_after_it_answered_is_rejected(self):
@@ -987,6 +1021,10 @@ class Killer:
     @contextlib.contextmanager
     def around(self):
         patches = [
+            mock.patch.object(self.case, "quota", self.wrap(self.case.quota)),
+            mock.patch.object(self.case, "sleep", self.wrap(self.case.sleep)),
+        ]
+        patches += [
             mock.patch.object(Store, name, self.wrap(getattr(Store, name)))
             for name in ("transition", "add_receipt", "set_commit_plan", "add_usage")
         ]
@@ -1064,10 +1102,14 @@ def use_template(template):
 
 
 def try_point(item):
-    """Kill a run, and perhaps its recovery, then recover. Return what went wrong."""
-    turn, first, second = item
+    """Kill a run, and perhaps its recovery, then recover. Return what went wrong.
+
+    A fourth value of ``item`` is the statuses of the quota, else every reading is ok.
+    """
+    turn, first, second, *quota = item
     try:
         with point(turn) as case:
+            case.quota = Quota(*quota)
             killer = case.run_killed(first)
             if second:
                 killer = case.recover_killed(second)
@@ -1095,7 +1137,7 @@ class CrashTests(unittest.TestCase):
 
     def try_all(self, items):
         for item, error in zip(items, self.pool.map(try_point, items, chunksize=1)):
-            with self.subTest(turn=item[0].__name__, first=item[1], second=item[2]):
+            with self.subTest(turn=item[0].__name__, points=item[1:]):
                 if error:
                     self.fail(error)
 
@@ -1109,6 +1151,21 @@ class CrashTests(unittest.TestCase):
         self.assertGreater(count, 20)
         self.try_all([(good_turn, at, 0) for at in range(1, count + 1)])
 
+    def test_every_point_of_a_run_that_is_parked_first(self):
+        with point(good_turn) as case:
+            case.quota = Quota("pause", "unknown", "ok")
+            states = case.run_killed().states
+        self.assertIn(State.WAITING_QUOTA, states)
+        # From the end of the wait on, the run is the one of the first test.
+        count = states.index(State.PREPARING) + 1
+        self.assertGreater(count, 300)  # each slice of two waits of 600 s
+        first_sleeps = range(1, 8)
+        items = [
+            (good_turn, at, 0, "pause", "unknown", "ok")
+            for at in (*first_sleeps, *range(count - 6, count + 1))
+        ]
+        self.try_all(items)
+
     def test_every_point_of_a_repair(self):
         # Up to the first check, the run is the one of the test above.
         states = self.states(repaired_turn)
@@ -1118,6 +1175,7 @@ class CrashTests(unittest.TestCase):
 
     def test_every_point_of_a_recovery(self):
         states = self.states(good_turn)
+        self.assertNotIn(State.WAITING_QUOTA, states)
 
         def first_in(state):
             return states.index(state) + 1

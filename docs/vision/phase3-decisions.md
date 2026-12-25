@@ -7,8 +7,9 @@ Progress of [phase3-plan.md](phase3-plan.md), and the choices the orchestrator m
 | Package | State | Cost, list price | Quota before | Quota after |
 | :--- | :--- | :--- | :--- | :--- |
 | WP-3.1 | **Done**, 25 December 2026 | $6.57, estimate $3 to $4 | 5 h 97%, week 89% left | 5 h 76%, week 87% left |
+| WP-3.2 | **Done**, 25 December 2026 | $5.60, estimate $3 to $4 | 5 h 74%, week 86% left | 5 h 66%, week 85% left |
 
-Next: WP-3.2.
+Next: WP-3.3.
 
 ## WP-3.1: ACP SDK, live limits, token from the host
 
@@ -64,3 +65,60 @@ First review: no "must fix", five other findings, two of them wrong behaviour. A
 - Reviewers work well on a frozen copy: tests can be added meanwhile. Two tests of `test_spike_isolation` fail there, because the copy is outside `/workspaces`.
 - The suite takes about 25 seconds in place of 70 when its modules and slow classes run as separate processes, eight at a time.
 - The orchestrator cost $3.91 of the $6.57. Most of it was reading code, the SDK and the adapter for the brief.
+
+## WP-3.2: Project settings, migration and quota parking
+
+All seven tasks are done. No real worker was used. `.harness/project.toml` is new: Sonnet 5.6 in both roles, the token risk accepted, all else at its default.
+
+### Proof of WP-3.2
+
+| Criterion | Result |
+| :--- | :--- |
+| A copy of today's database | Version 1 to 2; every old value of its six tables is kept, and the backup `*.v1.bak` equals the original. The real file is upgraded by the next `botbattery run` |
+| A kill halfway | SIGKILL before, inside and after the transaction, a failing backup and a failing statement: the old version stays usable, and the next start upgrades it |
+| Parking, with a fake clock and fake readings | Park and resume, both windows below, at and above their threshold, unknown readings, cancel and kill while parked (also as a real process), the plan limit in mid-turn, five parked rounds without `waiting_human` |
+| Refusals | Unknown key at every level, missing model, missing file; a worker's edit of `.harness/project.toml` |
+| Whole suite, `BOTBATTERY_DOCKER_TESTS=1` | 709 tests pass, none skipped |
+| The check of `coding.toml` in the worker image | 588 tests pass |
+| `scripts/m2_demo.py` | `all steps as expected`; no container, clone or judge left |
+| One real reading through `botbattery.quota` | `ok: 5h 68% left; week 86% left` |
+
+First review: no wrong behaviour found, one missing test. The orchestrator found that a finished task whose base has no project file gave an error in place of its
+outcome. Both were repaired. Second, narrow review: `APPROVE`.
+
+### Choices in WP-3.2
+
+| ID | Decision | Why | Undo |
+| :--- | :--- | :--- | :--- |
+| DEC-3.11 | `botbattery run` stays in the foreground while parked, without a time limit, and starts the next run itself | "Waits for quota by itself" | `Engine.run_task` |
+| DEC-3.12 | After a plan limit, one whole interval passes before the first reading | `/usage` may not show the limit that was hit, and the harness must not spin | `pause` in `_wait_for_quota` |
+| DEC-3.13 | The engine loads the settings from the task's base itself; the command loads them too, for the token risk | No caller can pass others | — |
+| DEC-3.14 | The flag `repair_used` became the count `check_repairs` now, not in WP-3.3 | A setting that is read and not obeyed would mislead. WP-3.3 adds the count for reviews | — |
+| DEC-3.15 | `approval`, `repairs.review`, `models.reviewer` and `tests` are checked but have no effect yet; the README says so | They belong to WP-3.3 and WP-3.4 | — |
+| DEC-3.16 | Live counts are kept in the usage row of the turn, marked `complete = 0` until the turn ends. A turn that ended with a death or a protocol error stays incomplete | One place for all counts | `Engine._count` |
+| DEC-3.17 | A new database is made from version 1 plus all steps | New and upgraded ones cannot differ | — |
+| DEC-3.18 | `status` refuses an old database and says that the next `run` upgrades it | A command that only reads should not change the file | `_open_existing` |
+| DEC-3.19 | Bounds: 0 to 5 repairs, 60 to 86,400 seconds between readings, thresholds from 0 to below 100 | At 100 nothing could ever run | `project.py` |
+| DEC-3.20 | The `/usage` command does not get the worker's token | It does not need it, as with DEC-3.9 | One condition |
+
+### Where the plan and the code disagreed in WP-3.2
+
+- `contract.py` is not in the plan's list. Its reader of committed files is now shared with `project.py`.
+- The quota windows that the worker reports are not used for parking, only recorded: the plan trusts `/usage` alone, as a worker can forge the others.
+- `architecture.md` and `technical-backlog.md` still call D-12, D-13 and TB-13 planned. The plan gives no package the task of updating them.
+
+### Left open by WP-3.2
+
+- The plan limit is the worker's word, and by the plan it never counts as an interruption. A hostile or broken worker that always reports it is started again after
+  every interval, without end, until the quota reaches a threshold. A limit on such rounds would be a small change, but it goes against the plan: **the user decides**.
+- If a worker ignores a cancel (limits, or by the user) or dies after one, its counts are stored as complete although they may be partial. A fix needs `acp_worker.py` to say where its
+  counts come from. WP-3.4 reports on this, so it should be settled there.
+- No test asserts the line "is not run again" for a task that becomes final in recovery.
+- A task that was added before this package has a base without a project file. It cannot be run again and needs a new ID.
+
+### Lessons of WP-3.2
+
+- The suite now takes longest in a few classes that start processes. Splitting `gates` by method and seven more modules by class brings the longest part from
+  45 to 29 seconds. All of it is much slower while a reviewer works, so heavy checks should not run at the same time.
+- The orchestrator cost $3.66 of the $5.60, again mostly for reading code for the brief. The cost is taken just before the commit.
+- The contract check takes over three minutes in one container, and half of that in three at once.

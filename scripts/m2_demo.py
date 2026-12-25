@@ -29,6 +29,7 @@ from botbattery.checks import CheckStatus, ContainerCheckRunner
 from botbattery.containers import ContainerWorker, DockerError, run_docker
 from botbattery.contract import Check
 from botbattery.engine import Engine
+from botbattery.quota import Reading
 from botbattery.recorder import read_transcript
 from botbattery.store import State, Store
 from botbattery.workspace import git, resolve_base
@@ -54,6 +55,7 @@ timeout_seconds = 60
 """
 FILES = {
     ".harness/contracts/code.toml": CONTRACT,
+    ".harness/project.toml": '[models]\ncoder = "fake"\nreviewer = "fake"\n',
     ".gitignore": "__pycache__/\n",
     "calc.py": "def add(a, b):\n    raise NotImplementedError\n",
     "test_calc.py": (
@@ -113,7 +115,7 @@ def run_harness(plan: dict) -> State:
         engine = Engine(
             store, Path(plan["repo"]), Path(plan["data"]), ScriptedWorker(plan["turns"]),
             partial(ContainerCheckRunner, IMAGE), stop_containers=containers.stop,
-            model="fake",
+            read_quota=lambda five_hour, week: Reading("ok", 100, 100),
         )
         engine.recover()
         return engine.run_task(plan["task"])
@@ -196,7 +198,7 @@ class Demo:
         state = run_harness(self.plan("repair", [WRONG, RIGHT]))
         (run,) = self.runs_of("repair")
         checks = [e["data"]["status"] for e in self.events(run.id) if e["kind"] == "check"]
-        expect(state == State.ACCEPTED and run.repair_used, f"state {state}")
+        expect(state == State.ACCEPTED and run.check_repairs == 1, f"state {state}")
         expect(checks == ["failed", "passed"], f"checks {checks}")
         commit = self.commit_of("repair")
         trailers = output(self.repo, "log", "-1", "--format=%(trailers)", commit)

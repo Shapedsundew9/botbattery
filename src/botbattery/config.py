@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from botbattery.workspace import WorkspaceError, git
 
 CONFIG_PATH = Path("~/.config/botbattery/config.toml")
+_MOVED = ("model", "accept_token_risk")  # keys that are now in the project file
 DATA_FOLDER = ".botbattery"
 DATABASE = "harness.db"
 
@@ -17,13 +18,11 @@ class ConfigError(Exception):
 
 
 class Config(BaseModel):
-    """What the user may set. ``accept_token_risk`` allows a Claude worker."""
+    """What the user may set. All else is in the project's `.harness/project.toml`."""
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
-    model: str = "claude-haiku-5-5"
     image: str = "botbattery-worker"
-    accept_token_risk: str | None = None
 
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
@@ -40,6 +39,7 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
     except ValidationError as error:
         problems = "; ".join(
             f"{'.'.join(map(str, problem['loc']))}: {problem['msg']}"
+            + (" (it moved to .harness/project.toml)" if problem["loc"][0] in _MOVED else "")
             for problem in error.errors()
         )
         raise ConfigError(f"{path}: {problems}") from error

@@ -10,7 +10,9 @@ command's `main` with these stand-ins:
 - "stop the containers of a run" kills the processes that were started for that run.
 
 The plan has ``turns`` (a list of step lists, the last one repeats), ``prompts`` (the file
-for the prompts), ``hold`` and ``reached``. ``hold`` names a point at which this process
+for the prompts), ``hold`` and ``reached``, and may have ``readings``, a list of quota
+statuses of which the last one repeats; without it every reading is ok.
+``hold`` names a point at which this process
 touches ``reached`` and then waits to be killed; None runs without any such point.
 """
 
@@ -29,6 +31,7 @@ from botbattery.acp_worker import AcpSession, Timings
 from botbattery.checks import CheckResult, CheckStatus
 from botbattery.cli import main
 from botbattery.containers import DockerError
+from botbattery.quota import Reading
 from botbattery.workspace import Workspace
 
 MARK = "BOTBATTERY_GATE"  # in the environment of every process of one test
@@ -129,7 +132,7 @@ def _wait_to_be_killed(plan: dict) -> None:
 def _add_hold(plan: dict) -> None:
     """Wrap the one method of the workspace at which the plan wants this process held."""
     hold = plan["hold"]
-    if hold is None:
+    if hold in (None, "parked"):  # "parked" is held in the sleep of the wait
         return
     name = {"preparing": "_make_clone", "before_commit": "commit",
             "after_commit": "commit", "tree_in_checking": "_on_files"}[hold]
@@ -151,12 +154,36 @@ def _add_hold(plan: dict) -> None:
     setattr(Workspace, name, held)
 
 
+def _quota(plan: dict):
+    """Return a fake reader that gives the statuses of the plan."""
+    statuses = list(plan.get("readings", ["ok"]))
+
+    def read(five_hour: float, week: float) -> Reading:
+        status = statuses.pop(0) if len(statuses) > 1 else statuses[0]
+        return Reading(status, 5 if status == "pause" else 100, 100, reason="scripted")
+
+    return read
+
+
+def _sleep(plan: dict):
+    """Only a parked process sleeps, and only to be killed."""
+
+    def sleep(seconds: float) -> None:
+        if plan["hold"] == "parked":
+            _wait_to_be_killed(plan)
+        os._exit(98)  # a test must not really wait
+
+    return sleep
+
+
 if __name__ == "__main__":
     PLAN = json.loads(Path(sys.argv[1]).read_text())
     _add_hold(PLAN)
     sys.exit(main(
         sys.argv[2:],
-        build_worker=lambda config, data: _Worker(PLAN),
+        build_worker=lambda config, project, data: _Worker(PLAN),
+        read_quota=_quota(PLAN),
+        sleep=_sleep(PLAN),
         build_check_runner=lambda config, run_id: _Runner(run_id),
         stop_containers=_stop_processes,
         config_path=Path(sys.argv[1]).with_name("no-config.toml"),

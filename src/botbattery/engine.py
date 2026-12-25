@@ -10,6 +10,7 @@ import shutil
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +27,14 @@ from botbattery.contract import (
     run_limits,
 )
 from botbattery.permissions import decide
+from botbattery.project import Project, Quota, load_project
+from botbattery.quota import Reading, format_reading
 from botbattery.recorder import Recorder, RecorderError, redact
 from botbattery.store import FINAL_STATES, Receipt, State, Store, StoreError, Task
 from botbattery.worker import (
     Handlers,
     StopReason,
+    Usage,
     Worker,
     WorkerError,
     WorkerSession,
@@ -50,6 +54,7 @@ MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024  # above this, session updates are drop
 WORK_DIR = "/work"  # the clone as the worker sees it
 _LOG_PARTS = (".git", "botbattery-claude", "projects")
 _MAX_REASON = 2000
+_WAIT_SLICE = 2.0  # seconds of one sleep while parked, so that a cancel is seen soon
 _LIMIT_REASONS = {
     StopReason.TIME_LIMIT: "the run reached its time limit",
     StopReason.TURN_LIMIT: "the run reached its turn limit",
@@ -77,6 +82,7 @@ class _Run:
     id: str
     state: State
     recorder: Recorder
+    project: Project | None = None  # None in recovery, which needs no setting
     turns: int = 0
     workspace: Workspace | None = None
     contract: Contract | None = None
@@ -103,7 +109,8 @@ class Engine:
         check_runner: Callable[[str], CheckRunner],
         *,
         stop_containers: Callable[[str], None],
-        model: str,
+        read_quota: Callable[[float, float], Reading],
+        sleep: Callable[[float], None] = time.sleep,
         secrets: Sequence[str] = (),
         report: Callable[[str], None] = lambda line: None,
         clock: Callable[[], float] = time.monotonic,
@@ -111,35 +118,87 @@ class Engine:
         """``check_runner`` and ``stop_containers`` are given a run ID.
 
         ``secrets`` are removed from all that is recorded or stored. ``report`` gets one
-        line for each change of state. ``clock`` counts the seconds of a run.
+        line for each change of state and each reading of the quota that is not ok.
+        ``read_quota`` is given the five-hour and the week threshold. ``clock`` counts the
+        seconds of a run and of a wait, which is made of calls of ``sleep``.
         """
         self.store, self.repo, self.data = store, Path(repo), Path(data)
         self.worker, self.check_runner = worker, check_runner
-        self.stop_containers, self.model = stop_containers, model
+        self.stop_containers, self.read_quota, self.sleep = stop_containers, read_quota, sleep
         self.secrets, self.report, self.clock = list(secrets), report, clock
         self.unrecovered: dict[str, str] = {}  # task ID: why `recover` left its run open
 
     def run_task(self, task_id: str) -> State:
-        """Make one run of a ready task and return the state it is in afterwards.
+        """Run a ready or parked task and return the state it is in afterwards.
 
-        READY means that the run was interrupted and may be tried again. A task that is
-        final or waits for a human is not touched. Call `recover` first.
+        It returns only when a run has ended otherwise than by the plan limit, or the
+        task was cancelled. While the plan has too little quota, the task is parked in
+        waiting_quota and this waits, without end. READY means that the run was
+        interrupted and may be tried again. A task that is final or waits for a human is
+        not touched. Call `recover` first. Raises ProjectError before anything is changed.
         """
         self._settle(task_id)
         task = self.store.task(task_id)
         if task.state in FINAL_STATES or task.state == State.WAITING_HUMAN:
             return task.state
-        if task.state != State.READY:
+        if task.state not in (State.READY, State.WAITING_QUOTA):
             raise EngineError(f"task {task_id} is {task.state}: recover first")
-        run_id = self.store.start_run(task_id)
+        project = load_project(self.repo, task.base_commit)
+        limit_hit = False
+        while self._wait_for_quota(task_id, project.quota, pause=limit_hit):
+            self._attempt(task, project)
+            self._settle(task_id)
+            if self.store.task(task_id).state != State.WAITING_QUOTA:
+                break
+            limit_hit = True  # the reading may not show the limit: do not spin
+        return self.store.task(task_id).state
+
+    def _attempt(self, task: Task, project: Project) -> None:
+        """Make one run of a ready task."""
+        run_id = self.store.start_run(task.id, model=project.models.coder)
         with self._recorder(run_id) as recorder:
-            run = _Run(task, run_id, State.PREPARING, recorder)
+            run = _Run(task, run_id, State.PREPARING, recorder, project)
             with self._stopping_on_failure(run):
                 self._record(run, "state", {"from": State.READY, "to": State.PREPARING})
-                self.report(f"{task_id}: {State.PREPARING}")
+                self.report(f"{task.id}: {State.PREPARING}")
                 self._end(run, self._outcome(run, self._drive))
+
+    def _wait_for_quota(self, task_id: str, quota: Quota, *, pause: bool) -> bool:
+        """Wait until a run of the task may start and it is ready. False if cancelled.
+
+        With ``pause``, one interval passes before the first reading.
+        """
+        if pause:
+            self._pause(task_id, quota.interval_seconds)
+        while not self.store.cancel_requested(task_id):
+            reading = self.read_quota(quota.five_hour, quota.week)
+            if self.store.cancel_requested(task_id):
+                break
+            state = self.store.task(task_id).state
+            text = format_reading(reading)
+            if reading.status == "ok":
+                if state == State.WAITING_QUOTA:
+                    self._shift(task_id, state, State.READY, f"there is quota again: {text}")
+                return True
+            if state == State.READY:
+                self._shift(task_id, state, State.WAITING_QUOTA, text)
+            else:  # parked already: no new event
+                self.report(f"{task_id}: {state} ({redact(text, self.secrets)})")
+            self._pause(task_id, quota.interval_seconds)
         self._settle(task_id)
-        return self.store.task(task_id).state
+        return False
+
+    def _pause(self, task_id: str, seconds: float) -> None:
+        """Sleep for ``seconds``, or until a cancel of the task is asked for."""
+        end = self.clock() + seconds
+        while (left := end - self.clock()) > 0 and not self.store.cancel_requested(task_id):
+            self.sleep(min(left, _WAIT_SLICE))
+
+    def _shift(self, task_id: str, from_state: State, to_state: State, reason: str) -> None:
+        """Change the state of a task that has no run."""
+        reason = redact(reason, self.secrets)[:_MAX_REASON]
+        self.store.transition(task_id, from_state, to_state, reason)
+        self.report(f"{task_id}: {to_state} ({reason})")
 
     def retry(self, task_id: str) -> None:
         """Make a task that waits for a human ready again."""
@@ -212,7 +271,8 @@ class Engine:
         self._stop_if_cancelled(run)
         self._move(run, State.WORKING, "the worker starts")
         run.deadline = self.clock() + run.limits.minutes * 60
-        spec = WorkerSpec(run.id, run.workspace.clone, WORK_DIR, self.model, run.limits)
+        model = run.project.models.coder
+        spec = WorkerSpec(run.id, run.workspace.clone, WORK_DIR, model, run.limits)
         try:
             run.session = self.worker.start(spec, self._handlers(run))
         except WorkerError as error:
@@ -244,8 +304,13 @@ class Engine:
         wrong = [problem.text for problem in problems]
         wrong += [f"check {result.name!r} {result.status}" for result in failing]
         summary = "; ".join(wrong)
-        if self.store.run(run.id).repair_used:
-            raise _End(State.REJECTED, f"still not right after the repair: {summary}")
+        allowed = run.project.repairs.checks
+        if self.store.run(run.id).check_repairs >= allowed:
+            verdict = (
+                "still not right after the repair" if allowed
+                else "not right, and the project allows no repair"
+            )
+            raise _End(State.REJECTED, f"{verdict}: {summary}")
         if spent := self._spent_limit(run):
             raise _End(State.REJECTED, f"{spent}, so there is no repair of: {summary}")
         self._move(run, State.WORKING, f"one repair: {summary}")
@@ -376,28 +441,28 @@ class Engine:
     def _settle(self, task_id: str) -> list[str]:
         """Apply what is due to a task without a run: a cancel, or too many interruptions."""
         task = self.store.task(task_id)
-        if task.state not in (State.READY, State.WAITING_HUMAN):
+        if task.state not in (State.READY, State.WAITING_HUMAN, State.WAITING_QUOTA):
             return []
         if self.store.cancel_requested(task_id):
             to_state, reason = State.CANCELLED, "cancelled"
         elif task.state == State.READY:
-            interrupted = 0
-            events = self.store.events(task_id)
-            for event in reversed(events):
+            interrupted = []
+            for event in reversed(self.store.events(task_id)):
                 if event.from_state == State.WAITING_HUMAN:
                     break  # a human has looked: count anew
-                interrupted += event.to_state == State.READY
-            if interrupted < MAX_INTERRUPTED:
+                # A wait for quota is no interruption, neither is its end.
+                if event.to_state == State.READY and event.from_state != State.WAITING_QUOTA:
+                    interrupted.append(event.reason)
+            if len(interrupted) < MAX_INTERRUPTED:
                 return []
             to_state = State.WAITING_HUMAN
             reason = (
                 f"{MAX_INTERRUPTED} runs in a row were interrupted; the last: "
-                f"{events[-1].reason}"
+                f"{interrupted[0]}"
             )
         else:
             return []
-        self.store.transition(task_id, task.state, to_state, reason)
-        self.report(f"{task_id}: {to_state} ({reason})")
+        self._shift(task_id, task.state, to_state, reason)
         return [f"{task_id}: {to_state}: {reason}"]
 
     # The worker.
@@ -431,7 +496,7 @@ class Engine:
         return None
 
     def _tokens_left(self, run: _Run) -> int:
-        return run.limits.tokens - sum(asdict(self.store.usage_totals(run.id)).values())
+        return run.limits.tokens - self.store.usage_totals(run.id).total
 
     def _turn(self, run: _Run, text: str) -> None:
         """Prompt the worker once. Returns only if it finished and claims to be done."""
@@ -440,6 +505,7 @@ class Engine:
             raise _End(State.REJECTED, spent)
         self._record(run, "prompt", {"text": text})
         run.prompts += 1
+        self._count(run, Usage(), complete=False)  # state before step
         run.prompting = True
         try:
             result = run.session.prompt(
@@ -455,11 +521,8 @@ class Engine:
         finally:
             run.prompting = False
         self._raise_fatal(run)
-        usage = result.usage
-        self.store.add_usage(
-            run.id, turn=run.prompts, input_tokens=usage.input, output_tokens=usage.output,
-            cache_read=usage.cache_read, cache_write=usage.cache_write, model=self.model,
-        )
+        cut_off = result.stop_reason in (StopReason.DIED, StopReason.PROTOCOL_ERROR)
+        self._count(run, result.usage, cost=result.cost, complete=not cut_off)
         run.turns = min(run.turns + result.turns, run.limits.turns)
         self._record(run, "turn", asdict(result))
         self._stop_if_cancelled(run)
@@ -467,7 +530,7 @@ class Engine:
         if stop == StopReason.CANCELLED:
             raise _End(State.CANCELLED, "cancelled")
         if stop == StopReason.PLAN_LIMIT:
-            raise _End(State.READY, "the plan limit was reached")
+            raise _End(State.WAITING_QUOTA, "the plan limit was reached")
         if stop in _LIMIT_REASONS:
             raise _End(State.REJECTED, _LIMIT_REASONS[stop])
         if stop == StopReason.DIED and not run.answered:
@@ -478,6 +541,16 @@ class Engine:
         receipt = self.store.latest_receipt(run.id)
         if receipt is not None and receipt.outcome == "blocked":
             raise _End(State.REJECTED, f"the worker is blocked: {receipt.summary}")
+
+    def _count(
+        self, run: _Run, usage: Usage, *, cost: float | None = None, complete: bool
+    ) -> None:
+        """Store what the current turn has used so far, in place of what was stored."""
+        self.store.add_usage(
+            run.id, turn=run.prompts, input_tokens=usage.input, output_tokens=usage.output,
+            cache_read=usage.cache_read, cache_write=usage.cache_write,
+            model=run.project.models.coder, cost=cost, complete=complete,
+        )
 
     def _handlers(self, run: _Run) -> Handlers:
         def guarded(call: Callable[..., Any], *args: Any) -> Any:
@@ -520,6 +593,7 @@ class Engine:
             permission=lambda name, tool_input: guarded(permission, name, tool_input),
             submit=lambda arguments: guarded(submit, arguments),
             record=record,
+            usage=lambda usage: guarded(partial(self._count, run, usage, complete=False)),
             cancelled=lambda: (
                 run.fatal is not None or self.store.cancel_requested(run.task.id)
             ),
@@ -528,7 +602,7 @@ class Engine:
     # Small things.
 
     def _run_checks(self, run: _Run) -> list[CheckResult]:
-        number = 2 if self.store.run(run.id).repair_used else 1
+        number = 1 + self.store.run(run.id).check_repairs
         results = run_checks(
             self.check_runner(run.id), run.workspace, run.checked.tree, run.contract,
             self.data / "runs" / run.id / f"checks-{number}",
@@ -542,7 +616,10 @@ class Engine:
         reason = redact(reason, self.secrets)
         self._record(run, "state", {"from": run.state, "to": to_state, "reason": reason})
         run.recorder.sync()
-        self.store.transition(run.task.id, run.state, to_state, reason, turns=run.turns)
+        repairs = run.project.repairs.checks if run.project else 0
+        self.store.transition(
+            run.task.id, run.state, to_state, reason, turns=run.turns, repairs=repairs
+        )
         run.state = to_state
         self.report(f"{run.task.id}: {to_state} ({reason})")
 
