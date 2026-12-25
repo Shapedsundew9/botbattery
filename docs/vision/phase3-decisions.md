@@ -9,7 +9,7 @@ Progress of [phase3-plan.md](phase3-plan.md), and the choices the orchestrator m
 | WP-3.1 | **Done**, 25 December 2026 | $6.57, estimate $3 to $4 | 5 h 97%, week 89% left | 5 h 76%, week 87% left |
 | WP-3.2 | **Done**, 25 December 2026 | $5.60, estimate $3 to $4 | 5 h 74%, week 86% left | 5 h 66%, week 85% left |
 
-Next: WP-3.3.
+Next: WP-3.3. It also builds the cap on plan-limit rounds (see "Left open by WP-3.2").
 
 ## WP-3.1: ACP SDK, live limits, token from the host
 
@@ -109,8 +109,11 @@ outcome. Both were repaired. Second, narrow review: `APPROVE`.
 
 ### Left open by WP-3.2
 
-- The plan limit is the worker's word, and by the plan it never counts as an interruption. A hostile or broken worker that always reports it is started again after
-  every interval, without end, until the quota reaches a threshold. A limit on such rounds would be a small change, but it goes against the plan: **the user decides**.
+- The plan limit is the worker's word, and it never counts as an interruption. A hostile or broken worker that always reports it is started again after every
+  interval, until the quota reaches a threshold. **Decided by the user, 25 December 2026:** a small configurable cap, which changes the plan. To be built in WP-3.3, which
+  works on the same code. Proposed by the orchestrator: `quota.plan_limit_rounds` in `.harness/project.toml`, default 3. After that many runs in a row that ended at the plan limit, the task goes to `waiting_human`.
+  A run that ends otherwise, or a human's retry, starts the count anew. Waiting because of a reading never counts. The test of five plan limits without
+  `waiting_human` then sets a higher cap, and a new one covers the default.
 - If a worker ignores a cancel (limits, or by the user) or dies after one, its counts are stored as complete although they may be partial. A fix needs `acp_worker.py` to say where its
   counts come from. WP-3.4 reports on this, so it should be settled there.
 - No test asserts the line "is not run again" for a task that becomes final in recovery.
