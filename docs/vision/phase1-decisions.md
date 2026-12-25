@@ -41,4 +41,4 @@ token is separate from the user's login and can be revoked on its own.
 | DEC-1.4 | The tree hash was redesigned inside WP-1.3 | Its review showed planted commands running in the harness, and M2 copies this code | `git log -- spikes/tree_hash.py` |
 | DEC-1.5 | The official `mcp` package was added to the `spikes` extra, pinned to 2.4.1 | The brief allows it for the submit server | Remove the extra |
 | DEC-1.6 | Known robustness limits in `spikes/spike5_isolation.py` and `spikes/acp_client.py` were listed, not fixed | They do not change a result, and M2 writes this code anew | The list is in the spike 5 file |
-| DEC-1.7 | The worker image `botbattery-spike-worker` (743 MB, label `botbattery.spike=1`) was kept | It can serve gate 1, and building it again needs downloads | `docker image rm botbattery-spike-worker` |
+| DEC-1.7 | The spike image was kept during M2 and then removed; `botbattery-worker` takes its place | M2 has its own image | Run `spikes/spike5_isolation.py`, which builds it |

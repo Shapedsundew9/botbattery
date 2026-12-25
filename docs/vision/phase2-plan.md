@@ -1,7 +1,7 @@
 # Phase 2 Execution Plan: Walking Skeleton
 
-Status: written by the orchestrator on 24 December 2026 from the approved [phase2-scope.md](phase2-scope.md), whose limits apply to
-every package. Spike 5 failed, so no real worker is run and gate 1 stays open for the user
+Status: carried out, see [run-report.md](run-report.md). Written by the orchestrator on 24 December 2026 from the approved
+[phase2-scope.md](phase2-scope.md), whose limits apply to every package. Spike 5 failed, so no real worker is run and gate 1 stays open for the user
 ([phase1-decisions.md](phase1-decisions.md)).
 
 ## 1. Executive Summary & Deliverables Mapping
@@ -206,11 +206,11 @@ Packages 2.1, 2.2 and 2.4 do not depend on each other, so one can fail without s
 
 ### 4.1 Verification Checklist
 
-- [ ] All work package tests and automated checks passing.
-- [ ] Gate 2: four kills recovered, with one commit each and no lost transcript.
-- [ ] Gate 3: four kinds of bad work refused.
-- [ ] Gate 1: left open for the user, with the task file and steps ready.
-- [ ] No container labelled `botbattery.run` or `botbattery.spike` left, and no clone left behind.
+- [x] All work package tests and automated checks passing.
+- [x] Gate 2: four kills recovered, with one commit each and no lost transcript.
+- [x] Gate 3: four kinds of bad work refused.
+- [x] Gate 1: left open for the user, with the task file and steps ready.
+- [x] No container labelled `botbattery.run` or `botbattery.spike` left, and no clone left behind.
 
 ### 4.2 Gate / Milestone Demonstration
 
