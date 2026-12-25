@@ -91,11 +91,12 @@ recorded inputs**, then compare the outcomes.
 | Runs with a complete transcript and token record | 100% | M2 |
 | Harness killed mid-run and recovered without manual repair | Every injected kill | M2 |
 | Tasks accepted without human help | Record a baseline, then improve | M3 |
-| Quota used per accepted task | Record a baseline, then reduce | M3 |
+| Quota used per accepted task | Record it for every task; the project judges it | M3 |
 | Quota pauses that resumed unattended | Every pause | M3 |
 
-If M2 cannot recover from a kill, or M3 costs clearly more quota per accepted task than driving Claude Code by
-hand, we stop and rethink before building the flight recorder.
+If M2 cannot recover from a kill, we stop and rethink. At the M3 gate the user decides from the recorded cost per accepted
+task whether to go on to the flight recorder. The harness measures; whether a cost was worth it depends on the task, so that
+judgement belongs to the user and to how a project sets up its agents.
 
 ## 8. Roadmap
 

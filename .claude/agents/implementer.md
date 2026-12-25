@@ -16,7 +16,7 @@ missing, make the smallest reversible choice and report it, instead of exploring
 - Change only the files the brief names. If another file has to change, stop and say why.
 - Python 3.14, type hints, docstrings on public functions, plain readable code. No options, layers or features the brief
   does not ask for. New dependencies only if the brief names them, declared in pyproject.toml.
-- Tests use unittest and import the installed package as `tools`. Test behaviour and failure cases. Tests must not call
+- Tests use unittest and import the installed packages as `botbattery` and `tools`. Test behaviour and failure cases. Tests must not call
   models, use the network or really sleep.
 - Run Python with `.venv/bin/python`. Run the brief's own checks before finishing. If one fails and you cannot fix it, say so
   and include the output.

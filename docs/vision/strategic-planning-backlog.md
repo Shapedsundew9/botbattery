@@ -36,9 +36,16 @@ Only the next milestone has a detailed plan; later ones hold a goal, a gate and 
 ## Phase 3 (M3): Use it on itself
 
 - **Primary objective:** add quota parking and a coder-to-reviewer handoff, both on Claude.
-- **Gate:** it runs one phase of the kind now driven by the `.shared` phase-implementation prompt.
-- **Open questions:** how much of that prompt becomes code? When does a human have to approve? What does an accepted
-  task cost compared with driving Claude Code by hand?
+- **Core deliverables:**
+  1. The worker adapter on the ACP SDK, with limits that act in mid-turn.
+  2. Project settings: roles, models, approval points, repairs and quota thresholds.
+  3. Quota parking.
+  4. The coder-to-reviewer handoff.
+  5. A phase runner that does the routing of the `.shared` phase-implementation prompt, and a report.
+  6. Repair, cancel, limits, recovery and a quota pause, tried with a real worker.
+- **Gate:** it runs one phase of the kind now driven by that prompt, without the user between start and end. The phase builds
+  the approval step (TB-15).
+- **Plan:** [phase3-plan.md](phase3-plan.md), approved 25 December 2026
 
 ## Phase 4 (M4): Flight recorder
 
@@ -50,6 +57,8 @@ Only the next milestone has a detailed plan; later ones hold a goal, a gate and 
 
 ## Backlog, not scheduled
 
+- A proxy that keeps the worker token out of the container and limits its network, before a worker reads untrusted code.
+- Retrying a failed task with a stronger model.
 - Parallel workers, path locking and merge coordination.
 - Codex, Copilot and local-model adapters.
 - Embedding and searching saved reasoning.
