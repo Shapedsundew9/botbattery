@@ -10,7 +10,7 @@ tokens = 5000000  # all four counts together, cache reads included
 # The whole suite, in the worker image and without network. The package is not installed
 # there: it is imported from `src`. Tests that need Docker skip themselves, as does the
 # test on a clone of this repository (an export has no Git history). Left out by name:
-# - test_spike_*: the image has neither `agent-client-protocol` nor `mcp`;
+# - test_spike_*: the image lacks `mcp`;
 # - test_hooks_from_configuration_do_not_run: needs hooks from Git's configuration,
 #   which the image's Git 2.39 does not have;
 # - test_every_push_fails: the image has no `ssh`, and its Git reports the push otherwise.

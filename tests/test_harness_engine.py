@@ -482,6 +482,11 @@ class InterruptedTests(Case):
         self.restart()
         self.assertEqual(self.run_task(fail), State.WAITING_HUMAN)
 
+    def test_the_plan_limit_is_interrupted(self):
+        self.assertEqual(self.run_task(lambda *_: TurnResult(StopReason.PLAN_LIMIT)), State.READY)
+        self.assertEqual(self.reason(), "the plan limit was reached")
+        self.assert_clean()
+
     def test_a_worker_that_dies_after_it_answered_is_rejected(self):
         def turn(number, session):
             session.handlers.record("acp.received", {"method": "session/update"})
@@ -545,6 +550,7 @@ class TakenAndKeptTests(Case):
         def turn(number, session):
             for _ in range(3):
                 session.handlers.record("acp.received", {"method": "session/update"})
+            session.handlers.record("acp.received", {"method": "_claude/sdkMessage"})
             session.handlers.record("acp.received", {"method": "other"})
             good_turn(number, session)
 

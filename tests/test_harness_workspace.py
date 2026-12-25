@@ -379,6 +379,14 @@ class TreeTests(WorkspaceCase):
         with mock.patch.dict(os.environ, inherited):
             self.assertNotEqual(self.work.tree(), self.base)
 
+    def test_the_worker_token_is_not_passed_to_git(self):
+        # Nothing else in the environment, and only booleans: a failure must not print it.
+        only = {"PATH": os.environ["PATH"], "BOTBATTERY_WORKER_TOKEN": "made-up-value"}
+        with mock.patch.dict(os.environ, only, clear=True):
+            seen = module.git(self.ws, "-c", "alias.env=!env", "env")
+        self.assertTrue(b"GIT_CONFIG_NOSYSTEM=1" in seen)
+        self.assertFalse(b"made-up-value" in seen, "Git got the worker's token")
+
     def test_user_and_system_configuration_are_not_read(self):
         planted = self.root / ".gitconfig"
         planted.write_text('[filter "x"]\nclean = echo aaaa\n')

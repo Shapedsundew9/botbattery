@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import os
 import shutil
 import time
 import unittest
@@ -160,6 +161,19 @@ class RefusalTests(CliCase):
                 self.assertEqual(err.getvalue().count("\n"), 1)
                 self.assertFalse(self.data.exists())
                 self.assertEqual(git(self.repo, "for-each-ref").count(b"\n"), 1)
+
+    def test_without_a_usable_token_nothing_is_created(self):
+        self.config.write_text('accept_token_risk = "the worker can read its own token"\n')
+        for value in ("", "made-up value"):
+            with self.subTest(value), mock.patch("botbattery.containers.run_docker") as docker, \
+                    mock.patch.dict(os.environ, {"BOTBATTERY_WORKER_TOKEN": value}):
+                code, out, err = self.run_command(build_worker=cli.claude_worker)
+                self.assertEqual(code, 2)
+                self.assertIn("BOTBATTERY_WORKER_TOKEN", err)
+                self.assertNotIn("made-up", out + err)
+                self.assertFalse(self.data.exists())
+                self.assertEqual(self.stopped, [])
+                docker.assert_not_called()
 
     def test_a_second_harness_exits_4(self):
         self.data.mkdir()

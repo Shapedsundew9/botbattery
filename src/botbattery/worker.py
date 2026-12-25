@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
@@ -21,6 +22,7 @@ class StopReason(StrEnum):
     TIME_LIMIT = "time_limit"
     TURN_LIMIT = "turn_limit"
     TOKEN_LIMIT = "token_limit"
+    PLAN_LIMIT = "plan_limit"
     DIED = "died"
     PROTOCOL_ERROR = "protocol_error"
 
@@ -34,19 +36,6 @@ class WorkerSpec:
     cwd: str
     model: str
     limits: Limits
-
-
-@dataclass(frozen=True)
-class Handlers:
-    """What the harness does for a worker, and where its messages go.
-
-    All are called in the thread that calls `WorkerSession.prompt` or `Worker.start`.
-    """
-
-    permission: Callable[[str, dict], bool]
-    submit: Callable[[Any], dict]
-    record: Callable[[str, Any], None]
-    cancelled: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -65,16 +54,45 @@ class Usage:
 
 
 @dataclass(frozen=True)
+class QuotaWindow:
+    """One window of the plan's quota, as the worker reports it. None means unknown."""
+
+    pool: str
+    meter: str
+    used_percent: float | None
+    resets_at: datetime | None
+
+
+@dataclass(frozen=True)
+class Handlers:
+    """What the harness does for a worker, and where its messages go.
+
+    All are called in the thread that calls `WorkerSession.prompt` or `Worker.start`.
+    """
+
+    permission: Callable[[str, dict], bool]
+    submit: Callable[[Any], dict]
+    record: Callable[[str, Any], None]
+    cancelled: Callable[[], bool]
+    # The live token counts of the running turn, when they change.
+    usage: Callable[[Usage], None] = lambda usage: None
+    # One whole snapshot of the quota windows.
+    quota: Callable[[tuple[QuotaWindow, ...]], None] = lambda windows: None
+
+
+@dataclass(frozen=True)
 class TurnResult:
     """What one prompt gave. ``text`` is the agent's last text, cut.
 
-    ``turns`` is the number of turns seen, as the turn limit counts them.
+    ``turns`` is the number of turns seen, as the turn limit counts them. ``cost`` is in
+    USD, None when unknown.
     """
 
     stop_reason: StopReason
     usage: Usage = field(default_factory=Usage)
     text: str = ""
     turns: int = 0
+    cost: float | None = None
 
 
 class WorkerSession(Protocol):

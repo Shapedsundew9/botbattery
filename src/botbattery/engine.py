@@ -466,6 +466,8 @@ class Engine:
         stop = result.stop_reason
         if stop == StopReason.CANCELLED:
             raise _End(State.CANCELLED, "cancelled")
+        if stop == StopReason.PLAN_LIMIT:
+            raise _End(State.READY, "the plan limit was reached")
         if stop in _LIMIT_REASONS:
             raise _End(State.REJECTED, _LIMIT_REASONS[stop])
         if stop == StopReason.DIED and not run.answered:
@@ -559,7 +561,7 @@ class Engine:
         if (
             kind == "acp.received"
             and isinstance(data, dict)
-            and data.get("method") == "session/update"
+            and data.get("method") in ("session/update", "_claude/sdkMessage")
             and run.recorder.path.stat().st_size > MAX_TRANSCRIPT_BYTES
         ):
             if not run.dropped:

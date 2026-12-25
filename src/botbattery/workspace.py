@@ -90,11 +90,14 @@ def git(
 ) -> bytes:
     """Run Git in ``folder`` and return its output, or write it to ``stdout``.
 
-    Inherited ``GIT_*`` variables are dropped, and the system and user configuration are
-    not read. ``env`` adds variables, ``data`` is the input. Raises WorkspaceError if Git
-    fails or takes longer than ``GIT_TIMEOUT``.
+    Inherited ``GIT_*`` variables and the worker's token are dropped, and the system and
+    user configuration are not read. ``env`` adds variables, ``data`` is the input.
+    Raises WorkspaceError if Git fails or takes longer than ``GIT_TIMEOUT``.
     """
-    clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    clean = {
+        name: value for name, value in os.environ.items()
+        if not name.startswith("GIT_") and name != "BOTBATTERY_WORKER_TOKEN"
+    }
     clean |= {
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",

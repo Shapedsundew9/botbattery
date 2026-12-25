@@ -15,8 +15,12 @@ docker build --label botbattery.run=1 --tag botbattery-worker - < docker/worker.
 
 **Token risk:** the worker can read its own token and, with an open network, send it away.
 To accept that, set `accept_token_risk = "the worker can read its own token"` in
-`~/.config/botbattery/config.toml`. The token goes in `~/.config/botbattery/worker-token`,
-mode 0600, one `CLAUDE_CODE_OAUTH_TOKEN=...` line.
+`~/.config/botbattery/config.toml`. The harness reads the token from the variable
+`BOTBATTERY_WORKER_TOKEN` in its own environment:
+
+```bash
+read -rs BOTBATTERY_WORKER_TOKEN && export BOTBATTERY_WORKER_TOKEN  # paste the token
+```
 
 The contract (`.harness/contracts/`) must be committed, as it is read from the base commit:
 
