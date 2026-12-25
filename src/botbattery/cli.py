@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import importlib.metadata
 import signal
 import sys
 import time
@@ -43,6 +44,25 @@ EXIT_HUMAN = 3
 EXIT_RUNNING = 4
 EXIT_SIGNAL = 130
 LOCK_WAIT = 2.0  # seconds: the children of a killed harness hold its lock for a moment
+DISTRIBUTION = "Python-Base"  # the name of the distribution in pyproject.toml
+
+
+class _VersionAction(argparse.Action):
+    """Print the installed version and exit; the lookup happens only when the option is given."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, help=None):
+        super().__init__(
+            option_strings=option_strings, dest=dest, nargs=0, default=argparse.SUPPRESS,
+            help=help,
+        )
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        try:
+            version = importlib.metadata.version(DISTRIBUTION)
+        except importlib.metadata.PackageNotFoundError:
+            parser.exit(2, f"botbattery: the package {DISTRIBUTION} is not installed\n")
+        print(f"botbattery {version}", flush=True)
+        parser.exit()
 
 
 def claude_worker(config: Config, data: Path) -> Worker:
@@ -241,6 +261,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="botbattery", description="Give one coding task to one AI worker."
     )
+    parser.add_argument("--version", action=_VersionAction, help="show the version and exit")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="run the task of a task file")
     run.add_argument("task_file", type=Path)
