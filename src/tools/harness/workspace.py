@@ -58,6 +58,7 @@ _QUIET_REPO = (
 _GITLINK = b"160000"
 _REGULAR = (b"100644", b"100755")
 _SAVED_MARK = "harness-saved"
+_LOCK_NAMED = re.compile(r"'([^'\n]+\.lock)'")  # as Git names a lock file in its errors
 _FULL_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
 # A line that could pass for a trailer of ours, or that makes Git stop looking for trailers.
@@ -124,6 +125,22 @@ def resolve_base(repo: Path, base: str | None = None) -> str:
     return git(repo, "rev-parse", "--verify", "--end-of-options", name).decode().strip()
 
 
+def check_branch_free(repo: Path, branch: str) -> None:
+    """Raise BranchTaken if ``branch`` cannot be created in ``repo`` as things are.
+
+    It may exist, or a branch may have the name of one of its folders, or the reverse.
+    """
+    ref = f"refs/heads/{branch}"
+    top = f"refs/heads/{branch.split('/')[0]}"
+    for name in os.fsdecode(git(repo, "for-each-ref", "--format=%(refname)", top)).splitlines():
+        if name == ref:
+            raise BranchTaken(f"{ref} exists already with other content")
+        if ref.startswith(f"{name}/") or name.startswith(f"{ref}/"):
+            raise BranchTaken(
+                f"{ref} cannot be created while {name} exists: rename or delete that branch"
+            )
+
+
 class Workspace:
     """The clone and the judge of one run."""
 
@@ -163,10 +180,15 @@ class Workspace:
 
     @classmethod
     def reopen(cls, repo: Path, data: Path, run_id: str, base: str) -> Self:
-        """Return the workspace that an earlier process created, for recovery."""
+        """Return the workspace that an earlier process created, for recovery.
+
+        Lock files in the judge are removed: only the harness writes there, and the caller
+        holds the harness's lock, so they are left over from a killed Git.
+        """
         workspace = cls(repo, data, run_id, base)
         if not workspace.judge.is_dir():
             raise WorkspaceError(f"there is no judge folder {workspace.judge}")
+        _remove_locks(workspace.judge)
         # Without a clone, `create` stopped early. With the mark, `remove` may have.
         if workspace.clone.exists() and not (workspace.judge / _SAVED_MARK).exists():
             found = git(workspace.judge, "--git-dir=.", "rev-parse", "refs/judge/base")
@@ -456,11 +478,28 @@ class Workspace:
             return
         if existing is not None:
             raise BranchTaken(f"{ref} exists already with other content")
+        if ref.startswith("refs/heads/"):
+            check_branch_free(self.repo, ref.removeprefix("refs/heads/"))
         git(self.judge, "update-ref", "refs/judge/commit", commit)
         quiet = self._disabled_hooks()
-        git(self.repo, *_QUIET_REPO, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-            "--no-recurse-submodules", "--no-auto-maintenance",
-            str(self.judge), "refs/judge/commit", env=quiet)
+        try:
+            git(self.repo, *_QUIET_REPO, "fetch", "--quiet", "--no-tags",
+                "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance",
+                str(self.judge), "refs/judge/commit", env=quiet)
+            self._create_ref(commit, ref, quiet)
+        except BranchTaken:
+            raise
+        except WorkspaceError as error:
+            found = _LOCK_NAMED.search(str(error))
+            if not found or not os.path.lexists(found[1]):
+                raise
+            raise WorkspaceError(
+                f"the lock file {found[1]} is in the way, probably left by a stopped Git: "
+                "if no Git command is running in this repository, delete that file and run "
+                "again"
+            ) from error
+
+    def _create_ref(self, commit: str, ref: str, quiet: dict[str, str]) -> None:
         identity = {"GIT_COMMITTER_NAME": IDENTITY_NAME, "GIT_COMMITTER_EMAIL": IDENTITY_EMAIL}
         try:
             # The old value of zeros means: only if the ref does not exist.
@@ -566,6 +605,17 @@ def _is_withheld(path: str) -> bool:
         folder == ".claude" and "/" not in name
         and name.startswith("settings") and name.endswith(".json")
     )
+
+
+def _remove_locks(folder: Path) -> None:
+    """Delete the ``*.lock`` files below ``folder``, without following links."""
+    try:
+        for parent, _, files in os.walk(folder):
+            for name in files:
+                if name.endswith(".lock"):
+                    os.unlink(os.path.join(parent, name))
+    except OSError as error:
+        raise WorkspaceError(f"cannot delete {error.filename!r}: {error.strerror}") from error
 
 
 def _write_attributes(git_dir: Path) -> None:

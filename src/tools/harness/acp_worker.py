@@ -563,7 +563,7 @@ class AcpSession:
             reason = reason or stop or StopReason.PROTOCOL_ERROR
         # A lone surrogate cannot be written as UTF-8.
         text = turn.text.encode("utf-8", "replace").decode("utf-8")
-        return TurnResult(reason, usage, redact(text, self._secrets)[:MAX_TEXT])
+        return TurnResult(reason, usage, redact(text, self._secrets)[:MAX_TEXT], turn.count)
 
     # The end.
 

@@ -66,11 +66,15 @@ class Usage:
 
 @dataclass(frozen=True)
 class TurnResult:
-    """What one prompt gave. ``text`` is the agent's last text, cut."""
+    """What one prompt gave. ``text`` is the agent's last text, cut.
+
+    ``turns`` is the number of turns seen, as the turn limit counts them.
+    """
 
     stop_reason: StopReason
     usage: Usage = field(default_factory=Usage)
     text: str = ""
+    turns: int = 0
 
 
 class WorkerSession(Protocol):

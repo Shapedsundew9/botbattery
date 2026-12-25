@@ -19,6 +19,7 @@ spikes = ["agent-client-protocol==1.1.0", "mcp==2.4.1"]
 
 [project.scripts]
 protoproject = "cli:main"
+botbattery = "tools.harness.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

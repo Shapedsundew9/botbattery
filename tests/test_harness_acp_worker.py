@@ -276,6 +276,10 @@ class LimitTests(SessionCase):
     def test_turns_within_the_limit(self):
         self.check(StopReason.FINISHED, {"text": "a"}, {"text": "b"}, turns=2)
 
+    def test_the_result_counts_the_turns(self):
+        session = self.session(timings=QUICK)
+        self.assertEqual(self.prompt(session, {"text": "a"}, {"text": "b"}).turns, 2)
+
     def test_tokens(self):
         usage = {"usage": {"inputTokens": 6, "outputTokens": 5}}
         self.check(StopReason.TOKEN_LIMIT, usage, tokens=10)

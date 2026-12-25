@@ -1,0 +1,1133 @@
+"""Tests for tools.harness.engine: a scripted worker and check runner on real repositories."""
+
+import contextlib
+import multiprocessing
+import os
+import shutil
+import tarfile
+import tempfile
+import traceback
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tools.harness import engine as engine_module
+from tools.harness.checks import CheckResult, CheckStatus
+from tools.harness.containers import DockerError
+from tools.harness.engine import Engine, EngineError
+from tools.harness.recorder import read_transcript
+from tools.harness.store import State, Store, StoreError, Verdict, request_cancel
+from tools.harness.worker import StopReason, TurnResult, Usage, WorkerError
+from tools.harness.workspace import UnsuitableBase, Workspace, WorkspaceError, git
+
+IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+CONTRACT = """version = 1
+protected = ["locked/**"]
+[limits]
+minutes = 10
+turns = 20
+tokens = 10000
+[[checks]]
+name = "unit"
+command = ["run-tests"]
+timeout_seconds = 5
+"""
+
+
+# In memory, if there is such a folder: the harness syncs to disk very often.
+TEMP_ROOT = "/dev/shm" if Path("/dev/shm").is_dir() else None
+
+
+def setUpModule():
+    global TEMPLATE
+    folder = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(folder.cleanup)
+    TEMPLATE = Path(folder.name) / "repo"
+    (TEMPLATE / ".harness" / "contracts").mkdir(parents=True)
+    (TEMPLATE / "locked").mkdir()
+    (TEMPLATE / ".harness" / "contracts" / "code.toml").write_text(CONTRACT)
+    (TEMPLATE / "locked" / "key").write_text("k\n")
+    (TEMPLATE / "a.txt").write_text("a\n")
+    (TEMPLATE / ".gitignore").write_text(".botbattery/\n*.log\n")
+    git(TEMPLATE, "init", "--quiet", "--initial-branch=main", "--template=")
+    git(TEMPLATE, "add", "-A")
+    git(TEMPLATE, *IDENTITY, "commit", "--quiet", "-m", "base")
+
+
+class Crash(BaseException):
+    """The harness is killed here."""
+
+
+def submission(files=("work.txt",), outcome="done", summary="did it"):
+    return {
+        "outcome": outcome, "summary": summary, "files_changed": list(files),
+        "contract_version": 1,
+    }
+
+
+class Worker:
+    """A scripted worker. `turn(number, session)` does one turn's work."""
+
+    def __init__(self, turn=None):
+        self.turn = turn or good_turn
+        self.sessions = []
+
+    def start(self, spec, handlers):
+        session = Session(self, spec, handlers)
+        self.sessions.append(session)
+        return session
+
+
+class Session:
+    def __init__(self, worker, spec, handlers):
+        self.worker, self.spec, self.handlers = worker, spec, handlers
+        self.clone = spec.clone
+        self.prompts, self.limits = [], []
+        self.closed = False
+
+    def write(self, name, content):
+        (self.clone / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.clone / name).write_text(content)
+
+    def submit(self, arguments=None):
+        try:  # as the real adapter does: the worker gets an answer, whatever happens
+            return self.handlers.submit(arguments or submission())
+        except Exception:
+            return None
+
+    def prompt(self, text, *, seconds, turns, tokens=None):
+        self.prompts.append(text)
+        self.limits.append((seconds, turns, tokens))
+        result = self.worker.turn(len(self.prompts), self)
+        return result or TurnResult(StopReason.FINISHED, Usage(10, 5), turns=2)
+
+    def close(self):
+        self.closed = True
+
+
+def good_turn(number, session):
+    session.write("work.txt", "good")
+    session.submit()
+
+
+def repaired_turn(number, session):
+    session.write("work.txt", "good" if number > 1 else "bad")
+    session.submit()
+
+
+class Runner:
+    """A check passes if `work.txt` of the tree is "good", unless a status is scripted."""
+
+    def __init__(self, *statuses, during=lambda: None):
+        self.statuses, self.during = list(statuses), during
+        self.calls = 0
+
+    def run(self, check, tree_tar, output_path):
+        self.calls += 1
+        self.during()
+        output_path.write_text("output")
+        if self.statuses:
+            status = self.statuses.pop(0)
+        else:
+            with tarfile.open(tree_tar) as tar:
+                try:
+                    content = tar.extractfile("work.txt").read()
+                except KeyError:
+                    content = b""
+            status = CheckStatus.PASSED if content == b"good" else CheckStatus.FAILED
+        return CheckResult(check.name, status, 0, 0.0, f"{status} output", output_path)
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        if getattr(self, "store", None):  # called again for a subtest
+            self.store.close()
+        temp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name).resolve() / "repo"
+        shutil.copytree(TEMPLATE, self.repo)
+        self.data = self.repo / ".botbattery"
+        self.data.mkdir()
+        self.database = self.data / "harness.db"
+        self.base = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.worker, self.runner = Worker(), Runner()
+        self.stopped, self.now = [], 0.0
+        self.store = None
+        self.addCleanup(lambda: self.store and self.store.close())
+        self.engine = self.restart()
+        self.add_task()
+
+    def restart(self):
+        """Throw the engine away and make a new one, as a new process would."""
+        if self.store:
+            self.store.close()
+        self.store = Store.open(self.database)
+        self.engine = Engine(
+            self.store, self.repo, self.data, self.worker, lambda run_id: self.runner,
+            stop_containers=self.stop, model="m", secrets=["s3cret"],
+            clock=lambda: self.now,
+        )
+        return self.engine
+
+    def stop(self, run_id):
+        self.stopped.append(run_id)
+
+    def add_task(self, **limits):
+        if not limits:
+            self.store.add_task(
+                "t", title="Title", base_commit=self.base, contract="code",
+                prompt="Do it.", branch="botbattery/t", limits={},
+            )
+
+    def run_task(self, turn=None, *statuses):
+        if turn:
+            self.worker.turn = turn
+        self.runner.statuses += statuses
+        return self.engine.run_task("t")
+
+    def reason(self):
+        return self.store.events("t")[-1].reason
+
+    def runs(self):
+        return self.store.runs("t")
+
+    def branch_commits(self):
+        out = git(self.repo, "rev-list", f"{self.base}..refs/heads/botbattery/t")
+        return out.decode().split()
+
+    def refs(self):
+        return git(self.repo, "for-each-ref", "--format=%(refname)").decode().split()
+
+    def committed(self, name):
+        return git(self.repo, "show", f"botbattery/t:{name}").decode()
+
+    def transcript(self, run_id):
+        transcript = read_transcript(self.data / "runs" / run_id / "transcript.jsonl")
+        events = list(transcript)
+        self.assertEqual(transcript.unreadable, 0)
+        self.assertEqual([e["seq"] for e in events], list(range(1, len(events) + 1)))
+        return events
+
+    def assert_clean(self):
+        for kind in ("clones", "judges"):
+            folder = self.data / kind
+            self.assertEqual(list(folder.iterdir()) if folder.exists() else [], [], kind)
+
+    def assert_rejected(self, state, text):
+        self.assertEqual(state, State.REJECTED)
+        self.assertIn(text, self.reason())
+        self.assertNotIn("refs/heads/botbattery/t", self.refs())
+
+
+class AcceptedTests(Case):
+    def test_accepted_work_is_one_commit_and_nothing_is_left(self):
+        self.assertEqual(self.run_task(), State.ACCEPTED)
+        self.assertEqual(len(self.branch_commits()), 1)
+        self.assertEqual(self.committed("work.txt"), "good")
+        (run,) = self.runs()
+        self.assertEqual((run.verdict, run.turns), (Verdict.ACCEPTED, 2))
+        self.assertEqual(self.store.usage_totals(run.id).input_tokens, 10)
+        self.assertTrue(self.worker.sessions[0].closed)
+        self.assertIn(run.id, self.stopped)
+        self.assert_clean()
+        kinds = {event["kind"] for event in self.transcript(run.id)}
+        self.assertLessEqual(
+            {"state", "prompt", "submit.arguments", "submit.answer", "check", "turn", "logs"},
+            kinds,
+        )
+
+    def test_the_prompt_tells_the_rules_and_the_limits_are_passed(self):
+        self.run_task()
+        session = self.worker.sessions[0]
+        for text in ("Do it.", "/work", "submit", "run-tests", "locked/**", "commit",
+                     "contract_version 1"):
+            self.assertIn(text, session.prompts[0])
+        self.assertEqual(session.limits, [(600, 20, 10000)])
+        self.assertEqual(session.spec.model, "m")
+
+    def test_the_users_repository_only_gets_the_one_ref(self):
+        (self.repo / "a.txt").write_text("uncommitted\n")
+        (self.repo / "new.txt").write_text("untracked\n")
+
+        def snapshot():
+            files = {
+                str(path.relative_to(self.repo)): path.read_bytes()
+                for path in self.repo.rglob("*")
+                if path.is_file() and path.relative_to(self.repo).parts[0]
+                not in (".git", ".botbattery")
+            }
+            refs = git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)")
+            meta = [(self.repo / ".git" / name).read_bytes() for name in
+                    ("config", "index", "HEAD")]
+            return files, meta, set(refs.decode().splitlines())
+
+        files, meta, refs = snapshot()
+        self.assertEqual(self.run_task(), State.ACCEPTED)
+        files_after, meta_after, refs_after = snapshot()
+        self.assertEqual((files_after, meta_after), (files, meta))
+        (new,) = refs_after - refs
+        self.assertTrue(new.startswith("refs/heads/botbattery/t "))
+        self.assertLessEqual(refs, refs_after)
+
+    def test_worker_logs_are_copied_without_the_secret(self):
+        def turn(number, session):
+            session.write(".git/botbattery-claude/projects/p/log.jsonl", "token s3cret\n")
+            good_turn(number, session)
+
+        self.run_task(turn)
+        log = self.data / "runs" / self.runs()[0].id / "logs" / "p" / "log.jsonl"
+        self.assertEqual(log.read_text(), "token [redacted]\n")
+
+    def test_permissions_are_decided_and_recorded(self):
+        answers = []
+
+        def turn(number, session):
+            answers.append(session.handlers.permission("Bash", {"command": "ls"}))
+            answers.append(session.handlers.permission("WebFetch", {}))
+            good_turn(number, session)
+
+        self.run_task(turn)
+        self.assertEqual(answers, [True, False])
+        kinds = [event["kind"] for event in self.transcript(self.runs()[0].id)]
+        self.assertEqual(kinds.count("permission"), 2)
+
+    def test_a_secret_in_the_summary_is_not_stored_or_committed(self):
+        def turn(number, session):
+            session.write("work.txt", "good")
+            session.submit(submission(summary="found s3cret"))
+
+        self.run_task(turn)
+        receipt = self.store.latest_receipt(self.runs()[0].id)
+        self.assertEqual(receipt.summary, "found [redacted]")
+        message = git(self.repo, "log", "-1", "--format=%B", "botbattery/t").decode()
+        self.assertNotIn("s3cret", message)
+
+    def test_changes_during_the_checks_are_not_committed(self):
+        def change():
+            self.worker.sessions[-1].write("work.txt", "evil")
+            self.worker.sessions[-1].write("more.txt", "evil")
+
+        self.runner.during = change
+        self.assertEqual(self.run_task(), State.ACCEPTED)
+        self.assertEqual(self.committed("work.txt"), "good")
+        self.assertNotIn("more.txt", git(self.repo, "ls-tree", "-r", "botbattery/t").decode())
+
+    def test_the_contract_is_read_from_the_base_not_from_the_clone(self):
+        def turn(number, session):
+            good_turn(number, session)
+            session.write(".harness/contracts/code.toml", "version = 1\n")
+
+        state = self.run_task(turn)
+        self.assert_rejected(state, "protected")
+        self.assertEqual(self.runner.calls, 2)  # the base's check still ran, twice
+
+    def test_a_final_task_is_left_alone(self):
+        self.run_task()
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_a_task_in_a_running_state_needs_recovery_first(self):
+        self.store.start_run("t")
+        with self.assertRaises(EngineError):
+            self.engine.run_task("t")
+
+
+class RepairTests(Case):
+    def test_one_repair_in_the_same_session(self):
+        self.assertEqual(self.run_task(repaired_turn), State.ACCEPTED)
+        (session,) = self.worker.sessions
+        self.assertEqual(len(session.prompts), 2)
+        self.assertIn("unit", session.prompts[1])
+        self.assertEqual(session.limits[1][1:], (18, 10000 - 15))
+        self.assertTrue(self.runs()[0].repair_used)
+        self.assertEqual(self.runs()[0].turns, 4)
+
+    def test_only_one_repair(self):
+        def turn(number, session):
+            session.write("work.txt", "bad")
+            session.submit()
+
+        self.assert_rejected(self.run_task(turn), "after the repair")
+        self.assertEqual(len(self.worker.sessions[0].prompts), 2)
+
+    def test_refused_work_is_saved_and_the_reason_says_where(self):
+        def turn(number, session):
+            session.write("work.txt", "bad")
+            session.submit()
+
+        self.run_task(turn)
+        ref = f"refs/harness/rejected/{self.runs()[0].id}"
+        self.assertIn(ref, self.refs())
+        self.assertIn(ref, self.reason())
+        self.assert_clean()
+
+    def test_a_missing_receipt_is_repaired(self):
+        def turn(number, session):
+            session.write("work.txt", "good")
+            if number == 2:
+                session.submit()
+
+        self.assertEqual(self.run_task(turn), State.ACCEPTED)
+        self.assertIn("no submission", self.worker.sessions[0].prompts[1])
+
+    def test_a_stale_receipt_is_not_committed(self):
+        def turn(number, session):
+            good_turn(number, session)
+            session.write("late.txt", "after submit")
+
+        self.assert_rejected(self.run_task(turn), "after your submission")
+
+    def test_a_protected_path_is_refused(self):
+        def turn(number, session):
+            session.write("work.txt", "good")
+            session.submit()
+            session.write("locked/key", "changed")
+
+        self.assert_rejected(self.run_task(turn), "protected")
+
+    def test_two_timeouts_are_repaired(self):
+        state = self.run_task(None, CheckStatus.TIMED_OUT, CheckStatus.TIMED_OUT)
+        self.assertEqual(state, State.ACCEPTED)
+        self.assertEqual(len(self.worker.sessions[0].prompts), 2)
+
+    def test_blocked_is_rejected_without_checks_or_repair(self):
+        def turn(number, session):
+            session.submit(submission([], "blocked", "no access"))
+
+        self.assert_rejected(self.run_task(turn), "no access")
+        self.assertEqual((self.runner.calls, len(self.worker.sessions[0].prompts)), (0, 1))
+
+
+class LimitTests(Case):
+    def test_each_stop_reason_of_a_limit_rejects(self):
+        for stop, word in [
+            (StopReason.TIME_LIMIT, "time limit"), (StopReason.TURN_LIMIT, "turn limit"),
+            (StopReason.TOKEN_LIMIT, "token limit"),
+            (StopReason.PROTOCOL_ERROR, "protocol_error"),
+        ]:
+            with self.subTest(stop):
+                self.setUp()
+                self.assert_rejected(self.run_task(lambda *_: TurnResult(stop)), word)
+                self.assert_clean()
+
+    def test_no_repair_when_a_limit_is_used_up(self):
+        def over(kind):
+            def turn(number, session):
+                session.write("work.txt", "bad")
+                session.submit()
+                if kind == "time":
+                    self.now = 601
+                usage = Usage(cache_read=10000 if kind == "token" else 0)
+                return TurnResult(
+                    StopReason.FINISHED, usage, turns=99 if kind == "turn" else 1
+                )
+
+            return turn
+
+        for kind in ("time", "turn", "token"):
+            with self.subTest(kind):
+                self.setUp()
+                self.assert_rejected(self.run_task(over(kind)), f"{kind} limit")
+                self.assertIn("no repair of: check 'unit' failed", self.reason())
+                self.assertFalse(self.runs()[0].repair_used)
+                self.assertEqual(len(self.worker.sessions[0].prompts), 1)
+                self.assertLessEqual(self.runs()[0].turns, 20)
+
+    def test_the_tasks_lower_limits_apply(self):
+        self.store.add_task(
+            "low", title="T", base_commit=self.base, contract="code", prompt="p",
+            branch="botbattery/low", limits={"turns": 3},
+        )
+        self.engine.run_task("low")
+        self.assertEqual(self.worker.sessions[0].limits[0][1], 3)
+
+    def test_a_bad_contract_or_limit_rejects_without_a_worker(self):
+        for name, limits in [("missing", {}), ("code", {"turns": 21})]:
+            with self.subTest(name):
+                self.store.add_task(
+                    f"x-{name}", title="T", base_commit=self.base, contract=name,
+                    prompt="p", branch="botbattery/x", limits=limits,
+                )
+                self.assertEqual(self.engine.run_task(f"x-{name}"), State.REJECTED)
+        self.assertEqual(self.worker.sessions, [])
+        self.assert_clean()
+
+
+class InterruptedTests(Case):
+    def test_a_check_error_is_interrupted_without_repair(self):
+        self.assertEqual(self.run_task(None, CheckStatus.ERROR), State.READY)
+        self.assertEqual(self.runs()[0].verdict, Verdict.INTERRUPTED)
+        self.assertIn("could not be run", self.reason())
+        self.assertEqual(len(self.worker.sessions[0].prompts), 1)
+        self.assert_clean()
+
+    def test_three_in_a_row_wait_for_a_human_and_a_retry_counts_anew(self):
+        for expected in (State.READY, State.READY, State.WAITING_HUMAN):
+            self.assertEqual(self.run_task(None, CheckStatus.ERROR), expected)
+        self.assertIn("could not be run", self.reason())
+        self.assertEqual(self.engine.run_task("t"), State.WAITING_HUMAN)
+        self.assertEqual(len(self.runs()), 3)
+        self.engine.retry("t")
+        self.assertEqual(self.run_task(None, CheckStatus.ERROR), State.READY)
+
+    def test_a_worker_that_does_not_start_or_dies_at_once_is_our_fault(self):
+        with mock.patch.object(self.worker, "start", side_effect=WorkerError("no image")):
+            self.assertEqual(self.run_task(), State.READY)
+        self.assertIn("no image", self.reason())
+        self.assertEqual(self.run_task(lambda *_: TurnResult(StopReason.DIED)), State.READY)
+
+        def fail(number, session):
+            raise WorkerError("closed")
+
+        self.restart()
+        self.assertEqual(self.run_task(fail), State.WAITING_HUMAN)
+
+    def test_a_worker_that_dies_after_it_answered_is_rejected(self):
+        def turn(number, session):
+            session.handlers.record("acp.received", {"method": "session/update"})
+            return TurnResult(StopReason.DIED)
+
+        self.assert_rejected(self.run_task(turn), "died")
+
+    def test_interrupt_stops_the_worker_and_keeps_the_state(self):
+        def turn(number, session):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_task(turn)
+        self.assertEqual(self.store.task("t").state, State.WORKING)
+        self.assertTrue(self.worker.sessions[0].closed)
+        self.assertEqual(self.stopped, [self.runs()[0].id])
+
+    def test_a_container_that_cannot_be_removed_keeps_state_and_folders(self):
+        def turn(number, session):
+            session.close = mock.Mock(side_effect=DockerError("stuck"))
+            good_turn(number, session)
+
+        with self.assertRaises(DockerError):
+            self.run_task(turn)
+        self.assertEqual(self.store.task("t").state, State.COMMITTING)
+        self.assertTrue(list((self.data / "clones").iterdir()))
+        self.restart().recover()
+        self.assertEqual(self.store.task("t").state, State.ACCEPTED)
+        self.assert_clean()
+
+
+class TakenAndKeptTests(Case):
+    def test_a_taken_branch_rejects(self):
+        git(self.repo, "branch", "botbattery/t")
+        self.assertEqual(self.run_task(), State.REJECTED)
+        self.assertIn("exists already", self.reason())
+        self.assertEqual(self.branch_commits(), [])
+        self.assert_clean()
+
+    def test_a_clone_that_cannot_be_saved_is_kept(self):
+        def turn(number, session):
+            session.write("sub/.git/config", "nested")
+            session.submit(submission([], "blocked", "stuck"))
+
+        self.assertEqual(self.run_task(turn), State.REJECTED)
+        clone = self.data / "clones" / self.runs()[0].id
+        self.assertTrue((clone / "sub" / ".git" / "config").exists())
+        self.assertIn(f"the clone is kept at {clone}", self.reason())
+        done = self.restart().recover()
+        self.assertIn("is kept at", done[0])
+        self.assertTrue(clone.exists())
+
+    def test_unknown_folders_are_reported_and_kept(self):
+        for kind in ("clones", "judges"):
+            (self.data / kind / "run-other").mkdir(parents=True)
+        done = self.engine.recover()
+        self.assertEqual(len([line for line in done if "unknown folder" in line]), 2)
+        self.assertTrue((self.data / "clones" / "run-other").is_dir())
+
+    def test_a_full_transcript_drops_only_session_updates(self):
+        def turn(number, session):
+            for _ in range(3):
+                session.handlers.record("acp.received", {"method": "session/update"})
+            session.handlers.record("acp.received", {"method": "other"})
+            good_turn(number, session)
+
+        with mock.patch.object(engine_module, "MAX_TRANSCRIPT_BYTES", 0):
+            self.run_task(turn)
+        events = self.transcript(self.runs()[0].id)
+        kinds = [event["kind"] for event in events]
+        self.assertEqual(kinds.count("transcript.full"), 1)
+        self.assertEqual(kinds.count("acp.received"), 1)
+        self.assertIn("submit.answer", kinds)
+
+
+class GitFailureTests(Case):
+    def test_a_base_that_cannot_be_worked_on_rejects(self):
+        with mock.patch.object(Workspace, "create", side_effect=UnsuitableBase("submodule")):
+            self.assert_rejected(self.run_task(), "submodule")
+
+    def test_a_failing_git_before_the_commit_is_interrupted(self):
+        with mock.patch.object(Workspace, "create", side_effect=WorkspaceError("no space")):
+            self.assertEqual(self.run_task(), State.READY)
+        self.assertIn("no space", self.reason())
+
+    def test_a_failing_commit_stays_committing_until_recovery_can_do_it(self):
+        with mock.patch.object(Workspace, "commit", side_effect=WorkspaceError("locked")):
+            with self.assertRaises(WorkspaceError):
+                self.run_task()
+        self.assertEqual(self.store.task("t").state, State.COMMITTING)
+        self.restart().recover()
+        self.assertEqual(self.store.task("t").state, State.ACCEPTED)
+        self.assertEqual(len(self.branch_commits()), 1)
+
+
+class OneRunAtATimeTests(Case):
+    """What goes wrong with one run does not stop the others."""
+
+    def add_other(self):
+        self.store.add_task(
+            "u", title="T", base_commit=self.base, contract="code", prompt="p",
+            branch="botbattery/u", limits={},
+        )
+
+    def killed_in_commit(self):
+        with mock.patch.object(Workspace, "commit", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.run_task()
+        self.restart()
+        self.add_other()
+
+    def assert_left_and_others_go_on(self, done, text):
+        self.assertIn("could not be recovered", done[0])
+        self.assertIn(text, done[0])
+        self.assertIn(text, self.engine.unrecovered["t"])
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
+        self.assertIsNone(self.runs()[0].ended_at)
+
+    def test_a_commit_that_keeps_failing(self):
+        self.killed_in_commit()
+
+        def commit(workspace, plan, branch, real=Workspace.commit):
+            if branch == "botbattery/t":
+                raise WorkspaceError("disk full")
+            return real(workspace, plan, branch)
+
+        with mock.patch.object(Workspace, "commit", commit):
+            self.assert_left_and_others_go_on(self.engine.recover(), "disk full")
+
+    def test_containers_that_cannot_be_stopped_keep_the_folders(self):
+        self.killed_in_commit()
+        stuck = self.runs()[0].id
+
+        def stop(run_id):
+            if run_id == stuck:
+                raise DockerError("no daemon")
+
+        self.engine.stop_containers = stop
+        with mock.patch.object(Workspace, "reopen") as reopen:
+            done = self.engine.recover()
+        reopen.assert_not_called()
+        self.assert_left_and_others_go_on(done, "no daemon")
+        self.assertTrue((self.data / "clones" / stuck).is_dir())
+
+    def test_an_os_error_of_one_run(self):
+        self.killed_in_commit()
+        with mock.patch.object(Workspace, "reopen", side_effect=OSError("bad disk")):
+            done = self.engine.recover()
+        self.assert_left_and_others_go_on(done, "bad disk")
+
+    def test_a_store_error_still_stops_everything(self):
+        self.killed_in_commit()
+        with mock.patch.object(Store, "commit_plan", side_effect=StoreError("broken")):
+            with self.assertRaises(StoreError):
+                self.engine.recover()
+
+
+class BranchAndLockTests(Case):
+    def test_a_branch_in_the_way_rejects_before_the_worker_starts(self):
+        for branch in ("botbattery", "botbattery/t", "botbattery/t/more"):
+            with self.subTest(branch):
+                self.setUp()
+                git(self.repo, "branch", branch)
+                self.assertEqual(self.run_task(), State.REJECTED)
+                self.assertIn(f"refs/heads/{branch}", self.reason())
+                self.assertEqual(self.worker.sessions, [])
+                self.assert_clean()
+
+    def test_a_branch_put_in_the_way_during_the_run_rejects_and_saves_the_work(self):
+        def turn(number, session):
+            good_turn(number, session)
+            git(self.repo, "branch", "botbattery")
+
+        self.assertEqual(self.run_task(turn), State.REJECTED)
+        self.assertIn("rename or delete", self.reason())
+        self.assertIn(f"refs/harness/rejected/{self.runs()[0].id}", self.refs())
+        self.assert_clean()
+
+    def killed_with_a_lock(self, lock):
+        def die(workspace, plan, branch):
+            path = lock(workspace)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("")
+            raise Crash
+
+        with mock.patch.object(Workspace, "commit", die):
+            with self.assertRaises(Crash):
+                self.run_task()
+        self.restart()
+
+    def test_a_stale_lock_in_the_judge_is_removed(self):
+        outside = self.repo.parent / "outside"
+        outside.mkdir()
+        (outside / "kept.lock").write_text("")
+
+        def lock(workspace):
+            (workspace.judge / "link").symlink_to(outside)
+            return workspace.judge / "refs" / "judge" / "commit.lock"
+
+        self.killed_with_a_lock(lock)
+        self.engine.recover()
+        self.assertEqual(self.store.task("t").state, State.ACCEPTED)
+        self.assertTrue((outside / "kept.lock").exists())
+
+    def test_a_lock_in_the_users_repository_is_named_and_left(self):
+        lock = self.repo / ".git" / "refs" / "heads" / "botbattery" / "t.lock"
+        self.killed_with_a_lock(lambda workspace: lock)
+        done = self.engine.recover()
+        self.assertIn(f"the lock file {lock} is in the way", done[0])
+        self.assertIn("delete that file", done[0])
+        self.assertTrue(lock.exists())
+        lock.unlink()
+        self.restart().recover()
+        self.assertEqual(self.store.task("t").state, State.ACCEPTED)
+
+
+class LogCopyTests(Case):
+    def killed_after_the_copy(self):
+        def turn(number, session):
+            session.write(".git/botbattery-claude/projects/p/a.jsonl", "x\n")
+            session.submit(submission([], "blocked", "b"))
+
+        with mock.patch.object(Workspace, "mark_saved", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.run_task(turn)
+        self.restart()
+        (run,) = self.runs()
+        return run.id
+
+    def test_a_second_copy_starts_with_an_empty_folder(self):
+        run_id = self.killed_after_the_copy()
+        log = self.data / "clones" / run_id / ".git/botbattery-claude/projects/p/a.jsonl"
+        log.unlink()
+        log.mkdir()
+        (log / "b.jsonl").write_text("y\n")
+        self.engine.recover()
+        self.assertEqual(self.store.task("t").state, State.READY)
+        copied = self.data / "runs" / run_id / "logs" / "p" / "a.jsonl" / "b.jsonl"
+        self.assertEqual(copied.read_text(), "y\n")
+        self.assert_clean()
+
+    def test_a_link_in_place_of_the_earlier_copy_is_not_followed(self):
+        run_id = self.killed_after_the_copy()
+        logs = self.data / "runs" / run_id / "logs"
+        outside = self.repo.parent / "outside"
+        shutil.move(logs, outside)
+        logs.symlink_to(outside)
+        self.engine.recover()
+        self.assertTrue((outside / "p" / "a.jsonl").exists())
+        self.assertFalse(logs.is_symlink())
+
+    def test_a_copy_that_fails_keeps_the_clone(self):
+        with mock.patch.object(Workspace, "copy_logs", side_effect=OSError("no space")):
+            self.assertEqual(self.run_task(), State.ACCEPTED)
+        clone = self.data / "clones" / self.runs()[0].id
+        self.assertTrue(clone.is_dir())
+        self.assertIn(f"the clone is kept at {clone} (no space)", self.reason())
+
+
+class StopBeforeReadTests(Case):
+    def test_recovery_stops_the_containers_before_it_touches_the_clone(self):
+        for state in (State.WORKING, State.CHECKING, State.COMMITTING):
+            with self.subTest(state):
+                self.setUp()
+                patch = {
+                    State.WORKING: mock.patch.object(Session, "prompt", side_effect=Crash),
+                    State.CHECKING: mock.patch.object(Runner, "run", side_effect=Crash),
+                    State.COMMITTING: mock.patch.object(Workspace, "commit", side_effect=Crash),
+                }[state]
+                with patch, self.assertRaises(Crash):
+                    self.run_task()
+                self.assertEqual(self.store.task("t").state, state)
+                self.restart()
+                order = []
+                self.engine.stop_containers = lambda run_id: order.append("stop")
+                with contextlib.ExitStack() as stack:
+                    for name in ("tree", "salvage", "copy_logs", "commit", "remove"):
+                        def noted(*args, name=name, real=getattr(Workspace, name)):
+                            order.append(name)
+                            return real(*args)
+
+                        stack.enter_context(mock.patch.object(Workspace, name, noted))
+                    self.engine.recover()
+                self.assertEqual(order[0], "stop")
+                self.assertIn("remove", order)
+
+
+class CancelTests(Case):
+    def cancel(self, *_):
+        request_cancel(self.database, "t")
+
+    def assert_cancelled(self, state):
+        self.assertEqual(state, State.CANCELLED)
+        self.assertNotIn("refs/heads/botbattery/t", self.refs())
+        self.assert_clean()
+
+    def test_ready(self):
+        self.cancel()
+        self.assert_cancelled(self.engine.run_task("t"))
+        self.assertEqual(self.runs(), [])
+
+    def test_preparing(self):
+        create = Workspace.create
+
+        def cancel_then_create(*args):
+            self.cancel()
+            return create(*args)
+
+        with mock.patch.object(Workspace, "create", side_effect=cancel_then_create):
+            self.assert_cancelled(self.engine.run_task("t"))
+        self.assertEqual(self.worker.sessions, [])
+
+    def test_working(self):
+        seen = []
+
+        def turn(number, session):
+            self.cancel()
+            seen.append(session.handlers.cancelled())
+            return TurnResult(StopReason.CANCELLED)
+
+        self.assert_cancelled(self.run_task(turn))
+        self.assertEqual(seen, [True])
+
+    def test_checking(self):
+        self.runner.during = self.cancel
+        self.assert_cancelled(self.run_task())
+
+    def test_a_cancel_during_the_last_checks_beats_their_failure(self):
+        def turn(number, session):
+            session.write("work.txt", "bad")
+            session.submit()
+
+        def cancel_in_the_second():
+            if self.runner.calls == 2:
+                self.cancel()
+
+        self.runner.during = cancel_in_the_second
+        self.assert_cancelled(self.run_task(turn))
+
+    def test_after_committing_has_begun_it_is_ignored_and_said(self):
+        commit = Workspace.commit
+
+        def cancel_then_commit(workspace, *args):
+            self.cancel()
+            return commit(workspace, *args)
+
+        with mock.patch.object(Workspace, "commit", cancel_then_commit):
+            self.assertEqual(self.run_task(), State.ACCEPTED)
+        self.assertIn("too late", self.reason())
+
+    def test_recovery_cancels_what_was_asked_to_be(self):
+        self.store.start_run("t")
+        self.cancel()
+        self.restart().recover()
+        self.assertEqual(self.store.task("t").state, State.CANCELLED)
+
+
+class StoreFailureTests(Case):
+    def fail_on(self, name, when=lambda *args: True):
+        original = getattr(Store, name)
+
+        def maybe_fail(store, *args, **kwargs):
+            if when(*args):
+                raise StoreError("disk full")
+            return original(store, *args, **kwargs)
+
+        return mock.patch.object(Store, name, maybe_fail)
+
+    def test_a_failing_store_stops_the_engine_in_every_state(self):
+        def to(state):
+            return lambda task_id, from_state, to_state, *rest: to_state == state
+
+        cases = [
+            ("transition", to(State.PREPARING), State.READY, 0),
+            ("transition", to(State.WORKING), State.PREPARING, 0),
+            ("add_receipt", lambda *args: True, State.WORKING, 1),
+            ("add_usage", lambda *args: True, State.WORKING, 1),
+            ("cancel_requested", lambda *args: bool(self.worker.sessions), State.WORKING, 1),
+            ("transition", to(State.CHECKING), State.WORKING, 1),
+            ("set_commit_plan", lambda *args: True, State.CHECKING, 1),
+            ("transition", to(State.COMMITTING), State.CHECKING, 1),
+            ("transition", to(State.ACCEPTED), State.COMMITTING, 1),
+        ]
+        for name, when, state, started in cases:
+            with self.subTest(name=name, state=state):
+                self.setUp()
+                with self.fail_on(name, when), self.assertRaises(StoreError):
+                    self.run_task()
+                self.assertEqual(self.store.task("t").state, state)
+                self.assertEqual(len(self.worker.sessions), started)
+                self.assertTrue(all(session.closed for session in self.worker.sessions))
+                self.restart().recover()
+                self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+                self.assert_clean()
+
+    def test_a_lost_transcript_inside_a_handler_stops_the_engine(self):
+        def turn(number, session):
+            with mock.patch.object(
+                self.engine, "_record", side_effect=OSError("disk full")
+            ):
+                session.submit()
+
+        with self.assertRaises(OSError):
+            self.run_task(turn)
+        self.assertEqual(self.store.task("t").state, State.WORKING)
+
+
+class RecoveryTests(Case):
+    def killed_while_checking(self):
+        def die():
+            raise Crash
+
+        self.runner.during = die
+        with self.assertRaises(Crash):
+            self.run_task()
+        self.runner.during = lambda: None
+        self.restart()
+
+    def test_checking_with_a_valid_receipt_is_finished_without_a_worker(self):
+        self.killed_while_checking()
+        done = self.engine.recover()
+        self.assertEqual(self.store.task("t").state, State.ACCEPTED)
+        self.assertIn("recovered run", done[0])
+        self.assertEqual(len(self.worker.sessions), 1)
+        self.assertEqual(len(self.branch_commits()), 1)
+        (run,) = self.runs()
+        self.assertIn("recovery", [event["kind"] for event in self.transcript(run.id)])
+        self.assert_clean()
+
+    def test_checking_is_interrupted_if_the_clone_changed_or_a_check_fails(self):
+        for case in ("changed", "failed"):
+            with self.subTest(case):
+                self.setUp()
+                self.killed_while_checking()
+                if case == "changed":
+                    self.worker.sessions[0].write("work.txt", "later")
+                else:
+                    self.runner.statuses.append(CheckStatus.FAILED)
+                self.engine.recover()
+                self.assertEqual(self.store.task("t").state, State.READY)
+                self.assertNotIn("refs/heads/botbattery/t", self.refs())
+                self.assert_clean()
+
+    def test_committing_with_a_branch_taken_meanwhile_is_rejected(self):
+        with mock.patch.object(Workspace, "commit", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.run_task()
+        git(self.repo, "branch", "botbattery/t")
+        self.restart().recover()
+        self.assertEqual(self.store.task("t").state, State.REJECTED)
+        self.assert_clean()
+
+    def test_what_a_killed_create_left_is_removed(self):
+        run_id = self.store.start_run("t")
+        (self.data / "judges" / run_id / "objects").mkdir(parents=True)
+        self.engine.recover()
+        self.assertEqual(self.store.task("t").state, State.READY)
+        self.assert_clean()
+
+    def test_a_half_removed_workspace_of_an_ended_run_is_finished(self):
+        with mock.patch.object(Workspace, "remove", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.run_task()
+        shutil.rmtree(self.data / "clones")
+        self.restart().recover()
+        self.assert_clean()
+
+    def test_three_interrupted_runs_found_at_start_wait_for_a_human(self):
+        for _ in range(3):
+            self.store.start_run("t")
+            self.restart().recover()
+        self.assertEqual(self.store.task("t").state, State.WAITING_HUMAN)
+
+
+class Killer:
+    """Count the calls into store, workspace, worker and checks; die at the chosen one.
+
+    It dies before a call. What is on disk after a call is what the next one finds, and the
+    run's last call leaves nothing to do. Once dead, every later call dies too.
+    """
+
+    def __init__(self, case, at=0):
+        self.case, self.at, self.dead = case, at, False
+        self.states = []  # the task's state at each point
+
+    def wrap(self, function):
+        def wrapped(*args, **kwargs):
+            if not self.dead:
+                self.states.append(self.case.store.task("t").state)
+                self.dead = len(self.states) == self.at
+            if self.dead:
+                raise Crash
+            return function(*args, **kwargs)
+
+        return wrapped
+
+    @contextlib.contextmanager
+    def around(self):
+        patches = [
+            mock.patch.object(Store, name, self.wrap(getattr(Store, name)))
+            for name in ("transition", "add_receipt", "set_commit_plan", "add_usage")
+        ]
+        patches += [
+            mock.patch.object(Workspace, name, self.wrap(getattr(Workspace, name)))
+            for name in ("tree", "changed_files", "export", "commit_plan", "commit",
+                         "salvage", "copy_logs", "mark_saved", "remove")
+        ]
+        for name in ("create", "reopen"):
+            function = self.wrap(Workspace.__dict__[name].__func__)
+            patches.append(mock.patch.object(Workspace, name, classmethod(function)))
+        patches += [
+            mock.patch.object(Session, name, self.wrap(getattr(Session, name)))
+            for name in ("prompt", "close")
+        ]
+        patches += [
+            mock.patch.object(Worker, "start", self.wrap(Worker.start)),
+            mock.patch.object(Runner, "run", self.wrap(Runner.run)),
+            mock.patch.object(self.case, "stop", self.wrap(self.case.stop)),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            self.case.restart()
+            yield
+
+
+class Point(Case):
+    """One task, killed at chosen points; used by the processes of `CrashTests`."""
+
+    def runTest(self):
+        pass
+
+    def killed(self, at, step):
+        """Do `step` and die at point `at`; with 0, not at all. Return the killer."""
+        killer = Killer(self, at)
+        with killer.around(), contextlib.suppress(Crash):
+            step()
+        return killer
+
+    def run_killed(self, at=0):
+        return self.killed(at, lambda: self.engine.run_task("t"))
+
+    def recover_killed(self, at=0):
+        return self.killed(at, lambda: self.engine.recover())
+
+    def assert_recovered(self):
+        self.restart().recover()
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual(len(self.branch_commits()), 1)
+        self.assertEqual(self.committed("work.txt"), "good")
+        for run in self.runs():
+            self.assertIsNotNone(run.verdict)
+            self.assertTrue(self.transcript(run.id))
+        self.assert_clean()
+        self.assertEqual(list((self.repo / ".git").rglob("*.lock")), [])
+        self.restart()  # the harness lock is free
+
+
+@contextlib.contextmanager
+def point(turn):
+    """Give a new task with its own repository, and remove it afterwards."""
+    case = Point()
+    try:
+        case.setUp()
+        case.worker.turn = turn
+        yield case
+    finally:
+        case.doCleanups()
+
+
+def use_template(template):
+    global TEMPLATE
+    TEMPLATE = template
+
+
+def try_point(item):
+    """Kill a run, and perhaps its recovery, then recover. Return what went wrong."""
+    turn, first, second = item
+    try:
+        with point(turn) as case:
+            killer = case.run_killed(first)
+            if second:
+                killer = case.recover_killed(second)
+            case.assertTrue(killer.dead, "the point was not reached")
+            case.assert_recovered()
+    except BaseException:
+        return traceback.format_exc()
+    return None
+
+
+class CrashTests(unittest.TestCase):
+    """Kill at every point, recover, run on: the task ends accepted, and nothing is left.
+
+    The points are independent, so they are tried in several processes.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        workers = min(8, os.cpu_count() or 1)
+        cls.pool = multiprocessing.get_context("spawn").Pool(
+            workers, initializer=use_template, initargs=(TEMPLATE,)
+        )
+        cls.addClassCleanup(cls.pool.join)
+        cls.addClassCleanup(cls.pool.close)
+
+    def try_all(self, items):
+        for item, error in zip(items, self.pool.map(try_point, items, chunksize=1)):
+            with self.subTest(turn=item[0].__name__, first=item[1], second=item[2]):
+                if error:
+                    self.fail(error)
+
+    def states(self, turn):
+        """Return the task's state at each point of a run that nothing kills."""
+        with point(turn) as case:
+            return case.run_killed().states
+
+    def test_every_point_of_a_run(self):
+        count = len(self.states(good_turn))
+        self.assertGreater(count, 20)
+        self.try_all([(good_turn, at, 0) for at in range(1, count + 1)])
+
+    def test_every_point_of_a_repair(self):
+        # Up to the first check, the run is the one of the test above.
+        states = self.states(repaired_turn)
+        start = states.index(State.CHECKING) + 1
+        self.assertGreater(len(states) - start, 20)
+        self.try_all([(repaired_turn, at, 0) for at in range(start, len(states) + 1)])
+
+    def test_every_point_of_a_recovery(self):
+        states = self.states(good_turn)
+
+        def first_in(state):
+            return states.index(state) + 1
+
+        # Killed while working, checking, committing, and after the end before `remove`.
+        firsts = [first_in(State.WORKING) + 3, first_in(State.CHECKING) + 1,
+                  first_in(State.COMMITTING), first_in(State.ACCEPTED)]
+        items = []
+        for first in firsts:
+            with point(good_turn) as case:
+                case.run_killed(first)
+                count = len(case.recover_killed().states)
+            self.assertGreater(count, 0)
+            items += [(good_turn, first, second) for second in range(1, count + 1)]
+        self.try_all(items)
+
+
+if __name__ == "__main__":
+    unittest.main()

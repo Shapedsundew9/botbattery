@@ -1,0 +1,320 @@
+"""Tests for tools.harness.cli and tools.harness.config."""
+
+import contextlib
+import io
+import shutil
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from tests import test_harness_engine as engine_tests
+from tools.harness import cli
+from tools.harness.cli import main
+from tools.harness.config import Config, ConfigError, load_config
+from tools.harness.store import State, Store, request_cancel
+from tools.harness.worker import StopReason, TurnResult
+from tools.harness.workspace import Workspace, WorkspaceError, git
+
+TASK = """id = "t"
+title = "Title"
+contract = "code"
+prompt = "Do it."
+"""
+
+
+def setUpModule():
+    engine_tests.setUpModule()
+
+
+class CliCase(engine_tests.Case):
+    """The engine tests' repository, with no database yet, and a task file outside it."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.close()
+        self.store = None
+        shutil.rmtree(self.data)
+        self.task_file = self.repo.parent / "task.toml"
+        self.task_file.write_text(TASK)
+        self.config = self.repo.parent / "config.toml"
+        self.enter = contextlib.chdir(self.repo)
+        self.enter.__enter__()
+        self.addCleanup(self.enter.__exit__, None, None, None)
+
+    def add_task(self, **limits):
+        if self.data.exists():
+            super().add_task(**limits)
+
+    def command(self, *argv, **replaced):
+        """Run the command and return its exit code, output and errors."""
+        arguments = {
+            "build_worker": lambda config, data: self.worker,
+            "build_check_runner": lambda config, run_id: self.runner,
+            "stop_containers": self.stopped.append,
+            "config_path": self.config,
+        } | replaced
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main([str(argument) for argument in argv], **arguments)
+        return code, out.getvalue(), err.getvalue()
+
+    def run_command(self, *more, **replaced):
+        return self.command("run", self.task_file, *more, **replaced)
+
+    def state(self):
+        with Store.open_readonly(self.database) as store:
+            return store.task("t").state
+
+
+class RunTests(CliCase):
+    def test_accepted_prints_states_branch_and_commit_and_is_not_run_again(self):
+        code, out, err = self.run_command()
+        self.assertEqual((code, err), (0, ""))
+        commit = git(self.repo, "rev-parse", "botbattery/t").decode().strip()
+        for text in ("t: preparing", "t: working", "t: checking", "t: committing",
+                     f"branch botbattery/t, commit {commit}"):
+            self.assertIn(text, out)
+        code, out, _ = self.run_command()
+        self.assertEqual(code, 0)
+        self.assertIn("is not run again", out)
+        self.assertIn("new id", out)
+        self.assertEqual(len(self.worker.sessions), 1)
+
+    def test_a_moved_head_does_not_make_it_another_task(self):
+        self.run_command()
+        git(self.repo, *engine_tests.IDENTITY, "commit", "--quiet", "--allow-empty", "-m", "on")
+        self.assertEqual(self.run_command()[0], 0)
+
+    def test_other_content_under_the_same_id_is_an_error(self):
+        self.run_command()
+        self.task_file.write_text(TASK.replace("Do it.", "Do else."))
+        code, _, err = self.run_command()
+        self.assertEqual(code, 2)
+        self.assertIn("other content", err)
+
+    def test_rejected_says_why_and_where_the_work_is(self):
+        def turn(number, session):
+            session.write("work.txt", "bad")
+            session.submit()
+
+        self.worker.turn = turn
+        code, out, _ = self.run_command()
+        self.assertEqual(code, 1)
+        self.assertIn("rejected: still not right", out)
+        self.assertIn("refs/harness/rejected/run-", out)
+        code, out, _ = self.run_command()
+        self.assertEqual(code, 1)
+        self.assertIn("new id", out)
+
+    def test_interrupted_then_waiting_for_a_human_then_retry(self):
+        self.runner.statuses += [engine_tests.CheckStatus.ERROR] * 3
+        codes = [self.run_command()[0] for _ in range(3)]
+        self.assertEqual(codes, [1, 1, 3])
+        code, out, _ = self.run_command()
+        self.assertEqual(code, 3)
+        self.assertIn("--retry", out)
+        self.assertEqual(len(self.worker.sessions), 3)
+        self.assertEqual(self.run_command("--retry")[0], 0)
+
+    def test_a_stopped_run_is_recovered_and_started_again(self):
+        def stop(number, session):
+            raise KeyboardInterrupt
+
+        self.worker.turn = stop
+        code, _, err = self.run_command()
+        self.assertEqual(code, 130)
+        self.assertEqual(self.state(), State.WORKING)
+        self.worker.turn = engine_tests.good_turn
+        code, out, _ = self.run_command()
+        self.assertEqual(code, 0)
+        self.assertIn("recovery: t: recovered run", out)
+
+    def test_cancelled_exits_1(self):
+        def turn(number, session):
+            request_cancel(self.database, "t")
+            return TurnResult(StopReason.CANCELLED)
+
+        self.worker.turn = turn
+        code, out, _ = self.run_command()
+        self.assertEqual(code, 1)
+        self.assertIn("cancelled:", out)
+
+
+class RefusalTests(CliCase):
+    def test_without_the_accepted_risk_nothing_is_created(self):
+        for content in (None, 'accept_token_risk = "yes"\n'):
+            with self.subTest(content):
+                if content:
+                    self.config.write_text(content)
+                arguments = ["run", str(self.task_file)]
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), mock.patch(
+                    "tools.harness.cli.ClaudeContainerWorker"
+                ) as built:
+                    code = main(arguments, config_path=self.config)
+                self.assertEqual(code, 2)
+                built.assert_not_called()
+                for text in ("Q-5", "docs/vision/phase1-decisions.md", "read its own token"):
+                    self.assertIn(text, err.getvalue())
+                self.assertEqual(err.getvalue().count("\n"), 1)
+                self.assertFalse(self.data.exists())
+                self.assertEqual(git(self.repo, "for-each-ref").count(b"\n"), 1)
+
+    def test_a_second_harness_exits_4(self):
+        self.data.mkdir()
+        with Store.open(self.database), mock.patch.object(cli, "LOCK_WAIT", 0):
+            code, _, err = self.run_command()
+        self.assertEqual(code, 4)
+        self.assertIn("another harness", err)
+
+    def test_a_lock_held_for_a_moment_is_waited_for(self):
+        self.data.mkdir()
+        holder = Store.open(self.database)
+        self.addCleanup(holder.close)
+        # Only the command's own clock: `subprocess` sleeps too while it waits for Git.
+        clock = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: holder.close())
+        with mock.patch.object(cli, "time", clock):
+            self.assertEqual(self.run_command()[0], 0)
+
+    def test_a_linked_worktree_is_refused_by_every_command(self):
+        other = self.repo.parent / "linked"
+        git(self.repo, "worktree", "add", "--quiet", str(other), "-b", "side")
+        with contextlib.chdir(other):
+            for command in (["run", self.task_file], ["status"], ["cancel", "t"]):
+                with self.subTest(command[0]):
+                    code, _, err = self.command(*command)
+                    self.assertEqual(code, 2)
+                    self.assertIn("run it in the main checkout", err)
+        self.assertFalse((other / ".botbattery").exists())
+        self.assertEqual(self.worker.sessions, [])
+
+    def test_a_task_whose_run_cannot_be_recovered_exits_2_and_others_run(self):
+        with mock.patch.object(Workspace, "commit", side_effect=WorkspaceError("disk full")):
+            self.assertEqual(self.run_command()[0], 2)
+            code, out, err = self.run_command()
+            self.assertEqual(code, 2)
+            self.assertIn("could not be recovered: disk full", err)
+        other = self.repo.parent / "other.toml"
+        other.write_text(TASK.replace('id = "t"', 'id = "u"'))
+        with mock.patch.object(Workspace, "reopen", side_effect=WorkspaceError("disk full")):
+            code, out, err = self.command("run", other)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("recovery: t: run run-", out)
+
+    def test_usage_and_setup_errors_exit_2_with_one_line(self):
+        self.assertEqual(self.command("frobnicate")[0], 2)
+        self.assertEqual(self.command("--help")[0], 0)
+        code, _, err = self.command("run", self.repo.parent / "absent.toml")
+        self.assertEqual((code, err.count("\n")), (2, 1))
+        self.config.write_text("colour = 1\n")
+        code, _, err = self.run_command()
+        self.assertEqual(code, 2)
+        self.assertIn("colour", err)
+        self.config.write_text("")
+        (self.repo / ".gitignore").write_text("*.log\n")
+        code, _, err = self.run_command()
+        self.assertEqual((code, err.count("\n")), (2, 1))
+        self.assertIn("does not ignore .botbattery/", err)
+        self.assertFalse(self.data.exists())
+
+    def test_an_error_never_shows_the_token_or_a_traceback(self):
+        self.worker.secrets = lambda: ["s3cret"]
+        self.worker.start = mock.Mock(side_effect=ValueError("bad s3cret\nTraceback"))
+        code, out, err = self.run_command()
+        self.assertEqual(code, 2)
+        self.assertNotIn("s3cret", out + err)
+        self.assertEqual(err, "botbattery: bad [redacted] Traceback\n")
+
+
+class StatusTests(CliCase):
+    def test_no_database_is_no_error_and_creates_nothing(self):
+        self.assertEqual(self.command("status")[:2], (0, "no tasks\n"))
+        self.assertFalse(self.data.exists())
+
+    def test_it_works_while_a_run_is_going_on(self):
+        seen = []
+
+        def turn(number, session):
+            seen.append(self.command("status"))
+            engine_tests.good_turn(number, session)
+
+        self.worker.turn = turn
+        self.run_command()
+        ((code, out, _),) = seen
+        self.assertEqual(code, 0)
+        self.assertIn("t working 1 0 0 ", out)
+        self.assertIn("t accepted 1 2 15 ", self.command("status")[1])
+
+    def test_no_control_characters_from_the_worker_are_printed(self):
+        def turn(number, session):
+            session.submit(engine_tests.submission([], "blocked", "no\x1b[31m\r\nway\x07"))
+
+        self.worker.turn = turn
+        outputs = [self.run_command()[1], self.command("status")[1]]
+        for out in outputs:
+            self.assertIn("blocked: no way", out)
+            self.assertEqual([c for c in out if ord(c) < 32 and c != "\n"], [])
+        self.assertEqual(outputs[1].count("\n"), 2)
+
+
+class CancelTests(CliCase):
+    def make_task(self):
+        self.data.mkdir()
+        with Store.open(self.database) as store:
+            store.add_task(
+                "t", title="Title", base_commit=self.base, contract="code", prompt="p",
+                branch="botbattery/t", limits={},
+            )
+
+    def test_a_task_that_is_not_running_is_cancelled_directly(self):
+        self.make_task()
+        code, out, _ = self.command("cancel", "t")
+        self.assertEqual((code, self.state()), (0, State.CANCELLED))
+        self.assertIn("is cancelled", out)
+        self.assertIn("nothing to cancel", self.command("cancel", "t")[1])
+
+    def test_a_running_harness_is_asked(self):
+        self.make_task()
+        with Store.open(self.database) as store:
+            code, out, _ = self.command("cancel", "t")
+            self.assertEqual(code, 0)
+            self.assertIn("running harness will act on it", out)
+            self.assertTrue(store.cancel_requested("t"))
+
+    def test_a_committing_task_is_too_late(self):
+        self.make_task()
+        with Store.open(self.database) as store:
+            store.start_run("t")
+            for before, after in [("preparing", "working"), ("working", "checking"),
+                                  ("checking", "committing")]:
+                store.transition("t", State(before), State(after), "x")
+            self.assertIn("too late", self.command("cancel", "t")[1])
+            self.assertFalse(store.cancel_requested("t"))
+        self.assertIn("too late", self.command("cancel", "t")[1])
+
+    def test_an_unknown_task_is_an_error(self):
+        self.assertEqual(self.command("cancel", "t")[0], 2)
+        self.make_task()
+        self.assertEqual(self.command("cancel", "other")[0], 2)
+
+
+class ConfigTests(CliCase):
+    def test_defaults_and_values(self):
+        self.assertEqual(load_config(self.config), Config())
+        self.assertEqual(Config().model, "claude-haiku-5-5")
+        self.assertEqual(Config().image, "botbattery-worker")
+        self.assertIsNone(Config().accept_token_risk)
+        self.config.write_text('image = "other"\n')
+        self.assertEqual(load_config(self.config).image, "other")
+
+    def test_bad_files_are_refused(self):
+        for content in ("model = 1\n", "unknown = 1\n", "= broken"):
+            with self.subTest(content):
+                self.config.write_text(content)
+                with self.assertRaises(ConfigError):
+                    load_config(self.config)
+
+
+if __name__ == "__main__":
+    unittest.main()
