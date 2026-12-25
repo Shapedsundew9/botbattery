@@ -10,8 +10,9 @@ Progress of [phase3-plan.md](phase3-plan.md), and the choices the orchestrator m
 | WP-3.2 | **Done**, 25 December 2026 | $5.60, estimate $3 to $4 | 5 h 74%, week 86% left | 5 h 66%, week 85% left |
 | WP-3.3 | **Done**, 25 December 2026 | $6.77, estimate $3 to $4 | 5 h 63%, week 85% left | 5 h 44%, week 83% left |
 | WP-3.4 | **Done**, 25 December 2026 | $7.06, estimate $3 to $4 | 5 h 43%, week 82% left | 5 h 32%, week 81% left |
+| WP-3.5 | **Done**, 25 December 2026 | $5.11, estimate $1 to $2 | 5 h 31%, week 81% left | 5 h 100% after a reset, week 78% left |
 
-Next: WP-3.5.
+Next: WP-3.6.
 
 ## WP-3.1: ACP SDK, live limits, token from the host
 
@@ -240,3 +241,59 @@ found that the new kill tests failed in the worker image, and that the report di
 - That check can be split over containers by test class. The suite, five containers and the demonstration all at once took 166 seconds; one after the other, the suite takes 59 and the check about 100. They slow each other down,
   so at most two should run together.
 - This package cost $7.06: orchestrator $4.04, implementer $2.32, reviews $0.70. The cost was taken just before the commit. All four packages so far cost more than the top of their estimate.
+
+## WP-3.5: Trials with a real worker
+
+Both tasks are done. All 13 trials with Haiku 5.5 passed, and no fault was found in the harness, so nothing in `src/` or `tests/` changed. The record is
+[m3-real-worker-trials.md](../research/m3-real-worker-trials.md).
+
+### Proof of WP-3.5
+
+| Criterion | Result |
+| :--- | :--- |
+| `repair-check` | Passed at the second attempt: one repair, then accepted. In the first there was nothing to repair, see DEC-3.45 |
+| `repair-review` | Passed with a finding of a real reviewer, one repair, and an approval by a second reviewer |
+| `cancel` | Cancelled 1.9 s after the command, while a command ran; the work is saved |
+| `limits` | Time, turns and tokens each end the run; the tokens in mid-turn, at 31,001 with a limit of 25,000 |
+| `kill` in `working`, `checking`, `reviewing` | Started again, each ends in one commit |
+| `settings` | Planted settings, hooks and an MCP server had no effect. In a control that lets them in, all of them worked |
+| `park` | Parked for 5424 s with a threshold of 23% and 22% left, through the reset at 22:20 UTC, then accepted. One process, no input |
+| After every trial | No container, clone or judge left; every run has an end; every transcript can be read; the token is in no file |
+| Whole suite, `BOTBATTERY_DOCKER_TESTS=1` | 838 tests pass, none skipped, 55 seconds in parallel |
+
+Not run, as `src/` is as it was after WP-3.4: `scripts/m2_demo.py` and the check of `coding.toml` in the worker image.
+
+Review of the script, before the trials it concerns: no "must fix", three findings. `limits-time` could pass without a slow command, and the control did not prove the `PreToolUse` hook; both were repaired. The third is under
+"Left open". No behaviour of the harness was wrong, so there was no second review. The new set-up of `repair-check` came later and was read by the orchestrator only.
+
+### Choices in WP-3.5
+
+| ID | Decision | Why | Undo |
+| :--- | :--- | :--- | :--- |
+| DEC-3.44 | The guard for the five-hour window is 10% in this phase. **The user decided this.** It was used for the orchestrator's check and in the scratch repositories. `.harness/project.toml` still says 20 | The user's words were about "this phase"; the file was not in this package | `--session-min`; `five_hour` in the script |
+| DEC-3.45 | After its first attempt, the set-up of `repair-check` was changed: a demand that cannot be guessed, and a brief that tells the coder to leave the check to the harness. The rules for passing were not changed | The coder read the check in its clone and met it at once. The trial is about the repair, not about hiding a check | `BRIEF_REPAIR_CHECK` |
+| DEC-3.46 | `repair-check` notes what a reviewer asked for and does not judge it | The answer of a real reviewer is not certain, and `repair-review` covers it | — |
+| DEC-3.47 | `settings` is three trials: committed files, files written into the clone, and a control in which the plants must work | Without the control, plants that never work would look like a pass | — |
+| DEC-3.48 | `repair-review-scripted` exists, but was run with the fake agent only | Haiku raised a real finding, so the plan does not need it | Run it by name |
+| DEC-3.49 | The scratch repositories stay below `.botbattery/trials/` and are not in Git | They hold whole transcripts; the record names each folder | Delete the folder |
+
+### Where the plan and the code disagreed in WP-3.5
+
+- The plan names one trial each for `limits`, `kill` and `settings`. In the script these are groups of three.
+- The limits are settings of a contract, and `minutes` is a whole number, so the shortest time limit that can be tried is one minute.
+
+### Left open by WP-3.5
+
+- A real plan limit in mid-turn (`-32003`) has still been seen only from the fake agent.
+- A worker can read the contract and the checks in its clone, `env` included. A check is a gate, not a secret.
+- The token limit is passed by up to one model request.
+- `park` uses up an attempt if it is refused because of the quota.
+- The search for the token does not look into objects that Git has compressed.
+- `scripts/m3_trials.py` has about 1050 lines, over the 600 that the brief asked for.
+
+### Lessons of WP-3.5
+
+- A reviewer can stop a small task a second time: after the kill in `reviewing`, the new reviewer asked for changes and a second run was needed. WP-3.6 should expect more than one run per package.
+- `park` waits up to five hours. Started first, it let all other trials run meanwhile.
+- `five_hour = 20` in `.harness/project.toml` is what WP-3.6 will use, unless the user wants the 10% there as well.
+- This package cost $5.11: orchestrator $3.35, implementer $1.11, review $0.58, mechanic $0.01, and $0.07 for the trials. The cost was taken just before the commit. It is over the top of its estimate, like all the others.
