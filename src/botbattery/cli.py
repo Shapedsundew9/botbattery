@@ -1,8 +1,9 @@
-"""The `botbattery` command: run a task, show the tasks, cancel one."""
+"""The `botbattery` command: run a task or a phase, show the tasks, cancel one."""
 
 import argparse
 import contextlib
 import importlib.metadata
+import os
 import signal
 import sys
 import time
@@ -22,22 +23,37 @@ from botbattery.config import (
     load_config,
 )
 from botbattery.containers import TOKEN_RISK, ClaudeContainerWorker, clean_output
-from botbattery.contract import TaskFile, load_task
+from botbattery.contract import TaskFile, load_task, parse_toml
 from botbattery.engine import Engine, EngineError
+from botbattery.phase import (
+    FINAL,
+    WAITING,
+    PhaseError,
+    PhaseFile,
+    PhaseRunner,
+    check_clean,
+    check_task_path,
+    check_unchanged,
+    load_phase,
+)
 from botbattery.project import Project, load_project
 from botbattery.quota import Reading, take_reading
 from botbattery.recorder import redact
+from botbattery.report import write_report
 from botbattery.store import (
     FINAL_STATES,
     HarnessRunning,
+    Phase,
+    PhaseState,
     State,
     Store,
     Task,
+    UnknownPhase,
     UnknownTask,
     request_cancel,
 )
 from botbattery.worker import Worker
-from botbattery.workspace import git, resolve_base
+from botbattery.workspace import check_branch_free, git, resolve_base
 
 EXIT_ACCEPTED = 0
 EXIT_REFUSED = 1  # rejected, cancelled or interrupted
@@ -219,6 +235,138 @@ def _run(
         return _outcome(store, repo, task.id)
 
 
+def _known_phase(database: Path, phase_id: str) -> Phase | None:
+    if not database.exists():
+        return None
+    with _open_store(database) as store:
+        try:
+            return store.phase(phase_id)
+        except UnknownPhase:
+            return None
+
+
+def _retry_packages(store: Store, engine: Engine, phase_id: str) -> None:
+    """Make the task of the phase that waits for a human ready again, if there is one."""
+    stored = {task.id: task.state for task in store.tasks()}
+    for task_id in store.phase_task_ids(phase_id):
+        if stored.get(task_id) == State.WAITING_HUMAN:
+            engine.retry(task_id)
+
+
+def _phase_outcome(
+    store: Store, repo: Path, data: Path, phase_id: str, secrets: Sequence[str]
+) -> int:
+    """Write the report, print how the phase stands and return the exit code."""
+    report = write_report(store, repo, data, phase_id, secrets)
+    phase = store.phase(phase_id)
+
+    def say(line: str) -> None:
+        _say(redact(clean_output(line), secrets))
+
+    if phase.state == PhaseState.ACCEPTED:
+        say(f"accepted: branch {phase.branch}, commit {phase.commit_id}")
+        code = EXIT_ACCEPTED
+    elif phase.state == PhaseState.REJECTED:
+        say(f"rejected: {phase.reason}")
+        say("for another attempt write a new phase with new IDs")
+        code = EXIT_REFUSED
+    else:
+        say(f"{phase.state.replace('_', ' ')}: {phase.reason}")
+        if phase.state == PhaseState.WAITING_APPROVAL:
+            say("look at the work, then run the same command with --continue")
+        else:
+            say("look at the reason, then run the same command with --continue to try again")
+        code = EXIT_HUMAN
+    say(f"report: {report}")
+    return code
+
+
+def _phase(
+    args: argparse.Namespace,
+    secrets: list[str],
+    config_path: Path,
+    build_worker: Callable[[Config, Project, Path], Worker],
+    build_check_runner: Callable[[Config, str], CheckRunner],
+    stop_containers: Callable[[str], None],
+    read_quota: Callable[[float, float], Reading],
+    sleep: Callable[[float], None],
+) -> int:
+    repo = _repository()
+    data = data_folder(repo)
+    file = args.phase_file.parent.resolve() / args.phase_file.name
+    if not file.is_relative_to(repo):
+        raise PhaseError(f"the phase file {file} is not inside the repository {repo}")
+    path = check_task_path(file.relative_to(repo).as_posix())
+    try:
+        content = file.read_bytes()
+    except OSError as error:
+        raise PhaseError(f"cannot read the phase file {path}: {error.strerror}") from error
+    phase_id = parse_toml(PhaseFile, content, f"phase file {path}").id
+    known = _known_phase(data / DATABASE, phase_id)
+    if known is None:
+        if args.continue_:
+            raise PhaseError(f"phase {phase_id} has not been started: leave out --continue")
+        base = resolve_base(repo)
+        check_clean(repo)
+        loaded = load_phase(repo, base, path)
+        check_unchanged(repo, loaded)  # `git status` can be told not to look at a file
+        for name in (phase_id, *(task.id for task in loaded.tasks)):
+            check_branch_free(repo, f"botbattery/{name}")
+    else:
+        if path != known.path:
+            raise PhaseError(f"phase {phase_id} was started from {known.path}: use that file")
+        base = known.base_commit
+        loaded = load_phase(repo, base, path)
+        check_unchanged(repo, loaded)
+        if known.state in FINAL or (known.state in WAITING and not args.continue_):
+            if token := os.environ.get("BOTBATTERY_WORKER_TOKEN"):
+                secrets.append(token)  # no worker is built that would name it
+            with _open_store(data / DATABASE) as store:
+                return _phase_outcome(store, repo, data, phase_id, secrets)
+    # Before anything is created: bad settings or a worker that may not be used stop here.
+    config = load_config(config_path)
+    worker = build_worker(config, loaded.project, data)
+    if hasattr(worker, "secrets"):
+        secrets += worker.secrets()
+    data.mkdir(exist_ok=True)
+    with _open_store(data / DATABASE) as store, _sigterm_as_interrupt():
+        engine = Engine(
+            store, repo, data, worker, partial(build_check_runner, config),
+            stop_containers=stop_containers, read_quota=read_quota, sleep=sleep,
+            secrets=secrets, report=_say,
+        )
+        for line in engine.recover():
+            _say(f"recovery: {line}")
+        for task in loaded.tasks:
+            if reason := engine.unrecovered.get(task.id):
+                raise EngineError(f"the last run of {task.id} could not be recovered: {reason}")
+        if known is None:
+            store.create_phase(
+                phase_id,
+                title=loaded.file.title,
+                path=path,
+                base_commit=base,
+                approval=loaded.project.approval,
+                branch=f"botbattery/{phase_id}",
+                task_ids=[task.id for task in loaded.tasks],
+            )
+        else:
+            state = store.phase(phase_id).state
+            if args.continue_ and state in WAITING:
+                if state == PhaseState.WAITING_HUMAN:
+                    # Before the phase moves: after a kill in between, the same command
+                    # finds the phase still waiting.
+                    _retry_packages(store, engine, phase_id)
+                store.phase_transition(
+                    phase_id, state, PhaseState.RUNNING, "continue asked for",
+                    approve=state == PhaseState.WAITING_APPROVAL, continued=True,
+                )
+            elif state not in (*FINAL, *WAITING):
+                store.count_start(phase_id)
+        PhaseRunner(store, engine, phase_id, loaded, _say).run()
+        return _phase_outcome(store, repo, data, phase_id, secrets)
+
+
 def _age(created_at: str) -> str:
     seconds = int((datetime.now(UTC) - datetime.fromisoformat(created_at)).total_seconds())
     for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
@@ -284,6 +432,11 @@ def _parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="run the task of a task file")
     run.add_argument("task_file", type=Path)
     run.add_argument("--retry", action="store_true", help="retry a task that waits for a human")
+    phase = commands.add_parser("phase", help="run the tasks of a phase file in order")
+    phase.add_argument("phase_file", type=Path)
+    phase.add_argument(
+        "--continue", action="store_true", dest="continue_", help="go on with a phase that waits"
+    )
     commands.add_parser("status", help="show all tasks of this repository")
     cancel = commands.add_parser("cancel", help="cancel a task")
     cancel.add_argument("task_id")
@@ -315,7 +468,8 @@ def main(
             return _status()
         if args.command == "cancel":
             return _cancel(args.task_id)
-        return _run(
+        command = _phase if args.command == "phase" else _run
+        return command(
             args, secrets, config_path, build_worker, build_check_runner, stop_containers,
             read_quota, sleep,
         )

@@ -119,6 +119,7 @@ class _Run:
     checked: Receipt | None = None  # the submission whose tree is checked and reviewed
     fatal: Exception | None = None  # a lost record inside a handler
     dropped: bool = False  # the transcript is full
+    commit: str | None = None  # of the accepted work
 
 
 class Engine:
@@ -398,7 +399,8 @@ class Engine:
     def _publish(self, run: _Run) -> None:
         """Commit the stored plan; doing it again gives the same commit."""
         try:
-            run.workspace.commit(self.store.commit_plan(run.id), run.task.branch)
+            plan = self.store.commit_plan(run.id)
+            run.commit = run.workspace.commit(plan, run.task.branch)
         except BranchTaken as error:
             raise _End(State.REJECTED, str(error)) from error
 
@@ -747,6 +749,7 @@ class Engine:
             f"- Do not change these protected paths: {protected}\n"
             "- When you are done, or cannot do the task, call the submit tool with "
             f"contract_version {contract.version}.\n"
+            "- In `decisions` of submit, name each choice the task did not settle, and why.\n"
             "- The harness then runs these checks, which must pass:\n"
             f"{checks}"
         )
@@ -811,7 +814,9 @@ class Engine:
             run.prompting = False
         self._raise_fatal(run)
         cut_off = result.stop_reason in (StopReason.DIED, StopReason.PROTOCOL_ERROR)
-        self._count(run, result.usage, cost=result.cost, complete=not cut_off)
+        self._count(
+            run, result.usage, cost=result.cost, complete=result.complete and not cut_off
+        )
         run.turns = min(run.turns + result.turns, run.limits.turns)
         self._record(run, "turn", asdict(result))
         return result
@@ -877,6 +882,7 @@ class Engine:
             fields = asdict(result)
             fields["summary"] = redact(result.summary, self.secrets)
             fields["files"] = [redact(name, self.secrets) for name in result.files]
+            fields["decisions"] = [redact(text, self.secrets) for text in result.decisions]
             self.store.add_receipt(run.id, **fields)
         return result
 
@@ -916,7 +922,7 @@ class Engine:
             repairs = allowed.review if run.state == State.REVIEWING else allowed.checks
         self.store.transition(
             run.task.id, run.state, to_state, reason, turns=run.turns, repairs=repairs,
-            interrupted=interrupted,
+            interrupted=interrupted, commit=run.commit if to_state == State.ACCEPTED else None,
         )
         run.state = to_state
         self.report(f"{run.task.id}: {to_state} ({reason})")

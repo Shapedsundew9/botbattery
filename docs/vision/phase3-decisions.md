@@ -9,8 +9,9 @@ Progress of [phase3-plan.md](phase3-plan.md), and the choices the orchestrator m
 | WP-3.1 | **Done**, 25 December 2026 | $6.57, estimate $3 to $4 | 5 h 97%, week 89% left | 5 h 76%, week 87% left |
 | WP-3.2 | **Done**, 25 December 2026 | $5.60, estimate $3 to $4 | 5 h 74%, week 86% left | 5 h 66%, week 85% left |
 | WP-3.3 | **Done**, 25 December 2026 | $6.77, estimate $3 to $4 | 5 h 63%, week 85% left | 5 h 44%, week 83% left |
+| WP-3.4 | **Done**, 25 December 2026 | $7.06, estimate $3 to $4 | 5 h 43%, week 82% left | 5 h 32%, week 81% left |
 
-Next: WP-3.4. It should also settle which counts are complete after a cancel (see "Left open by WP-3.2").
+Next: WP-3.5.
 
 ## WP-3.1: ACP SDK, live limits, token from the host
 
@@ -116,7 +117,7 @@ outcome. Both were repaired. Second, narrow review: `APPROVE`.
   A run that ends otherwise, or a human's retry, starts the count anew. Waiting because of a reading never counts. The test of five plan limits without
   `waiting_human` then sets a higher cap, and a new one covers the default.
 - If a worker ignores a cancel (limits, or by the user) or dies after one, its counts are stored as complete although they may be partial. A fix needs `acp_worker.py` to say where its
-  counts come from. WP-3.4 reports on this, so it should be settled there.
+  counts come from. WP-3.4 reports on this, so it should be settled there. **Settled in WP-3.4** (DEC-3.41).
 - No test asserts the line "is not run again" for a task that becomes final in recovery.
 - A task that was added before this package has a base without a project file. It cannot be run again and needs a new ID.
 
@@ -182,3 +183,60 @@ the command that the reviewer is told to use. The orchestrator added a bound for
 - This package cost $6.77: orchestrator $3.82, implementer $2.33, reviews $0.63. The cost was taken just before the commit. All three packages so far cost more than the top of their estimate, by 40% to 70%.
 - `suite.py` in the session's scratch folder runs the suite by method, class or module and compares the count with what was found. It is rewritten in each session; it could be a file in `scripts/`.
 - A review with `PATH=/usr/bin:/bin` uses the older Git of the system, where `test_hooks_from_configuration_do_not_run` fails. It passes with the normal `PATH`.
+
+## WP-3.4: Phase runner
+
+All five tasks are done, and the open point of WP-3.2 on counts after a cancel. No real worker was used.
+
+### Proof of WP-3.4
+
+| Criterion | Result |
+| :--- | :--- |
+| Three packages, killed in every state and between packages | 12 tests with real processes and SIGKILL: preparing, working, checking, reviewing, committing before and after the branch, parked, between packages, in the exit checks, finishing before and after the branch, before the stop for approval. The first 11 end with exactly three commits in order, `starts` 2 and `continues` 0; the last ends accepted after its approvals |
+| Approval settings, a refused second package that is retried, dirty tree, failing exit check, parking between packages | Tests for each. Also: retried by `run --retry`, cancelled, taken IDs and branches, changed files of a phase that has started |
+| The user's repository | A snapshot of files, index, config, `HEAD` and refs, with a stash and hooks in place: only `botbattery/*` branches are new, and no hook ran. In the kill tests also `refs/harness/*` |
+| Report | A test on the exact JSON: a failed run, repairs, `changes` then `approve`, an unknown cost, counts that are not complete, a cut transcript. Hostile text forms no structure, and a secret is in neither file |
+| Whole suite, `BOTBATTERY_DOCKER_TESTS=1` | 838 tests pass, none skipped |
+| The check of `coding.toml` in the worker image, split over five containers | 717 tests pass, 5 skipped |
+| `scripts/m2_demo.py` | `all steps as expected`; no container, clone or judge left |
+| A copy of today's database | Version 1 to 4; every old value is kept, and the backup equals the original |
+
+First review: no "must fix", two cases of wrong behaviour. A phase file that Git was told not to look at could differ from the commit, and a kill between `--continue` and the retry needed a third command. The orchestrator
+found that the new kill tests failed in the worker image, and that the report did not say why an exit check failed. All were repaired. Second, narrow review: `APPROVE`.
+
+### Choices in WP-3.4
+
+| ID | Decision | Why | Undo |
+| :--- | :--- | :--- | :--- |
+| DEC-3.32 | With approval `package`, the phase stops after the last package too, before the exit checks | The plan says "after each one" | One condition in `phase.py` |
+| DEC-3.33 | A phase tries an interrupted package again by itself, until the engine's limit of three makes it wait for a human | It must need nobody between its start and its end | `PhaseRunner._package` |
+| DEC-3.34 | A cancelled or rejected package is final, so the phase is `rejected` and needs new IDs. Work that only waits for a human can be continued | A task that is final is never run again | `PhaseRunner._packages` |
+| DEC-3.35 | An exit check that fails or cannot be run makes the phase wait. `--continue` runs all of them again | It may be the machine and not the work | — |
+| DEC-3.36 | Untracked files that are not ignored make the tree dirty. Once a phase has started, only its own files must be unchanged | A forgotten new file would be missing in the phase, and nobody would notice | `check_clean` |
+| DEC-3.37 | A phase holds the IDs of all its packages from its start, so `botbattery run` cannot take one that has not started | Otherwise the phase would fail in the middle | `phase_tasks` |
+| DEC-3.38 | `starts` counts each command that starts or resumes work, `continues` each decision of the user after a stop. A command that only shows the state counts in neither | The gate asks for "started once and never continued" | — |
+| DEC-3.39 | An accepted task stores its commit, and the next package starts from that, not from the branch | The user may move or delete the branch | — |
+| DEC-3.40 | `decisions` in the receipt: at most 20 texts of 500 characters, the worker's word, shown in the report only and not to the reviewer | The plan asks for no more | `gate.py` |
+| DEC-3.41 | Counts of a turn are complete only if the worker's answer held final counts that are not below the live ones. This settles the open point of WP-3.2 | After a cancel only live counts may exist | `TurnResult.complete` |
+| DEC-3.42 | The report is made anew from the database, the transcripts and Git whenever the command ends in a stop or a final state, and it holds no time of writing | A kill cannot leave a wrong one for good | `report.py` |
+| DEC-3.43 | The checks of a package are read from its transcript, not from a new table | They are recorded there already | — |
+
+### Where the plan and the code disagreed in WP-3.4
+
+- `checks.py`, `workspace.py`, `worker.py`, `acp_worker.py`, `.harness/project.toml` (comments) and `tests/harness_child.py` are not in the plan's list. The exit checks share the code of a contract's checks, and the
+  complete counts needed the adapter.
+- The plan speaks of a "rejected second package that is retried". In the code that is a package in `waiting_human`; a task in the state `rejected` is final.
+
+### Left open by WP-3.4
+
+- `botbattery status` shows the tasks of a phase but not the phase, and it still counts reviews together with the coder's runs.
+- There is no command to cancel a whole phase. Cancelling its current package rejects it.
+- If the user deletes a package's branch and also prunes its commit with `git gc` while the phase waits, the phase cannot go on and says so with an error.
+- `git status`, which looks for a dirty tree, runs the clean filters of the user's own repository, as any `git status` does.
+
+### Lessons of WP-3.4
+
+- The check of the contract runs the suite in the worker image, where packages are found through the user's home folder. Tests that start a process must pass on `HOME`. Without this check every package of WP-3.6 would have failed.
+- That check can be split over containers by test class. The suite, five containers and the demonstration all at once took 166 seconds; one after the other, the suite takes 59 and the check about 100. They slow each other down,
+  so at most two should run together.
+- This package cost $7.06: orchestrator $4.04, implementer $2.32, reviews $0.70. The cost was taken just before the commit. All four packages so far cost more than the top of their estimate.

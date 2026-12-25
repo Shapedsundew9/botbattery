@@ -88,7 +88,7 @@ class TurnResult:
     """What one prompt gave. ``text`` is the agent's last text, cut.
 
     ``turns`` is the number of turns seen, as the turn limit counts them. ``cost`` is in
-    USD, None when unknown.
+    USD, None when unknown. ``complete`` is False if token counts may be missing.
     """
 
     stop_reason: StopReason
@@ -96,6 +96,7 @@ class TurnResult:
     text: str = ""
     turns: int = 0
     cost: float | None = None
+    complete: bool = True
 
 
 class WorkerSession(Protocol):

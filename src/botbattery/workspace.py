@@ -145,6 +145,112 @@ def check_branch_free(repo: Path, branch: str) -> None:
             )
 
 
+def create_branch(repo: Path, branch: str, commit: str) -> None:
+    """Create ``branch`` at a commit that the user's repository has. No hook runs.
+
+    It is no error if the branch is there at that commit. Raises BranchTaken, and
+    changes nothing, if it holds something else or cannot be created.
+    """
+    ref = f"refs/heads/{branch}"
+    existing = _ref_value(repo, ref)
+    if existing == commit:
+        return
+    if existing is not None:
+        raise BranchTaken(f"{ref} exists already with other content")
+    check_branch_free(repo, branch)
+    _create_ref(repo, commit, ref, _disabled_hooks(repo))
+
+
+def export_tree(git_dir: Path, tree: str, out: IO[bytes]) -> None:
+    """Write the files of a tree or commit, byte for byte, to ``out`` as a tar stream.
+
+    It only reads ``git_dir``, the judge or the user's repository.
+    """
+    entries = list(_tree_entries(git_dir, tree))
+    with tempfile.TemporaryFile() as blobs:
+        wanted = "".join(f"{oid}\n" for _, oid, _ in entries).encode()
+        git(git_dir, "cat-file", "--batch", data=wanted, stdout=blobs)
+        blobs.seek(0)
+        with tarfile.open(
+            fileobj=out, mode="w|", format=tarfile.GNU_FORMAT,
+            encoding="utf-8", errors="surrogateescape",
+        ) as tar:
+            folders: set[str] = set()
+            for mode, oid, path in entries:
+                header = blobs.readline().split()
+                if header[:2] != [oid.encode(), b"blob"]:
+                    raise WorkspaceError(f"cannot read the file {path!r} of the tree")
+                content = blobs.read(int(header[2]))
+                blobs.read(1)  # the newline after each object
+                parts = path.split("/")
+                for end in range(1, len(parts)):
+                    folder = "/".join(parts[:end])
+                    if folder not in folders:
+                        folders.add(folder)
+                        tar.addfile(_tar_info(folder, tarfile.DIRTYPE, 0o755))
+                if mode == b"120000":
+                    info = _tar_info(path, tarfile.SYMTYPE, 0o777)
+                    info.linkname = os.fsdecode(content)
+                    tar.addfile(info)
+                else:
+                    permissions = 0o755 if mode == b"100755" else 0o644
+                    info = _tar_info(path, tarfile.REGTYPE, permissions)
+                    info.size = len(content)
+                    tar.addfile(info, io.BytesIO(content))
+
+
+def _tree_entries(git_dir: Path, tree: str) -> Iterator[tuple[bytes, str, str]]:
+    """Yield mode, object ID and path of every file of a tree."""
+    listing = git(git_dir, "ls-tree", "-r", "-z", "--full-tree", tree)
+    for entry in listing.split(b"\0")[:-1]:
+        info, _, path = entry.partition(b"\t")
+        mode, _, oid = info.split()
+        yield mode, oid.decode(), os.fsdecode(path)
+
+
+def _ref_value(repo: Path, ref: str) -> str | None:
+    out = git(repo, "for-each-ref", "--format=%(refname) %(objectname)", ref)
+    for line in os.fsdecode(out).splitlines():
+        name, _, value = line.partition(" ")
+        if name == ref:
+            return value
+    return None
+
+
+def _disabled_hooks(repo: Path) -> dict[str, str]:
+    """Return the environment that switches off the hooks of the repository's config.
+
+    `core.hooksPath` does not stop these. The settings go in variables, because a
+    `-c` option would cut a hook name at its first `=`.
+    """
+    out = git(repo, "config", "--null", "--list", "--name-only")
+    names = set()
+    for key in os.fsdecode(out).split("\0"):
+        section, _, rest = key.partition(".")
+        name, dot, _ = rest.rpartition(".")
+        if section == "hook" and dot:
+            names.add(name)
+    env = {"GIT_CONFIG_COUNT": str(len(names))}
+    for number, name in enumerate(sorted(names)):
+        env[f"GIT_CONFIG_KEY_{number}"] = f"hook.{name}.enabled"
+        env[f"GIT_CONFIG_VALUE_{number}"] = "false"
+    return env
+
+
+def _create_ref(repo: Path, commit: str, ref: str, quiet: dict[str, str]) -> None:
+    identity = {"GIT_COMMITTER_NAME": IDENTITY_NAME, "GIT_COMMITTER_EMAIL": IDENTITY_EMAIL}
+    try:
+        # The old value of zeros means: only if the ref does not exist.
+        git(repo, *_QUIET_REPO, "update-ref", "--no-deref", ref, commit,
+            "0" * len(commit), env=quiet | identity)
+    except WorkspaceError:
+        existing = _ref_value(repo, ref)
+        if existing is None:
+            raise
+        if existing != commit:
+            raise BranchTaken(f"{ref} exists already with other content") from None
+
+
 class Workspace:
     """The clone and the judge of one run."""
 
@@ -357,11 +463,7 @@ class Workspace:
 
     def _entries(self, tree: str) -> Iterator[tuple[bytes, str, str]]:
         """Yield mode, object ID and path of every file of a tree."""
-        listing = git(self.judge, "ls-tree", "-r", "-z", "--full-tree", tree)
-        for entry in listing.split(b"\0")[:-1]:
-            info, _, path = entry.partition(b"\t")
-            mode, _, oid = info.split()
-            yield mode, oid.decode(), os.fsdecode(path)
+        return _tree_entries(self.judge, tree)
 
     def changed_files(self, tree: str) -> list[str]:
         """Return the paths that differ between the base and ``tree``; a rename gives two."""
@@ -379,37 +481,7 @@ class Workspace:
 
     def export(self, tree: str, out: IO[bytes]) -> None:
         """Write the files of ``tree``, byte for byte, to ``out`` as a tar stream."""
-        entries = list(self._entries(tree))
-        with tempfile.TemporaryFile() as blobs:
-            wanted = "".join(f"{oid}\n" for _, oid, _ in entries).encode()
-            git(self.judge, "cat-file", "--batch", data=wanted, stdout=blobs)
-            blobs.seek(0)
-            with tarfile.open(
-                fileobj=out, mode="w|", format=tarfile.GNU_FORMAT,
-                encoding="utf-8", errors="surrogateescape",
-            ) as tar:
-                folders: set[str] = set()
-                for mode, oid, path in entries:
-                    header = blobs.readline().split()
-                    if header[:2] != [oid.encode(), b"blob"]:
-                        raise WorkspaceError(f"cannot read the file {path!r} of the tree")
-                    content = blobs.read(int(header[2]))
-                    blobs.read(1)  # the newline after each object
-                    parts = path.split("/")
-                    for end in range(1, len(parts)):
-                        folder = "/".join(parts[:end])
-                        if folder not in folders:
-                            folders.add(folder)
-                            tar.addfile(_tar_info(folder, tarfile.DIRTYPE, 0o755))
-                    if mode == b"120000":
-                        info = _tar_info(path, tarfile.SYMTYPE, 0o777)
-                        info.linkname = os.fsdecode(content)
-                        tar.addfile(info)
-                    else:
-                        permissions = 0o755 if mode == b"100755" else 0o644
-                        info = _tar_info(path, tarfile.REGTYPE, permissions)
-                        info.size = len(content)
-                        tar.addfile(info, io.BytesIO(content))
+        export_tree(self.judge, tree, out)
 
     def commit_plan(self, tree: str, message: str, run_id: str, task_id: str) -> dict[str, Any]:
         """Return all fields of the commit of ``tree``, ready to be stored as JSON.
@@ -452,31 +524,7 @@ class Workspace:
         return out.decode().strip()
 
     def _ref_value(self, ref: str) -> str | None:
-        out = git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)", ref)
-        for line in os.fsdecode(out).splitlines():
-            name, _, value = line.partition(" ")
-            if name == ref:
-                return value
-        return None
-
-    def _disabled_hooks(self) -> dict[str, str]:
-        """Return the environment that switches off the hooks of the repository's config.
-
-        `core.hooksPath` does not stop these. The settings go in variables, because a
-        `-c` option would cut a hook name at its first `=`.
-        """
-        out = git(self.repo, "config", "--null", "--list", "--name-only")
-        names = set()
-        for key in os.fsdecode(out).split("\0"):
-            section, _, rest = key.partition(".")
-            name, dot, _ = rest.rpartition(".")
-            if section == "hook" and dot:
-                names.add(name)
-        env = {"GIT_CONFIG_COUNT": str(len(names))}
-        for number, name in enumerate(sorted(names)):
-            env[f"GIT_CONFIG_KEY_{number}"] = f"hook.{name}.enabled"
-            env[f"GIT_CONFIG_VALUE_{number}"] = "false"
-        return env
+        return _ref_value(self.repo, ref)
 
     def _publish(self, commit: str, ref: str) -> None:
         """Bring ``commit`` into the user's repository and create ``ref`` for it."""
@@ -488,12 +536,12 @@ class Workspace:
         if ref.startswith("refs/heads/"):
             check_branch_free(self.repo, ref.removeprefix("refs/heads/"))
         git(self.judge, "update-ref", "refs/judge/commit", commit)
-        quiet = self._disabled_hooks()
+        quiet = _disabled_hooks(self.repo)
         try:
             git(self.repo, *_QUIET_REPO, "fetch", "--quiet", "--no-tags",
                 "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance",
                 str(self.judge), "refs/judge/commit", env=quiet)
-            self._create_ref(commit, ref, quiet)
+            _create_ref(self.repo, commit, ref, quiet)
         except BranchTaken:
             raise
         except WorkspaceError as error:
@@ -505,19 +553,6 @@ class Workspace:
                 "if no Git command is running in this repository, delete that file and run "
                 "again"
             ) from error
-
-    def _create_ref(self, commit: str, ref: str, quiet: dict[str, str]) -> None:
-        identity = {"GIT_COMMITTER_NAME": IDENTITY_NAME, "GIT_COMMITTER_EMAIL": IDENTITY_EMAIL}
-        try:
-            # The old value of zeros means: only if the ref does not exist.
-            git(self.repo, *_QUIET_REPO, "update-ref", "--no-deref", ref, commit,
-                "0" * len(commit), env=quiet | identity)
-        except WorkspaceError:
-            existing = self._ref_value(ref)
-            if existing is None:
-                raise
-            if existing != commit:
-                raise BranchTaken(f"{ref} exists already with other content") from None
 
     def salvage(self) -> str | None:
         """Save the clone's files under ``refs/harness/rejected/<run-id>`` and return the ref.

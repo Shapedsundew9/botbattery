@@ -1,7 +1,7 @@
 # Settings of this project for botbattery, read from the task's base commit.
-approval = "phase"  # or "package"; only checked so far
+approval = "phase"  # or "package": a phase then stops after every package
 accept_token_risk = "the worker can read its own token"
-tests = ["tests/**"]  # only checked so far
+tests = ["tests/**"]  # the report of a phase names the changed ones
 
 [models]
 coder = "claude-sonnet-5-6"

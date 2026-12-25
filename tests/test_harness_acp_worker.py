@@ -118,7 +118,8 @@ class TurnTests(SessionCase):
 
     def test_each_role_is_served_its_own_submit_tool(self):
         for role, fields in [
-            (Role.CODER, ["contract_version", "files_changed", "outcome", "summary"]),
+            (Role.CODER,
+             ["contract_version", "decisions", "files_changed", "outcome", "summary"]),
             (Role.REVIEWER, ["answer", "findings"]),
         ]:
             with self.subTest(role):
@@ -713,6 +714,32 @@ class RecordedSessionTests(LiveCase):
         for window in windows:
             self.assertIsNotNone(window.used_percent)
             self.assertIsNotNone(window.resets_at.utcoffset())
+
+
+class CompleteTests(LiveCase):
+    def test_only_final_counts_that_cover_the_live_ones_are_complete(self):
+        step = start("a", counts(1, 2, 3, 4))
+        usage = {"usage": {"inputTokens": 100, "outputTokens": 100}}
+        sleep = {"sleep": 20}
+        cases = {
+            "final counts": ([step, usage], {}, True),
+            "no counts": ([step], {}, False),
+            "half the counts": ([step, {"usage": {"inputTokens": 100}}], {}, False),
+            "below the live ones": (
+                [step, {"usage": {"inputTokens": 1, "outputTokens": 1}}], {}, False),
+            "ignores the cancel": (
+                [step, {"ignore_cancel": True}, sleep], {"seconds": 0.3}, False),
+            "dies after the cancel": (
+                [step, {"ignore_cancel": True}, {"sleep": 0.6}, {"exit": 1}],
+                {"seconds": 0.3}, False),
+            "answers the cancel with counts": ([usage, step, sleep], {"seconds": 0.5}, True),
+            "answers the cancel without": ([step, sleep], {"seconds": 0.5}, False),
+        }
+        for name, (steps, limits, complete) in cases.items():
+            with self.subTest(name):
+                timings = DEAF if "ignores" in name else QUICK
+                result = self.prompt(self.session(timings=timings), *steps, **limits)
+                self.assertIs(result.complete, complete)
 
 
 class CostTests(LiveCase):

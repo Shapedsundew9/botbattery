@@ -9,9 +9,10 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import IO, Protocol
 
@@ -84,14 +85,29 @@ def run_checks(
 
     A check that timed out is run once more.
     """
+    # In the judge, so that what a killed harness leaves goes with the run.
+    export = partial(workspace.export, tree)
+    return check_export(runner, export, contract.checks, folder, workspace.judge)
+
+
+def check_export(
+    runner: CheckRunner,
+    export: Callable[[IO[bytes]], None],
+    checks: Sequence[Check],
+    folder: Path,
+    temp_in: Path,
+) -> list[CheckResult]:
+    """Run ``checks`` on the tar that ``export`` writes, as `run_checks` does.
+
+    The tar is in a temporary folder `botbattery-tree-*` in ``temp_in``.
+    """
     folder.mkdir(parents=True, exist_ok=True)
     results = []
-    # In the judge, so that what a killed harness leaves goes with the run.
-    with tempfile.TemporaryDirectory(prefix="botbattery-tree-", dir=workspace.judge) as temp:
+    with tempfile.TemporaryDirectory(prefix="botbattery-tree-", dir=temp_in) as temp:
         tar = Path(temp) / "tree.tar"
         with tar.open("wb") as out:
-            workspace.export(tree, out)
-        for number, check in enumerate(contract.checks, 1):
+            export(out)
+        for number, check in enumerate(checks, 1):
             output = folder / f"check-{number}.log"
             result = runner.run(check, tar, output)
             if result.status == CheckStatus.TIMED_OUT:

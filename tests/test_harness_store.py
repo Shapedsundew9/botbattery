@@ -28,6 +28,8 @@ from botbattery.store import (
     Verdict,
     WrongState,
     request_cancel,
+    PhaseState,
+    UnknownPhase,
 )
 
 TASK = {
@@ -457,7 +459,7 @@ class FailureTests(StoreTestCase):
 
         def newer() -> None:
             Store.open(self.path).close()
-            database("PRAGMA user_version = 4")
+            database("PRAGMA user_version = 5")
 
         def older() -> None:
             Store.open(self.path).close()
@@ -649,7 +651,7 @@ class UpgradeTests(StoreTestCase):
                     [sys.executable, "-c", code, str(self.path), text or ""], timeout=30
                 )
                 self.assertEqual(done.returncode, -signal.SIGKILL)
-                self.assertEqual(schema(self.path)[2], (3,) if name == "after" else (1,))
+                self.assertEqual(schema(self.path)[2], (4,) if name == "after" else (1,))
                 if name != "after":
                     self.assertEqual(contents(self.path), self.old)
                 self.assert_old(self.backup)
@@ -686,10 +688,106 @@ class SecondUpgradeTests(StoreTestCase):
         store.close()
         new = contents(self.path)
         self.assertEqual(new.pop("runs"), [(*row, 0, None) for row in old.pop("runs")])
+        self.assertEqual(new.pop("tasks"), [(*row, None) for row in old.pop("tasks")])
+        self.assertEqual(new.pop("receipts"), [(*row, "[]") for row in old.pop("receipts")])
         self.assertEqual(new, old)
         self.assertEqual(schema(self.folder / "state.db.v2.bak")[2], (2,))
         Store.open(self.folder / "new.db").close()
         self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+def make_version_3(path: Path) -> None:
+    """A database of version 3: version 2 and the second step, written out."""
+    make_version_2(path)
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("""
+            DROP INDEX one_open_run;
+            CREATE UNIQUE INDEX one_open_run ON runs (task_id, role) WHERE ended_at IS NULL;
+            ALTER TABLE runs ADD COLUMN review_repairs INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE runs ADD COLUMN judged_run TEXT REFERENCES runs (id);
+            CREATE TABLE reviews (
+                id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs (id),
+                time TEXT NOT NULL, tree TEXT NOT NULL, answer TEXT NOT NULL,
+                findings TEXT NOT NULL);
+            CREATE TRIGGER reviews_are_fixed BEFORE UPDATE ON reviews
+                BEGIN SELECT RAISE(ABORT, 'reviews are never changed'); END;
+            CREATE TRIGGER reviews_are_kept BEFORE DELETE ON reviews
+                BEGIN SELECT RAISE(ABORT, 'reviews are never deleted'); END;
+            INSERT INTO reviews VALUES (1, 'run-1', 't0', 'tree', 'approve', '[]');
+            PRAGMA user_version = 3;
+        """)
+
+
+class ThirdUpgradeTests(StoreTestCase):
+    def test_version_3_keeps_every_value_and_gets_the_schema_of_a_new_file(self):
+        make_version_3(self.path)
+        old = contents(self.path)
+        store = self.open_store()
+        self.assertIsNone(store.task("a").commit_id)
+        self.assertEqual(store.latest_receipt("run-1").decisions, [])
+        self.assertEqual(store.latest_review("run-1").answer, "approve")
+        store.close()
+        new = contents(self.path)
+        self.assertEqual(new.pop("tasks"), [(*row, None) for row in old.pop("tasks")])
+        self.assertEqual(new.pop("receipts"), [(*row, "[]") for row in old.pop("receipts")])
+        self.assertEqual(new, old)
+        self.assertEqual(schema(self.folder / "state.db.v3.bak")[2], (3,))
+        Store.open(self.folder / "new.db").close()
+        self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+class PhaseStoreTests(StoreTestCase):
+    def setUp(self):
+        super().setUp()
+        self.store = self.open_store()
+        self.create("p", ["a", "b"])
+
+    def create(self, phase_id, task_ids):
+        return self.store.create_phase(
+            phase_id, title="t", path="p.toml", base_commit="c", approval="phase",
+            branch=f"botbattery/{phase_id}", task_ids=task_ids,
+        )
+
+    def add(self, task_id, **more):
+        return self.store.add_task(
+            task_id, title="t", base_commit="c", contract="code", prompt="x",
+            branch="b", limits={}, **more,
+        )
+
+    def test_ids_are_taken_and_held(self):
+        self.add("other")
+        for phase_id, ids in (("p", ["x"]), ("a", ["x"]), ("other", ["x"]),
+                              ("q", ["other"]), ("q", ["p"]), ("q", ["b"])):
+            with self.subTest(phase_id=phase_id, ids=ids):
+                with self.assertRaises(TaskConflict):
+                    self.create(phase_id, ids)
+        for task_id, more in (("p", {}), ("a", {}), ("a", {"phase": "q"})):
+            with self.subTest(task_id=task_id, more=more), self.assertRaises(TaskConflict):
+                self.add(task_id, **more)
+        self.add("a", phase="p")
+        self.assertEqual(self.add("a").id, "a")  # once added, as any task
+        self.assertEqual(self.store.phase_task_ids("p"), ["a", "b"])
+
+    def test_only_the_allowed_moves(self):
+        allowed = {
+            "running": {"waiting_approval", "waiting_human", "finishing", "rejected"},
+            "waiting_approval": {"running"},
+            "waiting_human": {"running"},
+            "finishing": {"accepted", "waiting_human"},
+        }
+        for from_state in PhaseState:
+            for to_state in PhaseState:
+                expected = to_state in allowed.get(from_state, ())
+                self.assertEqual(
+                    to_state in store_module.PHASE_TRANSITIONS.get(from_state, ()), expected
+                )
+        with self.assertRaises(BadTransition):
+            self.store.phase_transition("p", PhaseState.RUNNING, PhaseState.ACCEPTED, "r")
+        with self.assertRaises(WrongState):
+            self.store.phase_transition("p", PhaseState.FINISHING, PhaseState.ACCEPTED, "r")
+        self.assertEqual(self.store.phase("p").state, PhaseState.RUNNING)
+        with self.assertRaises(UnknownPhase):
+            self.store.phase("none")
 
 
 class ReviewStoreTests(StoreTestCase):

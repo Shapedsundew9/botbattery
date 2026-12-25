@@ -11,8 +11,8 @@ import json
 import os
 import secrets
 import sqlite3
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -40,6 +40,17 @@ class Role(StrEnum):
 
     CODER = "coder"
     REVIEWER = "reviewer"
+
+
+class PhaseState(StrEnum):
+    """State of a phase."""
+
+    RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
+    WAITING_HUMAN = "waiting_human"
+    FINISHING = "finishing"  # its branch is being created
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
 
 
 class Verdict(StrEnum):
@@ -106,8 +117,22 @@ _VERDICT_OF = {state: verdict for verdict, state in _STATE_AFTER.items()}
 # A run that is refused from one of these states waits for a human.
 _REFUSED_WAITS = frozenset({State.WORKING, State.CHECKING, State.REVIEWING})
 
+PHASE_TRANSITIONS: dict[PhaseState, frozenset[PhaseState]] = {
+    PhaseState.RUNNING: frozenset(
+        {
+            PhaseState.WAITING_APPROVAL,
+            PhaseState.WAITING_HUMAN,
+            PhaseState.FINISHING,
+            PhaseState.REJECTED,
+        }
+    ),
+    PhaseState.WAITING_APPROVAL: frozenset({PhaseState.RUNNING}),
+    PhaseState.WAITING_HUMAN: frozenset({PhaseState.RUNNING}),
+    PhaseState.FINISHING: frozenset({PhaseState.ACCEPTED, PhaseState.WAITING_HUMAN}),
+}
+
 _APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _BUSY_SECONDS = 5.0
 _CANCEL_BUSY_SECONDS = 2.0
 _HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
@@ -212,6 +237,51 @@ _STEPS: tuple[tuple[str, ...], ...] = (
         """CREATE TRIGGER reviews_are_kept BEFORE DELETE ON reviews
             BEGIN SELECT RAISE(ABORT, 'reviews are never deleted'); END""",
     ),
+    (
+        "ALTER TABLE tasks ADD COLUMN commit_id TEXT",  # null until accepted
+        "ALTER TABLE receipts ADD COLUMN decisions TEXT NOT NULL DEFAULT '[]'",
+        """CREATE TABLE phases (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            path TEXT NOT NULL,
+            base_commit TEXT NOT NULL,
+            approval TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            state TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            approved INTEGER NOT NULL DEFAULT 0,
+            starts INTEGER NOT NULL DEFAULT 1,
+            continues INTEGER NOT NULL DEFAULT 0,
+            commit_id TEXT,
+            created_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE phase_tasks (
+            phase_id TEXT NOT NULL REFERENCES phases (id),
+            position INTEGER NOT NULL,
+            task_id TEXT NOT NULL UNIQUE,
+            PRIMARY KEY (phase_id, position)
+        )""",
+        """CREATE TABLE phase_events (
+            id INTEGER PRIMARY KEY,
+            phase_id TEXT NOT NULL REFERENCES phases (id),
+            time TEXT NOT NULL,
+            from_state TEXT NOT NULL,
+            to_state TEXT NOT NULL,
+            reason TEXT NOT NULL
+        )""",
+        """CREATE TABLE phase_checks (
+            id INTEGER PRIMARY KEY,
+            phase_id TEXT NOT NULL REFERENCES phases (id),
+            round INTEGER NOT NULL,
+            commit_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            exit_code INTEGER,
+            seconds REAL NOT NULL,
+            summary TEXT NOT NULL,
+            time TEXT NOT NULL
+        )""",
+    ),
 )
 
 
@@ -232,7 +302,11 @@ class UnknownRun(StoreError):
 
 
 class TaskConflict(StoreError):
-    """A task with this ID exists with other content."""
+    """A task with this ID exists with other content, or the ID is taken."""
+
+
+class UnknownPhase(StoreError):
+    """There is no phase with this ID."""
 
 
 class WrongState(StoreError):
@@ -256,6 +330,40 @@ class Task:
     limits: dict[str, Any]
     state: State
     created_at: str
+    commit_id: str | None = None  # of the accepted work
+
+
+@dataclass(frozen=True)
+class Phase:
+    """A phase as stored."""
+
+    id: str
+    title: str
+    path: str  # of the phase file, from the repository root
+    base_commit: str
+    approval: str
+    branch: str
+    state: PhaseState
+    reason: str
+    approved: int  # packages the user let pass
+    starts: int
+    continues: int
+    commit_id: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class PhaseCheck:
+    """One exit check that ran."""
+
+    round: int
+    commit_id: str
+    name: str
+    status: str
+    exit_code: int | None
+    seconds: float
+    summary: str
+    time: str
 
 
 @dataclass(frozen=True)
@@ -299,6 +407,7 @@ class Receipt:
     summary: str
     files: list[str]
     contract_version: str
+    decisions: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -593,11 +702,13 @@ class Store:
         prompt: str,
         branch: str,
         limits: dict[str, Any],
+        phase: str | None = None,
     ) -> Task:
         """Add a task in state ready.
 
         The same ID with the same content returns the existing task; other content
-        raises `TaskConflict`.
+        raises `TaskConflict`. So does a new ID that is a phase's, or that a phase
+        holds for one of its packages, unless ``phase`` names that phase.
         """
         content = (
             title,
@@ -614,6 +725,18 @@ class Store:
                 (task_id,),
             ).fetchone()
             if row is None:
+                if self._db.execute(
+                    "SELECT 1 FROM phases WHERE id = ?", (task_id,)
+                ).fetchone():
+                    raise TaskConflict(f"{task_id!r} is the ID of a phase")
+                held = self._db.execute(
+                    "SELECT phase_id FROM phase_tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                if held and held[0] != phase:
+                    raise TaskConflict(
+                        f"task {task_id!r} is a package of phase {held[0]!r}, which has"
+                        " not started it yet"
+                    )
                 self._db.execute(
                     "INSERT INTO tasks (id, title, base_commit, contract, prompt,"
                     " branch, limits, state, created_at)"
@@ -661,6 +784,7 @@ class Store:
         repairs: int = 1,
         model: str | None = None,
         interrupted: bool = False,
+        commit: str | None = None,
     ) -> str | None:
         """Change the state of a task, with its open runs, in one transaction.
 
@@ -670,6 +794,7 @@ class Store:
         waiting_human its verdict is rejected, or interrupted if ``interrupted``.
         Moving from checking or reviewing back to working uses one repair of that
         cause; the run may have ``repairs`` of them. `turns` sets its turn count.
+        ``commit`` is stored as the commit of the task's work.
 
         Return the ID of the run concerned, or None if the task has no open run.
         Raise `WrongState` or `BadTransition` and change nothing otherwise.
@@ -733,8 +858,9 @@ class Store:
                 )
             self._db.execute(
                 "UPDATE tasks SET state = ?,"
-                " cancel_requested = cancel_requested AND ? WHERE id = ?",
-                (to_state, to_state not in FINAL_STATES, task_id),
+                " cancel_requested = cancel_requested AND ?,"
+                " commit_id = coalesce(?, commit_id) WHERE id = ?",
+                (to_state, to_state not in FINAL_STATES, commit, task_id),
             )
             self._db.execute(
                 "INSERT INTO events (task_id, run_id, time, from_state, to_state,"
@@ -909,11 +1035,12 @@ class Store:
         summary: str,
         files: list[str],
         contract_version: str,
+        decisions: Sequence[str] = (),
     ) -> None:
         """Record one submission. A receipt is never changed."""
         self._write(
             "INSERT INTO receipts (run_id, time, tree, base, outcome, summary, files,"
-            " contract_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " contract_version, decisions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             run_id,
             _now(),
             tree,
@@ -922,19 +1049,22 @@ class Store:
             _storable(summary),
             json.dumps(files),
             contract_version,
+            json.dumps([_storable(decision) for decision in decisions]),
         )
 
     def latest_receipt(self, run_id: str) -> Receipt | None:
         """Return the newest receipt of a run, or None."""
         rows = self._rows(
             "SELECT run_id, time, tree, base, outcome, summary, files,"
-            " contract_version FROM receipts WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+            " contract_version, decisions FROM receipts WHERE run_id = ?"
+            " ORDER BY id DESC LIMIT 1",
             run_id,
         )
         if not rows:
             return None
         fields = dict(rows[0])
         fields["files"] = json.loads(fields["files"])
+        fields["decisions"] = json.loads(fields["decisions"])
         return Receipt(**fields)
 
     def set_commit_plan(self, run_id: str, fields: dict[str, Any]) -> None:
@@ -995,3 +1125,139 @@ class Store:
             run_id,
         )[0]
         return Usage(*row[:5], complete=bool(row[5]))
+
+    def known_cost(self, run_id: str) -> float:
+        """Return the sum of the costs of a run that are known."""
+        return self._rows(
+            "SELECT coalesce(sum(cost), 0.0) FROM usage WHERE run_id = ?", run_id
+        )[0][0]
+
+    # Phases.
+
+    def create_phase(
+        self,
+        phase_id: str,
+        *,
+        title: str,
+        path: str,
+        base_commit: str,
+        approval: str,
+        branch: str,
+        task_ids: Sequence[str],
+    ) -> Phase:
+        """Add a running phase and hold the IDs of its packages for it.
+
+        Raises `TaskConflict` if one of the IDs is used by a task, a phase or a phase's
+        package.
+        """
+        with _transaction(self._db):
+            for name in (phase_id, *task_ids):
+                if self._db.execute(
+                    "SELECT 1 FROM tasks WHERE id = ?1 UNION ALL"
+                    " SELECT 1 FROM phases WHERE id = ?1 UNION ALL"
+                    " SELECT 1 FROM phase_tasks WHERE task_id = ?1",
+                    (name,),
+                ).fetchone():
+                    raise TaskConflict(f"the ID {name!r} is taken: use a new one")
+            self._db.execute(
+                "INSERT INTO phases (id, title, path, base_commit, approval, branch, state,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (phase_id, _storable(title), path, base_commit, approval, branch,
+                 PhaseState.RUNNING, _now()),
+            )
+            self._db.executemany(
+                "INSERT INTO phase_tasks (phase_id, position, task_id) VALUES (?, ?, ?)",
+                [(phase_id, position, task) for position, task in enumerate(task_ids)],
+            )
+        return self.phase(phase_id)
+
+    def phase(self, phase_id: str) -> Phase:
+        """Return one phase."""
+        rows = self._rows("SELECT * FROM phases WHERE id = ?", phase_id)
+        if not rows:
+            raise UnknownPhase(f"no phase {phase_id!r}")
+        fields = dict(rows[0])
+        fields["state"] = PhaseState(fields["state"])
+        return Phase(**fields)
+
+    def phase_task_ids(self, phase_id: str) -> list[str]:
+        """Return the IDs of the packages of a phase, in order."""
+        rows = self._rows(
+            "SELECT task_id FROM phase_tasks WHERE phase_id = ? ORDER BY position", phase_id
+        )
+        return [row[0] for row in rows]
+
+    def phase_transition(
+        self,
+        phase_id: str,
+        from_state: PhaseState,
+        to_state: PhaseState,
+        reason: str,
+        *,
+        commit: str | None = None,
+        approve: bool = False,
+        continued: bool = False,
+    ) -> None:
+        """Change the state of a phase and record the event, in one transaction.
+
+        ``commit`` is stored as the commit of the phase, ``approve`` lets one more
+        package pass and ``continued`` counts a continuation.
+        """
+        reason = _storable(reason)
+        with _transaction(self._db):
+            row = self._db.execute(
+                "SELECT state FROM phases WHERE id = ?", (phase_id,)
+            ).fetchone()
+            if row is None:
+                raise UnknownPhase(f"no phase {phase_id!r}")
+            if row["state"] != from_state:
+                raise WrongState(f"phase {phase_id!r} is {row['state']}, not {from_state}")
+            if to_state not in PHASE_TRANSITIONS.get(from_state, ()):
+                raise BadTransition(f"{from_state} to {to_state} is not allowed")
+            self._db.execute(
+                "UPDATE phases SET state = ?, reason = ?,"
+                " commit_id = coalesce(?, commit_id), approved = approved + ?,"
+                " continues = continues + ? WHERE id = ?",
+                (to_state, reason, commit, approve, continued, phase_id),
+            )
+            self._db.execute(
+                "INSERT INTO phase_events (phase_id, time, from_state, to_state, reason)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (phase_id, _now(), from_state, to_state, reason),
+            )
+
+    def count_start(self, phase_id: str) -> None:
+        """Count one more start of a phase."""
+        self._write("UPDATE phases SET starts = starts + 1 WHERE id = ?", phase_id)
+
+    def add_phase_checks(
+        self, phase_id: str, commit: str, results: Sequence[dict[str, Any]]
+    ) -> None:
+        """Record one round of exit checks, numbered after the last one.
+
+        Each result has name, status, exit_code, seconds and summary.
+        """
+        with _transaction(self._db):
+            number = self._db.execute(
+                "SELECT coalesce(max(round), 0) + 1 FROM phase_checks WHERE phase_id = ?",
+                (phase_id,),
+            ).fetchone()[0]
+            now = _now()
+            self._db.executemany(
+                "INSERT INTO phase_checks (phase_id, round, commit_id, name, status,"
+                " exit_code, seconds, summary, time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (phase_id, number, commit, _storable(result["name"]), result["status"],
+                     result["exit_code"], result["seconds"], _storable(result["summary"]), now)
+                    for result in results
+                ],
+            )
+
+    def phase_checks(self, phase_id: str) -> list[PhaseCheck]:
+        """Return the exit checks of every round, in order."""
+        rows = self._rows(
+            "SELECT round, commit_id, name, status, exit_code, seconds, summary, time"
+            " FROM phase_checks WHERE phase_id = ? ORDER BY id",
+            phase_id,
+        )
+        return [PhaseCheck(**dict(row)) for row in rows]

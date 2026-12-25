@@ -1,0 +1,308 @@
+"""Tests for botbattery.report: the report of a phase whose records are written by hand."""
+
+import json
+import re
+import unittest
+
+from tests import test_harness_engine as engine_tests
+from tests import test_harness_phase as phase_tests
+from botbattery.recorder import Recorder
+from botbattery.report import write_report
+from botbattery.store import PhaseState, State, Store, Verdict
+from botbattery.workspace import git
+
+HOSTILE = "- x\n# Forged | `a` <script>[l](u) ~~s~~\u202e s3\u200bcret s3cret\x1b[31m"
+
+
+def setUpModule():
+    engine_tests.setUpModule()
+
+
+class ReportTests(phase_tests.PhaseCase):
+    def setUp(self):
+        super().setUp()
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "test_x.py").write_text("x\n")
+        (self.repo / "a.txt").write_text("changed\n")
+        phase_tests.commit_all(self.repo, "work")
+        self.commit = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.data.mkdir()
+        self.store = Store.open(self.database)
+        self.store.create_phase(
+            "p", title="The phase", path=phase_tests.PHASE_PATH, base_commit=self.head,
+            approval="phase", branch="botbattery/p", task_ids=list(phase_tests.NAMES),
+        )
+        self.records()
+
+    def package(self, name):
+        self.store.add_task(
+            name, title=f"Package {name}", base_commit=self.head, contract="code",
+            prompt="x", branch=f"botbattery/{name}", limits={}, phase="p",
+        )
+
+    def transcript(self, run_id, *events):
+        with Recorder(self.data / "runs", run_id) as recorder:
+            for kind, data in events:
+                recorder.write(kind, data)
+
+    def move(self, task, *states, **last):
+        state = self.store.task(task).state
+        for number, to_state in enumerate(states, 1):
+            more = last if number == len(states) else {}
+            reason = more.pop("reason", "r")
+            self.store.transition(
+                task, state, to_state, reason, repairs=1, model="m", **more
+            )
+            state = to_state
+
+    def usage(self, run_id, turn, cost, complete=True):
+        self.store.add_usage(
+            run_id, turn=turn, input_tokens=1, output_tokens=2, cache_read=3,
+            cache_write=4, model="m", cost=cost, complete=complete,
+        )
+
+    def last_run(self, task):
+        return self.store.runs(task)[-1].id
+
+    def review(self, coder, answer, findings, *events):
+        run_id = self.store.start_review(coder, model="rev")
+        self.usage(run_id, 1, 0.25)
+        self.store.add_review(run_id, tree="t", answer=answer, findings=findings)
+        self.store.end_review(run_id, Verdict.ACCEPTED, "answered", turns=1)
+        self.transcript(run_id, *events)
+        return run_id
+
+    def records(self):
+        check = {"name": "unit", "status": "failed", "seconds": 1.5}
+        ended = ("review.end", {"verdict": "accepted"})
+        self.package("one")
+        # A run that failed before it was prompted: it costs nothing.
+        self.move("one", State.PREPARING, State.READY, reason="the worker did not start")
+        self.failed = self.store.runs("one")[0].id
+        self.transcript(
+            self.failed, ("state", {"to": "preparing"}), ("state", {"to": "ready"}),
+            ("cleanup.failed", "x"),
+        )
+        # A repair after the checks, and one after a review that asks for changes.
+        self.move("one", State.PREPARING, State.WORKING, State.CHECKING)
+        self.coder = self.last_run("one")
+        self.usage(self.coder, 1, 0.5)
+        self.store.add_receipt(
+            self.coder, tree="t", base=self.head, outcome="done", summary="s", files=[],
+            contract_version="1", decisions=["first"],
+        )
+        self.move("one", State.WORKING, State.CHECKING, State.REVIEWING)
+        finding = {"severity": "must_fix", "file": "a", "line": 1, "text": "t"}
+        self.first = self.review(
+            self.coder, "changes", [finding, finding | {"severity": "note"}], ended
+        )
+        self.move("one", State.WORKING, State.CHECKING, State.REVIEWING)
+        self.store.add_receipt(
+            self.coder, tree="t", base=self.head, outcome="done", summary="s", files=[],
+            contract_version="1", decisions=[HOSTILE],
+        )
+        self.second = self.review(self.coder, "approve", [], ended)
+        self.move("one", State.COMMITTING)
+        self.move("one", State.ACCEPTED, commit=self.commit)
+        self.transcript(
+            self.coder, ("state", {"to": "preparing"}), ("check", check),
+            ("check", check | {"name": HOSTILE}), ("state", {"to": "working"}),
+            ("check", check | {"status": "passed"}), ("state", {"to": "accepted"}),
+        )
+        # A package that waits: unknown cost, counts that are not complete, a cut file.
+        self.package("two")
+        self.move("two", State.WAITING_QUOTA, reason="pause " + HOSTILE)
+        self.move("two", State.READY)
+        self.move("two", State.PREPARING, State.WORKING)
+        self.waiting = self.last_run("two")
+        self.usage(self.waiting, 1, 0.125)
+        self.usage(self.waiting, 2, None, complete=False)
+        self.move("two", State.WAITING_HUMAN, reason=HOSTILE)
+        self.transcript(self.waiting, ("state", {"to": "working"}))
+        with (self.data / "runs" / self.waiting / "transcript.jsonl").open("ab") as out:
+            out.write(b'{"seq": 2')
+        self.store.add_phase_checks(
+            "p", self.commit,
+            [{"name": "exit", "status": "failed", "exit_code": 1, "seconds": 2.0,
+              "summary": HOSTILE}],
+        )
+        self.store.phase_transition(
+            "p", PhaseState.RUNNING, PhaseState.WAITING_HUMAN, "package two: " + HOSTILE
+        )
+
+    def write(self):
+        path = write_report(self.store, self.repo, self.data, "p", ["s3cret"])
+        return path.with_suffix(".json").read_text(), path.read_text()
+
+    def run_entry(self, task, run_id, *, turns=0, model="m", usage=1, cost=0.0,
+                  known=None, complete=True, review=None, checks=None, problem=None):
+        run = self.store.run(run_id)
+        counts = [usage, 2 * usage, 3 * usage, 4 * usage]
+        return {
+            "id": run_id, "role": run.role, "model": model, "verdict": run.verdict,
+            "reason": run.reason.replace("s3cret", "[redacted]"), "turns": turns,
+            "input_tokens": counts[0], "output_tokens": counts[1], "cache_read": counts[2],
+            "cache_write": counts[3], "total_tokens": sum(counts), "complete": complete,
+            "cost": cost, "known_cost": cost if known is None else known, "review": review,
+            "checks": checks,
+            "transcript": {
+                "path": f".botbattery/runs/{run_id}/transcript.jsonl",
+                "readable": problem is None, "reason": problem,
+            },
+        }
+
+    def test_the_exact_json(self):
+        def clean(text):
+            return text.replace("s3cret", "[redacted]")
+
+        def sums(usage, cost, known, complete=True):
+            return {
+                "tokens": {
+                    "input_tokens": usage, "output_tokens": 2 * usage,
+                    "cache_read": 3 * usage, "cache_write": 4 * usage, "total": 10 * usage,
+                },
+                "complete": complete, "cost": cost, "known_cost": known,
+            }
+
+        first = {"name": "unit", "status": "failed", "seconds": 1.5}
+        events = self.store.events("two")
+        phase = self.store.phase("p")
+        (check,) = self.store.phase_checks("p")
+        text, _ = self.write()
+        self.assertEqual(json.loads(text), {
+            "id": "p", "title": "The phase", "state": "waiting_human",
+            "reason": clean("package two: " + HOSTILE), "base": self.head,
+            "branch": "botbattery/p", "commit": None, "approval": "phase", "starts": 1,
+            "continues": 0,
+            "exit_checks": [{
+                "round": 1, "commit": self.commit, "name": "exit", "status": "failed",
+                "exit_code": 1, "seconds": 2.0, "summary": clean(HOSTILE),
+                "output": ".botbattery/phases/p/exit-checks-1/check-1.log", "time": check.time,
+            }],
+            "quota_pauses": [{
+                "package": "two", "from": events[0].time, "until": events[1].time,
+                "reason": clean("pause " + HOSTILE),
+            }],
+            **sums(5, None, 1.125, complete=False),
+            "packages": [
+                {
+                    "task": "one", "title": "Package one", "outcome": "accepted",
+                    "reason": None, "base": self.head, "branch": "botbattery/one",
+                    "commit": self.commit, "changed_tests": ["tests/test_x.py"],
+                    "decisions": [clean(HOSTILE)], "check_repairs": 1, "review_repairs": 1,
+                    **sums(3, 1.0, 1.0),
+                    "runs": [
+                        self.run_entry("one", self.failed, usage=0, checks=[]),
+                        self.run_entry(
+                            "one", self.coder, cost=0.5,
+                            checks=[
+                                [first, first | {"name": clean(HOSTILE)}],
+                                [first | {"status": "passed"}],
+                            ],
+                        ),
+                        self.run_entry(
+                            "one", self.first, turns=1, model="rev", cost=0.25,
+                            review={"answer": "changes",
+                                    "findings": {"must_fix": 1, "note": 1}},
+                        ),
+                        self.run_entry(
+                            "one", self.second, turns=1, model="rev", cost=0.25,
+                            review={"answer": "approve", "findings": {}},
+                        ),
+                    ],
+                },
+                {
+                    "task": "two", "title": "Package two", "outcome": "waiting_human",
+                    "reason": clean(HOSTILE), "base": self.head, "branch": "botbattery/two",
+                    "commit": None, "changed_tests": [], "decisions": [], "check_repairs": 0,
+                    "review_repairs": 0, **sums(2, None, 0.125, complete=False),
+                    "runs": [self.run_entry(
+                        "two", self.waiting, usage=2, cost=None, known=0.125,
+                        complete=False, checks=[], problem="1 unreadable lines",
+                    )],
+                },
+                {
+                    "task": "three", "title": "Package three", "outcome": "not started",
+                    "reason": None, "base": None, "branch": None, "commit": None,
+                    "changed_tests": [], "decisions": [], "check_repairs": 0,
+                    "review_repairs": 0, **sums(0, 0.0, 0.0), "runs": [],
+                },
+            ],
+        })
+        self.assertEqual(phase.title, "The phase")
+
+    def test_hostile_text_forms_no_structure_and_no_secret_is_written(self):
+        text, markdown = self.write()
+        self.assertNotIn("s3cret", text + markdown)
+        self.assertNotIn("\u202e", markdown)
+        self.assertNotIn("\x1b", markdown)
+        self.assertEqual(
+            [line for line in markdown.splitlines() if line.startswith("#")],
+            ["# Phase p: waiting\\_human", "## Packages", "## Exit checks",
+             "## Quota pauses", "## Package 1: one", "## Package 2: two",
+             "## Package 3: three"],
+        )
+        self.assertNotRegex(markdown, r"(?<!\\)<|(?<!\\)\[l|(?<!\\)`")
+        for block in re.findall(r"(?:^\|.*\n)+", markdown, re.MULTILINE):
+            cells = {len(re.findall(r"(?<!\\)\|", line)) for line in block.splitlines()}
+            self.assertEqual(len(cells), 1, block)
+        self.assertIn("  - \\- x \\# Forged", markdown)
+        self.assertIn("unknown (at least $1.1250)", markdown)
+
+    def test_an_exit_check_that_did_not_pass_shows_why_and_where(self):
+        passed = {"name": "a", "status": "passed", "exit_code": 0, "seconds": 1.0,
+                  "summary": "all fine"}
+        failed = passed | {"name": "b", "status": "error", "summary": "no\nimage"}
+        self.store.add_phase_checks("p", self.commit, [passed, failed])
+        text, markdown = self.write()
+        self.assertEqual(
+            [check["output"] for check in json.loads(text)["exit_checks"]],
+            [f".botbattery/phases/p/exit-checks-{where}.log"
+             for where in ("1/check-1", "2/check-1", "2/check-2")],
+        )
+        self.assertIn("  - Summary: no image\n", markdown)
+        self.assertIn("  - Output: .botbattery/phases/p/exit-checks-2/check-2.log\n", markdown)
+        self.assertNotIn("all fine", markdown)
+
+    def test_writing_it_again_gives_the_same_files(self):
+        self.assertEqual(self.write(), self.write())
+        self.assertEqual(
+            sorted(path.name for path in (self.data / "phases" / "p").iterdir()),
+            ["report.json", "report.md"],
+        )
+
+    def test_long_texts_are_cut_and_line_starts_are_escaped(self):
+        for text, shown in (("1. a", "1\\. a"), ("+ a", "\\+ a"), ("x" * 600, "x" * 500 + "...")):
+            with self.subTest(text[:5]):
+                self.setUp()
+                self.store.add_receipt(
+                    self.coder, tree="t", base=self.head, outcome="done", summary="s",
+                    files=[], contract_version="1", decisions=[text],
+                )
+                self.assertIn(f"  - {shown}\n", self.write()[1])
+
+    def test_why_a_transcript_cannot_be_read_to_its_end(self):
+        path = self.data / "runs" / self.coder / "transcript.jsonl"
+        lines = path.read_bytes().splitlines(keepends=True)
+        cases = {
+            "the file is missing": None,
+            "events are missing": lines[:1] + lines[2:],
+            "does not end with": lines[:-1],
+        }
+        for reason, content in cases.items():
+            with self.subTest(reason):
+                path.unlink(missing_ok=True)
+                if content is not None:
+                    path.write_bytes(b"".join(content))
+                run = json.loads(self.write()[0])["packages"][0]["runs"][1]
+                self.assertFalse(run["transcript"]["readable"])
+                self.assertIn(reason, run["transcript"]["reason"])
+        path.write_bytes(b"".join(lines))
+        with Recorder(self.data / "runs", self.coder) as recorder:
+            recorder.write("transcript.full", "x")
+        run = json.loads(self.write()[0])["packages"][0]["runs"][1]
+        self.assertIn("it was full", run["transcript"]["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()

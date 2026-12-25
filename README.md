@@ -40,11 +40,9 @@ so commit it. Unknown keys are errors.
 | `quota.week` | 10 | the same for the week |
 | `quota.interval_seconds` | 600 | seconds between two readings while waiting, 60 to 86400 |
 | `quota.plan_limit_rounds` | 3 | runs in a row that may end at the plan limit before a human must look, 1 to 100 |
-| `approval` | `phase` | `phase` or `package` |
+| `approval` | `phase` | `phase`, or `package` to have a phase stop after every package |
 | `accept_token_risk` | none | the text above, to allow a Claude worker |
-| `tests` | `["tests/**"]` | where the tests are |
-
-`approval` and `tests` are only read and checked so far. Later versions will use them.
+| `tests` | `["tests/**"]` | where the tests are; the report of a phase names the changed ones |
 
 ### Running a task
 
@@ -67,6 +65,57 @@ Accepted work is one commit on the branch `botbattery/<task>`, refused work is u
 `refs/harness/rejected/<run>`, and transcripts and check logs are in `.botbattery/runs/`.
 Read the whole diff (`git log -p HEAD..botbattery/<task>`), tests included, before you merge
 with `git merge --no-ff botbattery/<task>`: the checks run tests the worker may have changed.
+
+### Running a phase
+
+A phase runs several tasks in order, each on the commit of the one before, without you in between.
+Its file names the task files, as paths from the repository root, and the exit checks, which have
+the form of the checks of a contract:
+
+```toml
+id = "approval"
+title = "Approval step"
+tasks = [".harness/tasks/a.toml", ".harness/tasks/b.toml"]
+
+[[checks]]
+name = "unit"
+command = ["python", "-m", "unittest", "discover", "-s", "tests"]
+timeout_seconds = 900
+```
+
+```bash
+botbattery phase .harness/phases/approval.toml             # start it, or go on after a stop
+botbattery phase .harness/phases/approval.toml --continue  # go on with a phase that waits
+```
+
+A new phase starts at `HEAD` and needs a clean working tree. The phase file, the task files, the
+contracts and the settings are read from that commit, so commit them. A task of a phase has no
+`base`, and no ID may be in use. To go on, the phase file and the task files must still be as
+they were; `HEAD` may have moved. After Ctrl-C or a crash, run the same command again.
+
+The phase stops and waits for you:
+
+- after every package, if `approval` is `package`: look at the work, then use `--continue`;
+- when a package waits for a human, or an exit check does not pass: `--continue` tries again;
+- when its branch cannot be created: remove what is in the way, then use `--continue`.
+
+A rejected or cancelled package rejects the phase. To cancel, use `botbattery cancel` with the
+task ID of the package. After the last package the exit checks run on its commit; if all pass,
+the branch `botbattery/<phase>` is created there.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | accepted |
+| 1 | rejected |
+| 2 | error |
+| 3 | waiting for you |
+| 4 | another harness is running |
+| 130 | stopped |
+
+Each time the phase stops or ends, `report.md` and `report.json` are written to
+`.botbattery/phases/<phase>/`: each package with its outcome, changed tests, the worker's
+decisions, runs, checks, tokens and cost, and whether the transcripts are whole. A cost or count
+that is not known is shown as unknown or incomplete.
 
 ### Waiting for quota
 

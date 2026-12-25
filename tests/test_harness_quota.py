@@ -13,6 +13,7 @@ from botbattery import cli, quota
 from botbattery.store import State, Store, StoreError, Usage, Verdict, request_cancel
 from botbattery.worker import StopReason, TurnResult, WorkerError
 from botbattery.worker import Usage as Counts
+from botbattery.workspace import Workspace
 
 
 def setUpModule():
@@ -323,6 +324,28 @@ class LiveCountTests(engine_tests.Case):
         self.assertEqual(self.run_task(turn), State.ACCEPTED)
         totals = self.store.usage_totals(self.runs()[0].id)
         self.assertEqual((totals.cost, totals.input_tokens, totals.complete), (None, 2, True))
+
+
+class CompleteAndCommitTests(engine_tests.Case):
+    def test_counts_are_incomplete_if_the_worker_says_so(self):
+        def turn(number, session):
+            engine_tests.good_turn(number, session)
+            return TurnResult(StopReason.FINISHED, Counts(1), cost=0.1, complete=False)
+
+        self.assertEqual(self.run_task(turn), State.ACCEPTED)
+        self.assertFalse(self.store.usage_totals(self.runs()[0].id).complete)
+
+    def test_the_commit_is_stored_with_the_accepted_state(self):
+        self.assertIsNone(self.store.task("t").commit_id)
+        self.assertEqual(self.run_task(), State.ACCEPTED)
+        self.assertEqual([self.store.task("t").commit_id], self.branch_commits())
+
+    def test_recovery_of_a_commit_stores_it_too(self):
+        with mock.patch.object(Workspace, "commit", side_effect=engine_tests.Crash):
+            with self.assertRaises(engine_tests.Crash):
+                self.run_task()
+        self.restart().recover()
+        self.assertEqual([self.store.task("t").commit_id], self.branch_commits())
 
 
 class RepairNumberTests(engine_tests.Case):

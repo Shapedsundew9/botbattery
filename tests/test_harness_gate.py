@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import unittest
+from types import SimpleNamespace
 from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
@@ -325,6 +326,33 @@ class RepairPromptTests(unittest.TestCase):
         self.assertNotIn("check-output", repair_prompt([], [result("a", CheckStatus.PASSED)]))
 
 
+class DecisionTests(unittest.TestCase):
+    def test_bad_decisions_are_violations(self):
+        for bad in ("x", [""], ["  "], [1], ["x" * 501], ["x"] * 21, None):
+            with self.subTest(bad=str(bad)[:20]):
+                result = submit({"decisions": bad}, _NoFiles(), _CONTRACT)
+                self.assertIn("decisions must be", " ".join(result.violations))
+
+    def test_good_ones_and_none_are_no_violation(self):
+        for good in ({}, {"decisions": []}, {"decisions": ["x" * 500] * 20}):
+            with self.subTest(good=len(str(good))):
+                result = submit(good, _NoFiles(), _CONTRACT)
+                self.assertNotIn("decisions", " ".join(result.violations))
+
+
+class _NoFiles:
+    """A workspace in which nothing changed."""
+
+    def tree(self):
+        return "t"
+
+    def changed_files(self, tree):
+        return []
+
+
+_CONTRACT = SimpleNamespace(version=1, protected=[])
+
+
 class SchemaTests(unittest.TestCase):
     def test_the_schema_requires_exactly_the_four_fields(self):
         tool = submit_schema()
@@ -332,7 +360,7 @@ class SchemaTests(unittest.TestCase):
         fields = ["outcome", "summary", "files_changed", "contract_version"]
         self.assertEqual(tool["name"], "submit")
         self.assertTrue(tool["description"])
-        self.assertEqual(list(schema["properties"]), fields)
+        self.assertEqual(list(schema["properties"]), [*fields, "decisions"])
         self.assertEqual(schema["required"], fields)
         self.assertFalse(schema["additionalProperties"])
         json.dumps(tool)

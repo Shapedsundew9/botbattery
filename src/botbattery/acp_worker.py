@@ -169,13 +169,23 @@ def _usage(value: Any) -> Usage:
     return Usage(*(_count(value.get(name)) for name in _RESULT_COUNTS))
 
 
-def _final_usage(result: dict[str, Any]) -> Usage:
-    """Return the counts of a prompt's result: of all models, else of its `usage`."""
+def _final_usage(result: dict[str, Any]) -> tuple[Usage, bool]:
+    """Return the counts of a prompt's result and whether they are usable.
+
+    They are those of all models, else of its `usage`, in which the counts of the cache
+    may be left out.
+    """
     quota = _dict(_dict(result.get("_meta")).get("quota"))
     rows = [_dict(_dict(row).get("token_count")) for row in _list(quota.get("model_usage"))]
     if rows and all(_is_count(row.get(name)) for row in rows for name in _MODEL_COUNTS):
-        return Usage(*(min(sum(row[name] for row in rows), _MAX_COUNT) for name in _MODEL_COUNTS))
-    return _usage(result.get("usage"))
+        sums = (min(sum(row[name] for row in rows), _MAX_COUNT) for name in _MODEL_COUNTS)
+        return Usage(*sums), True
+    value = _dict(result.get("usage"))
+    required, optional = _RESULT_COUNTS[:2], _RESULT_COUNTS[2:]
+    usable = all(_is_count(value.get(name)) for name in required) and all(
+        value.get(name) is None or _is_count(value.get(name)) for name in optional
+    )
+    return _usage(value), usable
 
 
 def _amount(value: Any) -> float | None:
@@ -796,7 +806,7 @@ class AcpSession:
         if self._closed:
             raise WorkerError("the session is closed")
         if self._broken:
-            return TurnResult(self._broken)
+            return TurnResult(self._broken, complete=False)
         turn = self._turn = _Turn(turns, cost_before=self._cost)
         self._cancelling = False
         reason: StopReason | None = None
@@ -837,9 +847,11 @@ class AcpSession:
         self._turn = None
 
         usage = turn.usage
+        complete = False
         if response is not None:
             result = _dict(response.get("result"))
-            final = _final_usage(result)
+            final, usable = _final_usage(result)
+            complete = usable and final.total >= usage.total
             if final.total >= usage.total:
                 usage = final
             stop = result.get("stopReason")
@@ -855,7 +867,8 @@ class AcpSession:
         # A lone surrogate cannot be written as UTF-8.
         text = turn.text.encode("utf-8", "replace").decode("utf-8")
         return TurnResult(
-            reason, usage, redact(text, self._secrets)[:MAX_TEXT], turn.count, turn.cost
+            reason, usage, redact(text, self._secrets)[:MAX_TEXT], turn.count, turn.cost,
+            complete,
         )
 
     # The end.
