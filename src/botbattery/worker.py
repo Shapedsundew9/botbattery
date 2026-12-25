@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from botbattery.contract import Limits
+from botbattery.store import Role
 
 
 class WorkerError(Exception):
@@ -36,6 +37,8 @@ class WorkerSpec:
     cwd: str
     model: str
     limits: Limits
+    role: Role = Role.CODER
+    idle_seconds: int = 3600  # how long a session may be idle between its turns
 
 
 @dataclass(frozen=True)

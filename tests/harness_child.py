@@ -5,12 +5,15 @@ command's `main` with these stand-ins:
 
 - the worker is ``fake_acp_agent.py`` as a local process behind the real `AcpSession`. The
   fake agent does the steps it is given as its prompt, so the text of each prompt of the
-  harness is noted in a file and replaced by the next list of steps of the plan;
+  harness is noted in a file and replaced by the next list of steps of the plan. A reviewer
+  has lists and a file of prompts of its own;
 - a check runs as a local process on the exported tree;
 - "stop the containers of a run" kills the processes that were started for that run.
 
 The plan has ``turns`` (a list of step lists, the last one repeats), ``prompts`` (the file
-for the prompts), ``hold`` and ``reached``, and may have ``readings``, a list of quota
+for the prompts), ``hold`` and ``reached``, and may have ``reviews`` (the steps of each
+reviewer session in turn, the last one repeats; without it every reviewer approves; their
+prompts go to ``prompts`` with ``.reviews`` added) and ``readings``, a list of quota
 statuses of which the last one repeats; without it every reading is ok.
 ``hold`` names a point at which this process
 touches ``reached`` and then waits to be killed; None runs without any such point.
@@ -32,12 +35,14 @@ from botbattery.checks import CheckResult, CheckStatus
 from botbattery.cli import main
 from botbattery.containers import DockerError
 from botbattery.quota import Reading
+from botbattery.store import Role
 from botbattery.workspace import Workspace
 
 MARK = "BOTBATTERY_GATE"  # in the environment of every process of one test
 RUN_MARK = "BOTBATTERY_GATE_RUN"  # in that of a worker or check, with its run ID
 HOLD_SECONDS = 60  # a held process that nobody kills ends by itself
 AGENT = Path(__file__).with_name("fake_acp_agent.py")
+APPROVE = [{"submit": {"answer": "approve", "findings": []}}]
 
 
 def marked(mark: str, run_id: str | None = None) -> set[int]:
@@ -62,13 +67,13 @@ def _environment(run_id: str) -> dict[str, str]:
 
 
 class _Session:
-    def __init__(self, session: AcpSession, plan: dict) -> None:
-        self.session, self.plan, self.number = session, plan, 0
+    def __init__(self, session: AcpSession, turns: list, prompts: str) -> None:
+        self.session, self.turns, self.prompts, self.number = session, turns, prompts, 0
 
     def prompt(self, text, **limits):
-        with open(self.plan["prompts"], "a") as out:
+        with open(self.prompts, "a") as out:
             out.write(json.dumps(text) + "\n")
-        turns = self.plan["turns"]
+        turns = self.turns
         steps = turns[min(self.number, len(turns) - 1)]
         self.number += 1
         return self.session.prompt(json.dumps(steps), **limits)
@@ -79,7 +84,7 @@ class _Session:
 
 class _Worker:
     def __init__(self, plan: dict) -> None:
-        self.plan = plan
+        self.plan, self.reviewers = plan, 0
 
     def start(self, spec, handlers):
         session = AcpSession(
@@ -87,7 +92,12 @@ class _Worker:
             replace(spec, cwd=str(spec.clone)), handlers,
             timings=Timings(start=30, cancel_grace=1, close_wait=1, cancel_poll=0.05),
         )
-        return _Session(session, self.plan)
+        if spec.role != Role.REVIEWER:
+            return _Session(session, self.plan["turns"], self.plan["prompts"])
+        reviews = self.plan.get("reviews", [APPROVE])
+        steps = reviews[min(self.reviewers, len(reviews) - 1)]
+        self.reviewers += 1
+        return _Session(session, [steps], f"{self.plan['prompts']}.reviews")
 
 
 class _Runner:

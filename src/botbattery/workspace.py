@@ -32,6 +32,7 @@ MAX_ENTRIES = 100_000  # files and folders in a clone, ignored ones included
 MAX_DEPTH = 64
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_IGNORED = 1000  # names returned by `Workspace.ignored_files`
+MAX_DIFF_LINE = 10_000  # bytes kept of one line by `Workspace.diff`
 IDENTITY_NAME = "Botbattery"
 IDENTITY_EMAIL = "botbattery@localhost"
 
@@ -541,6 +542,44 @@ class Workspace:
         self._publish(self._commit_tree(plan), ref)
         return ref
 
+    def review_commit(self, tree: str) -> str:
+        """Commit ``tree`` on the base in the judge, for a reviewer's workspace.
+
+        The judge then takes the place of the user's repository in `create`.
+        """
+        base_time = git(self.judge, "show", "-s", "--format=%ct", self.base).decode().strip()
+        plan = {
+            "tree": tree,
+            "parent": self.base,
+            "message": "Botbattery: work to review\n",
+            "name": IDENTITY_NAME,
+            "email": IDENTITY_EMAIL,
+            "time": int(base_time),
+        }
+        commit = self._commit_tree(plan)
+        git(self.judge, "update-ref", "refs/judge/review", commit)
+        return commit
+
+    def diff(self, old: str, new: str, limit: int) -> tuple[str, bool]:
+        """Return the unified diff of two trees or commits, and whether it was cut.
+
+        Of a line, ``MAX_DIFF_LINE`` bytes are kept and marked as cut. Whole lines are
+        returned up to ``limit`` bytes; the flag says that lines were left out.
+        """
+        # A file, as the diff may be far larger than what is wanted of it.
+        with tempfile.TemporaryFile(dir=self.judge) as out:
+            git(self.judge, "diff-tree", "-r", "-p", "--no-renames", "--no-ext-diff",
+                "--no-textconv", "--no-color", old, new, stdout=out)
+            out.seek(0)
+            kept, size, cut = [], 0, False
+            for line in _short_lines(out, MAX_DIFF_LINE):
+                size += len(line)
+                if size > limit:
+                    cut = True
+                    break
+                kept.append(line)
+        return b"".join(kept).decode(errors="replace"), cut
+
     def copy_logs(
         self, source_parts: Sequence[str], dest: Path, secrets: Iterable[str]
     ) -> hostile.CopyReport:
@@ -576,6 +615,19 @@ class Workspace:
             _delete(self.judge, last=_SAVED_MARK)  # the mark stays until the end
         except OSError as error:
             raise WorkspaceError(f"cannot delete {error.filename!r}: {error.strerror}") from error
+
+
+def _short_lines(source: IO[bytes], most: int) -> Iterator[bytes]:
+    """Yield the lines of ``source``, long ones shortened, without ever holding one whole."""
+    while line := source.readline(most):
+        rest, shortened = line, False
+        while not rest.endswith(b"\n") and (rest := source.readline(most)):
+            shortened = shortened or rest != b"\n"
+        if shortened:  # said here too: removing secrets may make the line short again
+            line += b" [line cut]\n"
+        elif not line.endswith(b"\n") and rest == b"\n":
+            line += rest
+        yield line
 
 
 def _settings_reason(path: str, *, folder: bool = False) -> str | None:

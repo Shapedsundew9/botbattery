@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -229,6 +230,16 @@ class ContainerWorkerTests(FakeCase):
             self.assertEqual(set(entry["env"]) - {"LC_CTYPE"}, {"PATH", "DOCKER_CONFIG"})
         self.assertEqual(json.loads(self.settings().read_text()), worker_settings_file())
         self.assertTrue((self.root / "logs" / "run-1.stderr.log").exists())
+
+    def test_the_lifetime_follows_the_idle_seconds(self):
+        for idle, seconds in ((None, "3660"), (10, "70"), (9000, "9060")):
+            with self.subTest(idle):
+                given = spec(self.clone)
+                if idle is not None:
+                    given = replace(given, idle_seconds=idle)
+                self.worker().start(given, handlers()).close()
+                argv = [e["args"] for e in self.log() if e["args"][0] == "run"][-1]
+                self.assertEqual(argv[argv.index("--signal=KILL") + 1], seconds)
 
     def test_a_failed_start_removes_the_container(self):
         self.mode("no-agent")

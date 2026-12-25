@@ -3,7 +3,7 @@
 Run ``.venv/bin/python scripts/m2_demo.py`` in the dev container. The worker is the fake
 ACP agent of the tests in image `botbattery-worker`, and the checks run in the same image.
 The fake agent does the steps it is given as its prompt, so each prompt of the harness is
-replaced by the next list of steps of the demonstration.
+replaced by the next list of steps of the demonstration, a reviewer's by one of its own.
 
 The repository is a temporary one. The data folder has to be in the volume `botbattery`,
 so that a worker may mount its clone; the demonstration has a database of its own there,
@@ -31,7 +31,7 @@ from botbattery.contract import Check
 from botbattery.engine import Engine
 from botbattery.quota import Reading
 from botbattery.recorder import read_transcript
-from botbattery.store import State, Store
+from botbattery.store import Role, State, Store
 from botbattery.workspace import git, resolve_base
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,6 +76,11 @@ def solve(content: str) -> list[dict]:
 
 RIGHT = solve("def add(a, b):\n    return a + b\n")
 WRONG = solve("def add(a, b):\n    return a - b\n")
+APPROVE = [{"submit": {"answer": "approve", "findings": []}}]
+OBJECT = [{"submit": {"answer": "changes", "findings": [{
+    "severity": "should_fix", "file": "calc.py", "line": 1, "text": "add a docstring",
+}]}}]
+DOCUMENTED = solve('def add(a, b):\n    """Return the sum."""\n    return a + b\n')
 # Writes half of the work, says so, and then stays, even when its input has ended.
 HANG = [{"write": "calc.py", "content": "# half\n"}, {"tool_call": MARKER}, {"linger": 90}]
 
@@ -83,13 +88,14 @@ HANG = [{"write": "calc.py", "content": "# half\n"}, {"tool_call": MARKER}, {"li
 class ScriptedSession:
     """A session of a `ContainerWorker` whose prompts are replaced by scripted steps."""
 
-    def __init__(self, session, turns: list[list[dict]]) -> None:
-        self.session, self.turns, self.number = session, turns, 0
+    def __init__(self, session, turns: list[list[dict]], before=lambda: None) -> None:
+        self.session, self.turns, self.before, self.number = session, turns, before, 0
 
     def prompt(self, text: str, **limits):
         """Give the worker the next steps in place of ``text``."""
         steps = self.turns[min(self.number, len(self.turns) - 1)]
         self.number += 1
+        self.before()
         return self.session.prompt(json.dumps(steps), **limits)
 
     def close(self) -> None:
@@ -98,22 +104,38 @@ class ScriptedSession:
 
 
 class ScriptedWorker:
-    """The fake agent in a container."""
+    """The fake agent in a container. ``reviews`` are the turns of reviewers in order."""
 
-    def __init__(self, turns: list[list[dict]]) -> None:
-        self.turns = turns
+    def __init__(self, turns: list[list[dict]], reviews: list[list[dict]]) -> None:
+        self.turns, self.reviews = turns, list(reviews)
+        self.coder = ""  # the run ID of the coder
+        self.seen: list[tuple[int, int]] = []  # containers running during each review
         self.worker = ContainerWorker(IMAGE, ["python3", "-c", AGENT.read_text()])
 
     def start(self, spec, handlers) -> ScriptedSession:
         """Start the container."""
-        return ScriptedSession(self.worker.start(spec, handlers), self.turns)
+        session = self.worker.start(spec, handlers)
+        if spec.role != Role.REVIEWER:
+            self.coder = spec.run_id
+            return ScriptedSession(session, self.turns)
+        steps = self.reviews.pop(0) if len(self.reviews) > 1 else self.reviews[0]
+
+        def look() -> None:
+            running = ("--filter", "status=running")
+            self.seen.append((
+                len(found_containers(self.coder, *running)),
+                len(found_containers(spec.run_id, *running)),
+            ))
+
+        return ScriptedSession(session, [steps], look)
 
 
-def run_harness(plan: dict) -> State:
+def run_harness(plan: dict, worker: ScriptedWorker | None = None) -> State:
     """Do what `botbattery run` does: recover, then run the task of the plan."""
+    worker = worker or ScriptedWorker(plan["turns"], [APPROVE])
     with Store.open(Path(plan["database"])) as store:
         engine = Engine(
-            store, Path(plan["repo"]), Path(plan["data"]), ScriptedWorker(plan["turns"]),
+            store, Path(plan["repo"]), Path(plan["data"]), worker,
             partial(ContainerCheckRunner, IMAGE), stop_containers=containers.stop,
             read_quota=lambda five_hour, week: Reading("ok", 100, 100),
         )
@@ -177,11 +199,11 @@ class Demo:
         }
 
     def runs_of(self, task: str) -> list:
-        """Return the runs of a task and note their IDs for the end."""
+        """Return the coder's runs of a task and note the IDs of all runs for the end."""
         with Store.open_readonly(self.database) as store:
             runs = store.runs(task)
         self.runs += [run.id for run in runs if run.id not in self.runs]
-        return runs
+        return [run for run in runs if run.role == Role.CODER]
 
     def events(self, run_id: str) -> list[dict]:
         """Return the transcript of a run."""
@@ -205,6 +227,20 @@ class Demo:
         expect(f"Botbattery-Run: {run.id}" in trailers, f"trailers {trailers!r}")
         print(f"1. refused, repaired, accepted: botbattery/repair {commit[:12]}; "
               + "; ".join(trailers.splitlines()), flush=True)
+
+    def reviewed(self) -> None:
+        """A first reviewer asks for changes, a second one approves."""
+        plan = self.plan("review", [RIGHT, DOCUMENTED])
+        worker = ScriptedWorker(plan["turns"], [OBJECT, APPROVE])
+        state = run_harness(plan, worker)
+        (run,) = self.runs_of("review")
+        expect(state == State.ACCEPTED and run.review_repairs == 1, f"state {state}")
+        expect(worker.seen == [(1, 1), (1, 1)], f"containers during reviews: {worker.seen}")
+        left = [c for run_id in self.runs for c in found_containers(run_id)]
+        expect(not left, f"containers left: {left}")
+        commit = self.commit_of("review")
+        print(f"2. reviewed, changed, approved: {commit[:12]}; the coder's container ran "
+              "while each reviewer's ran, both are gone", flush=True)
 
     def start_child(self, plan: dict) -> subprocess.Popen:
         """Start a harness as a process of its own."""
@@ -247,7 +283,7 @@ class Demo:
             state = store.task("killed").state
         left = found_containers(run_id, "--filter", "status=running")
         expect(state == State.WORKING and len(left) == 1, f"{state}, {len(left)} containers")
-        print(f"2. harness killed with SIGKILL: task {state}, its container still runs",
+        print(f"3. harness killed with SIGKILL: task {state}, its container still runs",
               flush=True)
 
         again = self.start_child(self.plan("killed", [RIGHT]))
@@ -276,7 +312,7 @@ class Demo:
         result = ContainerCheckRunner(IMAGE, run_id).run(check, empty, self.temp / "net.log")
         unreachable = "Network is unreachable" in result.summary
         expect(result.status == CheckStatus.FAILED and unreachable, result.summary[-500:])
-        print("3. a check that tries to connect fails: Network is unreachable", flush=True)
+        print("4. a check that tries to connect fails: Network is unreachable", flush=True)
 
     def what_is_left(self) -> None:
         """No container, clone or judge of the demonstration's runs may be left."""
@@ -286,7 +322,7 @@ class Demo:
             for kind in ("clones", "judges")
         )
         expect(not (found or clones or judges), f"left: {found}, {clones}, {judges}")
-        print(f"4. left of {len(self.runs)} runs: containers by label: none, clones: none, "
+        print(f"5. left of {len(self.runs)} runs: containers by label: none, clones: none, "
               "judges: none", flush=True)
 
     def clean_up(self) -> None:
@@ -295,7 +331,7 @@ class Demo:
             child.kill()
             child.wait()
         if self.database.exists():
-            for task in ("repair", "killed"):
+            for task in ("repair", "review", "killed"):
                 self.runs_of(task)
         for run_id in self.runs:
             try:
@@ -352,6 +388,7 @@ def demonstrate(data: Path) -> int:
         try:
             demo.make_repository()
             demo.repaired()
+            demo.reviewed()
             demo.killed()
             demo.no_network()
             demo.what_is_left()

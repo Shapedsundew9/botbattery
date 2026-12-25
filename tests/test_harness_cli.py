@@ -108,12 +108,12 @@ class RunTests(CliCase):
 
         self.worker.turn = turn
         code, out, _ = self.run_command()
-        self.assertEqual(code, 1)
-        self.assertIn("rejected: still not right", out)
+        self.assertEqual(code, 3)
+        self.assertIn("waiting for a human: still not right", out)
         self.assertIn("refs/harness/rejected/run-", out)
         code, out, _ = self.run_command()
-        self.assertEqual(code, 1)
-        self.assertIn("new id", out)
+        self.assertEqual(code, 3)
+        self.assertIn("--retry", out)
 
     def test_interrupted_then_waiting_for_a_human_then_retry(self):
         self.runner.statuses += [engine_tests.CheckStatus.ERROR] * 3
@@ -292,7 +292,7 @@ class StatusTests(CliCase):
         ((code, out, _),) = seen
         self.assertEqual(code, 0)
         self.assertIn("t working 1 0 0 ", out)
-        self.assertIn("t accepted 1 2 15 ", self.command("status")[1])
+        self.assertIn("t accepted 2 4 30 ", self.command("status")[1])
 
     def test_no_control_characters_from_the_worker_are_printed(self):
         def turn(number, session):
@@ -335,7 +335,7 @@ class CancelTests(CliCase):
         with Store.open(self.database) as store:
             store.start_run("t")
             for before, after in [("preparing", "working"), ("working", "checking"),
-                                  ("checking", "committing")]:
+                                  ("checking", "reviewing"), ("reviewing", "committing")]:
                 store.transition("t", State(before), State(after), "x")
             self.assertIn("too late", self.command("cancel", "t")[1])
             self.assertFalse(store.cancel_requested("t"))

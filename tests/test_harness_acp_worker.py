@@ -18,6 +18,7 @@ from botbattery import acp_worker as module
 from botbattery.acp_worker import AcpSession, Timings
 from botbattery.contract import Limits
 from botbattery.permissions import worker_options
+from botbattery.store import Role
 from botbattery.worker import (
     Handlers,
     QuotaWindow,
@@ -73,13 +74,13 @@ class SessionCase(unittest.TestCase):
             raise answer
         return answer
 
-    def session(self, **kwargs):
+    def session(self, role=Role.CODER, **kwargs):
         handlers = Handlers(
             self.permission, self.submit,
             lambda kind, data: self.records.append((kind, data)), lambda: self.cancel,
         )
         spec = WorkerSpec("run-1", self.root, str(self.root), "some-model",
-                          Limits(minutes=1, turns=1, tokens=1))
+                          Limits(minutes=1, turns=1, tokens=1), role=role)
         kwargs.setdefault("timings", QUICK)
         session = AcpSession([sys.executable, AGENT], ENV, spec, handlers, **kwargs)
         self.addCleanup(session.close)
@@ -114,6 +115,16 @@ class TurnTests(SessionCase):
         self.assertEqual(tools, ["submit"])
         self.assertEqual(json.loads(answer["content"][0]["text"]), {"accepted": True})
         self.assertIn("acp.received", [kind for kind, _ in self.records])
+
+    def test_each_role_is_served_its_own_submit_tool(self):
+        for role, fields in [
+            (Role.CODER, ["contract_version", "files_changed", "outcome", "summary"]),
+            (Role.REVIEWER, ["answer", "findings"]),
+        ]:
+            with self.subTest(role):
+                ((tool,),) = self.notes({"tools": True}, session=self.session(role))
+                self.assertEqual(tool["name"], "submit")
+                self.assertEqual(sorted(tool["inputSchema"]["properties"]), fields)
 
     def test_refused_and_then_accepted(self):
         self.answers = [{"accepted": False}]

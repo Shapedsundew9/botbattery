@@ -8,8 +8,9 @@ Progress of [phase3-plan.md](phase3-plan.md), and the choices the orchestrator m
 | :--- | :--- | :--- | :--- | :--- |
 | WP-3.1 | **Done**, 25 December 2026 | $6.57, estimate $3 to $4 | 5 h 97%, week 89% left | 5 h 76%, week 87% left |
 | WP-3.2 | **Done**, 25 December 2026 | $5.60, estimate $3 to $4 | 5 h 74%, week 86% left | 5 h 66%, week 85% left |
+| WP-3.3 | **Done**, 25 December 2026 | $6.77, estimate $3 to $4 | 5 h 63%, week 85% left | 5 h 44%, week 83% left |
 
-Next: WP-3.3. It also builds the cap on plan-limit rounds (see "Left open by WP-3.2").
+Next: WP-3.4. It should also settle which counts are complete after a cancel (see "Left open by WP-3.2").
 
 ## WP-3.1: ACP SDK, live limits, token from the host
 
@@ -110,7 +111,7 @@ outcome. Both were repaired. Second, narrow review: `APPROVE`.
 ### Left open by WP-3.2
 
 - The plan limit is the worker's word, and it never counts as an interruption. A hostile or broken worker that always reports it is started again after every
-  interval, until the quota reaches a threshold. **Decided by the user, 25 December 2026:** a small configurable cap, which changes the plan. To be built in WP-3.3, which
+  interval, until the quota reaches a threshold. **Decided by the user, 25 December 2026:** a small configurable cap, which changes the plan. Built in WP-3.3, which
   works on the same code. Proposed by the orchestrator: `quota.plan_limit_rounds` in `.harness/project.toml`, default 3. After that many runs in a row that ended at the plan limit, the task goes to `waiting_human`.
   A run that ends otherwise, or a human's retry, starts the count anew. Waiting because of a reading never counts. The test of five plan limits without
   `waiting_human` then sets a higher cap, and a new one covers the default.
@@ -125,3 +126,59 @@ outcome. Both were repaired. Second, narrow review: `APPROVE`.
   45 to 29 seconds. All of it is much slower while a reviewer works, so heavy checks should not run at the same time.
 - The orchestrator cost $3.66 of the $5.60, again mostly for reading code for the brief. The cost is taken just before the commit.
 - The contract check takes over three minutes in one container, and half of that in three at once.
+
+## WP-3.3: Coder-to-reviewer handoff
+
+All eight tasks are done, and the cap on plan-limit rounds that the user decided on after WP-3.2. No real worker was used: a reviewer has only been tried with the fake agent.
+
+### Proof of WP-3.3
+
+| Criterion | Result |
+| :--- | :--- |
+| A review and its coder's run open together | Store tests end them in every order; a kill at every point of an accepted run, of changes with a repair, and of a recovery in `reviewing`: one commit, nothing left, no run without an end |
+| Answers of a reviewer | Tests: approve; changes, repair, approve; changes twice; dead once and twice; no submission; a limit; the plan limit; kill and cancel in `reviewing` |
+| What is committed | An approval does not help a tree whose checks fail. What a reviewer changes in its clone, or the coder's process writes during a review, is not in the commit |
+| Hostile findings, diffs, names and summaries | Refused, or shown bounded, escaped and as data |
+| `tests.test_harness_gates` | 15 tests pass. Changed: end state, exit code 3 and message of refused work, and helpers that keep the coder's runs and prompts apart from the reviews. New: a kill while reviewing, changes twice |
+| Whole suite, `BOTBATTERY_DOCKER_TESTS=1` | 785 tests pass, none skipped, 50 seconds in parallel |
+| The check of `coding.toml` in the worker image | 664 tests pass, 5 skipped, 238 seconds |
+| `scripts/m2_demo.py` | `all steps as expected`. New step: a reviewer asks for changes, a second one approves, and the coder's container runs meanwhile. No container, clone or judge left |
+| A copy of today's database | Version 1 to 3; every old value is kept, and the backup equals the original |
+
+First review: no "must fix", three findings, two of them wrong behaviour: one very long diff line hid all later files from the reviewer, and the coder's `.gitattributes` could do the same to
+the command that the reviewer is told to use. The orchestrator added a bound for listed file names. All were repaired. Second, narrow review: `APPROVE`.
+
+### Choices in WP-3.3
+
+| ID | Decision | Why | Undo |
+| :--- | :--- | :--- | :--- |
+| DEC-3.21 | Nothing is committed without an approval: the move from `checking` to `committing` is gone. Recovery in `checking` therefore starts a reviewer too, also for a task other than the one asked for | Otherwise a kill would be a way around the review | `TRANSITIONS` |
+| DEC-3.22 | A review has the verdict `accepted` if it gave a valid answer, whatever the answer. The answers are in a table of their own, `reviews` | The verdict says how a run ended, not what it said | — |
+| DEC-3.23 | A reviewer that reaches its own limit is not replaced: the task waits for a human | A second one would probably reach it too | `Engine._judge` |
+| DEC-3.24 | An unclear end, a failed start and a cancel that nobody asked for count as a reviewer without an answer, which is replaced once | The plan names only death and no submission | `Engine._review_verdict` |
+| DEC-3.25 | `changes` needs a finding that is `must_fix` or `should_fix`, and `approve` may not hold a `must_fix`. At most 20 findings of 1000 characters | An answer that contradicts itself is sent back in the session | `review.py` |
+| DEC-3.26 | A review has the limits of the contract, not the lower ones of a task | The plan says so; a small task may still need reading | One argument |
+| DEC-3.27 | Hidden characters are shown to the reviewer as escapes, not removed as in check output | It must be able to see them | `review.visible` |
+| DEC-3.28 | The prompt holds up to 100,000 characters of a diff and 2000 of a line; it says what was cut and names `git diff --text HEAD~1 HEAD` | The rest is in the reviewer's clone | Constants in `review.py` |
+| DEC-3.29 | The reviewer's session logs are copied like a coder's (INV-9). Nothing else is read from its clone | "Never read back" in the plan is about its work | `Engine._close_review` |
+| DEC-3.30 | `quota.plan_limit_rounds`, 1 to 100, default 3, as proposed. A plan limit during a review counts too. The count comes from the events | It is the worker's word in both roles | `Engine._plan_limit` |
+| DEC-3.31 | Refused work now ends with exit code 3 and can be tried again with `--retry` | Follows from task 7 | — |
+
+### Where the plan and the code disagreed in WP-3.3
+
+- `project.py`, `README.md` and `.harness/project.toml` are not in the plan's list; the cap and the settings that now have an effect needed them.
+- `botbattery status` counts reviews in its runs, turns and tokens, because it adds up all runs of a task. `cli.py` was not changed; WP-3.4 may want to show them apart.
+- A reviewer's workspace is made by `Workspace.create` as it was, with the coder's judge in place of the user's repository. Only a commit for the tree had to be added.
+
+### Left open by WP-3.3
+
+- A kill between a reviewer's `changes` and the coder's repair leads to a new review of the same tree, as the plan says. If the first review had ended, the new reviewer is given its findings, but it may approve what the first one refused.
+- After a plan limit that is hit in recovery, the next reading comes at once and not after an interval. The cap bounds this.
+- A secret that is split at the 10,000-byte cut of a hostile line may leave a part of itself in the prompt and the transcript.
+- `architecture.md` and `technical-backlog.md` still call WP-3.3 planned. No package has the task of updating them.
+
+### Lessons of WP-3.3
+
+- This package cost $6.77: orchestrator $3.82, implementer $2.33, reviews $0.63. The cost was taken just before the commit. All three packages so far cost more than the top of their estimate, by 40% to 70%.
+- `suite.py` in the session's scratch folder runs the suite by method, class or module and compares the count with what was found. It is rewritten in each session; it could be a file in `scripts/`.
+- A review with `PATH=/usr/bin:/bin` uses the older Git of the system, where `test_hooks_from_configuration_do_not_run` fails. It passes with the normal `PATH`.

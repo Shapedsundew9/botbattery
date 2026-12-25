@@ -180,16 +180,72 @@ class ParkTests(engine_tests.Case):
         self.assertEqual(second.verdict, Verdict.ACCEPTED)
         self.assert_clean()
 
-    def test_the_plan_limit_five_times_never_waits_for_a_human(self):
+    def cap(self, rounds):
+        """Commit a cap on plan-limit rounds and add the task "u" that has it."""
+        (self.repo / ".harness" / "project.toml").write_text(
+            engine_tests.PROJECT + f"[quota]\nplan_limit_rounds = {rounds}\n"
+        )
+        engine_tests.git(self.repo, *engine_tests.IDENTITY, "commit", "--quiet", "-am", "cap")
+        self.base = engine_tests.git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.store.add_task(
+            "u", title="T", base_commit=self.base, contract="code", prompt="p",
+            branch="botbattery/u", limits={},
+        )
+
+    def limits(self, count):
+        """A worker whose first ``count`` sessions reach the plan limit."""
         def turn(number, session):
-            if len(self.worker.sessions) <= 5:
+            if len(self.worker.sessions) <= count:
+                session.write("half.txt", "half done")
                 return TurnResult(StopReason.PLAN_LIMIT)
             return engine_tests.good_turn(number, session)
 
-        self.assertEqual(self.run_task(turn), State.ACCEPTED)
-        self.assertEqual(len(self.runs()), 6)
-        self.assertNotIn(State.WAITING_HUMAN, [to for _, to in self.events()])
+        self.worker.turn = turn
+
+    def coder_runs(self):
+        return [run for run in self.store.runs("u") if run.judged_run is None]
+
+    def test_the_plan_limit_five_times_never_waits_for_a_human_with_a_higher_cap(self):
+        self.cap(6)
+        self.limits(5)
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
+        self.assertEqual(len(self.coder_runs()), 6)
+        self.assertNotIn(State.WAITING_HUMAN, [e.to_state for e in self.store.events("u")])
         self.assertEqual(sum(self.slept), 5 * 600)
+
+    def test_by_default_the_third_plan_limit_in_a_row_waits_for_a_human(self):
+        self.limits(99)
+        self.assertEqual(self.engine.run_task("t"), State.WAITING_HUMAN)
+        self.assertEqual([run.verdict for run in self.runs()], [Verdict.INTERRUPTED] * 3)
+        self.assertIn("plan limit ended 3 runs in a row", self.reason())
+        self.assertIn(f"refs/harness/rejected/{self.runs()[-1].id}", self.reason())
+        self.assertEqual(sum(self.slept), 2 * 600)
+
+    def test_waits_for_a_reading_do_not_count_and_a_retry_counts_anew(self):
+        self.limits(99)
+        # A wait without a run lies inside the row that is counted.
+        self.quota = engine_tests.Quota("pause", "ok")
+        self.assertEqual(self.engine.run_task("t"), State.WAITING_HUMAN)
+        first = self.store.events("t")[0]
+        self.assertEqual((first.to_state, first.run_id), (State.WAITING_QUOTA, None))
+        self.assertEqual(len(self.runs()), 3)
+        self.engine.retry("t")
+        self.limits(5)
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual(len(self.runs()), 6)
+
+    def test_an_interrupted_run_ends_the_row(self):
+        self.cap(2)
+        stops = [StopReason.PLAN_LIMIT, StopReason.DIED, StopReason.PLAN_LIMIT]
+
+        def turn(number, session):
+            if stops:
+                return TurnResult(stops.pop(0))
+            return engine_tests.good_turn(number, session)
+
+        self.worker.turn = turn
+        self.assertEqual(self.engine.run_task("u"), State.READY)
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
 
     def test_the_end_of_a_wait_is_no_interruption(self):
         error = engine_tests.CheckStatus.ERROR
@@ -286,7 +342,7 @@ class RepairNumberTests(engine_tests.Case):
     def test_no_repair(self):
         self.allow(0)
         self.worker.turn = engine_tests.repaired_turn
-        self.assertEqual(self.engine.run_task("u"), State.REJECTED)
+        self.assertEqual(self.engine.run_task("u"), State.WAITING_HUMAN)
         self.assertIn(
             "not right, and the project allows no repair",
             self.store.events("u")[-1].reason,
@@ -302,8 +358,8 @@ class RepairNumberTests(engine_tests.Case):
 
         self.worker.turn = turn
         self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
-        (run,) = self.store.runs("u")
-        self.assertEqual(run.check_repairs, 2)
+        run, review_run = self.store.runs("u")
+        self.assertEqual((run.check_repairs, review_run.judged_run), (2, run.id))
         folders = sorted(p.name for p in (self.data / "runs" / run.id).glob("checks-*"))
         self.assertEqual(folders, ["checks-1", "checks-2", "checks-3"])
 

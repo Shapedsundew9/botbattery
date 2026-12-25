@@ -141,6 +141,83 @@ class CreateTests(WorkspaceCase):
             resolve_base(self.repo, "nowhere")
 
 
+class ReviewTests(WorkspaceCase):
+    files = Base.files | {".claude/settings.json": "{}\n", ".mcp.json": "{}\n"}
+
+    def reviewed(self):
+        (self.ws / "a.txt").write_text("new\n")
+        tree = self.work.tree()
+        return tree, self.work.review_commit(tree)
+
+    def test_the_reviewers_workspace_holds_the_tree_on_top_of_the_base(self):
+        tree, commit = self.reviewed()
+        refs = git(self.repo, "for-each-ref")
+        other = Workspace.create(self.work.judge, self.data, "run-2", commit)
+        self.assertEqual(git(other.clone, "rev-parse", "HEAD").strip(), commit)
+        self.assertEqual(git(other.clone, "rev-parse", "HEAD~1").strip(), self.head)
+        self.assertEqual(git(other.clone, "rev-parse", "HEAD^{tree}").strip(), tree)
+        self.assertEqual((other.clone / "a.txt").read_text(), "new\n")
+        self.assertFalse((other.clone / ".claude" / "settings.json").exists())
+        self.assertFalse((other.clone / ".mcp.json").exists())
+        self.assertEqual(git(other.clone, "status", "--porcelain"), "")
+        self.assertEqual(git(self.repo, "for-each-ref"), refs)
+
+    def test_the_same_tree_gives_the_same_commit(self):
+        tree, commit = self.reviewed()
+        self.assertEqual(self.work.review_commit(tree), commit)
+
+    def test_a_diff_of_the_change(self):
+        tree, _ = self.reviewed()
+        text, cut = self.work.diff(self.head, tree, 10_000)
+        self.assertFalse(cut)
+        self.assertIn("-aaaa\n+new\n", text)
+        self.assertEqual(self.work.diff(tree, tree, 10_000), ("", False))
+
+    def test_a_long_diff_is_cut_at_a_line_end(self):
+        (self.ws / "big.txt").write_text("line\n" * 1000)
+        text, cut = self.work.diff(self.head, self.work.tree(), 500)
+        self.assertTrue(cut)
+        self.assertLessEqual(len(text), 500)
+        self.assertTrue(text.endswith("+line\n"))
+
+    def test_a_long_line_is_shortened_and_hides_nothing_after_it(self):
+        for count in (1, 20):
+            with self.subTest(count):
+                for number in range(count):
+                    (self.ws / f"b{number:02}.txt").write_text("x" * 300_000 + "\nafter\n")
+                (self.ws / "z.txt").write_text("later\n")
+                text, cut = self.work.diff(self.head, self.work.tree(), 500_000)
+                self.assertFalse(cut)
+                self.assertIn("+later\n", text)
+                self.assertEqual(text.count(" [line cut]\n"), count)
+                self.assertEqual(text.count("+after\n"), count)
+                longest = max(len(line) for line in text.split("\n"))
+                self.assertLessEqual(longest, module.MAX_DIFF_LINE + len(" [line cut]"))
+
+    def test_the_attributes_of_the_change_hide_nothing(self):
+        (self.ws / ".gitattributes").write_text("*.py -diff\n")
+        (self.ws / "calc.py").write_text("the changed line\n")
+        tree = self.work.tree()
+        self.assertIn("+the changed line", self.work.diff(self.head, tree, 10_000)[0])
+        commit = self.work.review_commit(tree)
+        clone = Workspace.create(self.work.judge, self.data, "run-2", commit).clone
+        # The command of the reviewer's prompt; without `--text` Git calls the file binary.
+        self.assertNotIn("the changed line", git(clone, "diff", "HEAD~1", "HEAD"))
+        self.assertIn("+the changed line", git(clone, "diff", "--text", "HEAD~1", "HEAD"))
+
+    def test_renames_bytes_and_attributes_do_not_hide_anything(self):
+        (self.ws / "a.txt").rename(self.ws / "b.txt")
+        (self.ws / ".gitattributes").write_text("* -diff\n")
+        (self.ws / "latin.txt").write_bytes(b"caf\xe9\n")
+        (self.ws / "data.bin").write_bytes(b"\0\1")
+        text, _ = self.work.diff(self.head, self.work.tree(), 10_000)
+        self.assertIn("-aaaa", text)
+        self.assertIn("+aaaa", text)
+        self.assertNotIn("rename from", text)
+        self.assertIn("caf\ufffd", text)
+        self.assertIn("Binary files", text)
+
+
 class UnsuitableBaseTests(Base):
     def test_refused_contents(self):
         for name in (".claude/Settings.local.json", ".claude/settings.JSON", ".MCP.json",

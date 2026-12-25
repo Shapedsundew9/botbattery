@@ -37,11 +37,15 @@ class Repairs(_Strict):
 
 
 class Quota(_Strict):
-    """No run starts at or below these percentages left; then wait and read again."""
+    """No run starts at or below these percentages left; then wait and read again.
+
+    After ``plan_limit_rounds`` runs in a row ended at the plan limit, a human must look.
+    """
 
     five_hour: _Threshold = 20
     week: _Threshold = 10
     interval_seconds: Annotated[int, Field(ge=60, le=86400)] = 600
+    plan_limit_rounds: Annotated[int, Field(ge=1, le=100)] = 3
 
 
 class Project(_Strict):

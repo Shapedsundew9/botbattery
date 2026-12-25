@@ -26,6 +26,7 @@ class State(StrEnum):
     PREPARING = "preparing"
     WORKING = "working"
     CHECKING = "checking"
+    REVIEWING = "reviewing"
     COMMITTING = "committing"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
@@ -58,15 +59,33 @@ TRANSITIONS: dict[State, frozenset[State]] = {
         {State.WORKING, State.READY, State.REJECTED, State.CANCELLED}
     ),
     State.WORKING: frozenset(
-        {State.CHECKING, State.READY, State.REJECTED, State.CANCELLED, State.WAITING_QUOTA}
+        {
+            State.CHECKING,
+            State.READY,
+            State.CANCELLED,
+            State.WAITING_QUOTA,
+            State.WAITING_HUMAN,
+        }
     ),
     State.CHECKING: frozenset(
+        {
+            State.REVIEWING,  # nothing is committed without a review
+            State.WORKING,  # a repair
+            State.READY,
+            State.REJECTED,
+            State.CANCELLED,
+            State.WAITING_HUMAN,
+        }
+    ),
+    State.REVIEWING: frozenset(
         {
             State.COMMITTING,
             State.WORKING,  # a repair
             State.READY,
             State.REJECTED,
             State.CANCELLED,
+            State.WAITING_HUMAN,
+            State.WAITING_QUOTA,
         }
     ),
     State.COMMITTING: frozenset({State.ACCEPTED, State.REJECTED}),
@@ -84,8 +103,11 @@ _STATE_AFTER = {
 }
 _VERDICT_OF = {state: verdict for verdict, state in _STATE_AFTER.items()}
 
+# A run that is refused from one of these states waits for a human.
+_REFUSED_WAITS = frozenset({State.WORKING, State.CHECKING, State.REVIEWING})
+
 _APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _BUSY_SECONDS = 5.0
 _CANCEL_BUSY_SECONDS = 2.0
 _HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
@@ -171,6 +193,25 @@ _STEPS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE usage ADD COLUMN complete INTEGER NOT NULL DEFAULT 1",
         "CREATE UNIQUE INDEX one_row_per_turn ON usage (run_id, turn)",
     ),
+    (
+        # A coder's run and the review of its work are open together.
+        "DROP INDEX one_open_run",
+        "CREATE UNIQUE INDEX one_open_run ON runs (task_id, role) WHERE ended_at IS NULL",
+        "ALTER TABLE runs ADD COLUMN review_repairs INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE runs ADD COLUMN judged_run TEXT REFERENCES runs (id)",
+        """CREATE TABLE reviews (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs (id),
+            time TEXT NOT NULL,
+            tree TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            findings TEXT NOT NULL
+        )""",
+        """CREATE TRIGGER reviews_are_fixed BEFORE UPDATE ON reviews
+            BEGIN SELECT RAISE(ABORT, 'reviews are never changed'); END""",
+        """CREATE TRIGGER reviews_are_kept BEFORE DELETE ON reviews
+            BEGIN SELECT RAISE(ABORT, 'reviews are never deleted'); END""",
+    ),
 )
 
 
@@ -231,6 +272,8 @@ class Run:
     turns: int
     role: Role
     model: str | None
+    review_repairs: int
+    judged_run: str | None  # of a review: the coder's run that it judges
 
 
 @dataclass(frozen=True)
@@ -256,6 +299,17 @@ class Receipt:
     summary: str
     files: list[str]
     contract_version: str
+
+
+@dataclass(frozen=True)
+class Review:
+    """What one accepted submission of a reviewer held."""
+
+    run_id: str
+    time: str
+    tree: str
+    answer: str
+    findings: list[dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -606,13 +660,16 @@ class Store:
         turns: int | None = None,
         repairs: int = 1,
         model: str | None = None,
+        interrupted: bool = False,
     ) -> str | None:
-        """Change the state of a task, with its open run, in one transaction.
+        """Change the state of a task, with its open runs, in one transaction.
 
-        Moving to preparing starts a run, of ``model``. Moving to ready, accepted,
-        rejected, cancelled or waiting_quota ends the open run, if there is one. Moving
-        from checking back to working uses one repair; the run may have ``repairs`` of
-        them. `turns` sets the turn count of the open run.
+        The run meant here is the coder's. Moving to preparing starts it, with
+        ``model``. Moving to ready, accepted, rejected, cancelled, waiting_quota or
+        waiting_human ends it, if there is one, and an open review with it. For
+        waiting_human its verdict is rejected, or interrupted if ``interrupted``.
+        Moving from checking or reviewing back to working uses one repair of that
+        cause; the run may have ``repairs`` of them. `turns` sets its turn count.
 
         Return the ID of the run concerned, or None if the task has no open run.
         Raise `WrongState` or `BadTransition` and change nothing otherwise.
@@ -631,9 +688,9 @@ class Store:
             if to_state not in TRANSITIONS.get(from_state, ()):
                 raise BadTransition(f"{from_state} to {to_state} is not allowed")
             run = self._db.execute(
-                "SELECT id, check_repairs FROM runs"
-                " WHERE task_id = ? AND ended_at IS NULL",
-                (task_id,),
+                "SELECT id, check_repairs, review_repairs FROM runs"
+                " WHERE task_id = ? AND ended_at IS NULL AND role = ?",
+                (task_id, Role.CODER),
             ).fetchone()
             run_id = run["id"] if run else None
             now = _now()
@@ -643,12 +700,14 @@ class Store:
                     "INSERT INTO runs (id, task_id, started_at, model) VALUES (?, ?, ?, ?)",
                     (run_id, task_id, now, None if model is None else _storable(model)),
                 )
-            if from_state == State.CHECKING and to_state == State.WORKING:
-                if run["check_repairs"] >= repairs:
+            if to_state == State.WORKING and from_state != State.PREPARING:
+                column = (
+                    "review_repairs" if from_state == State.REVIEWING else "check_repairs"
+                )
+                if run[column] >= repairs:
                     raise BadTransition(f"run {run_id} has already used its repairs")
                 self._db.execute(
-                    "UPDATE runs SET check_repairs = check_repairs + 1 WHERE id = ?",
-                    (run_id,),
+                    f"UPDATE runs SET {column} = {column} + 1 WHERE id = ?", (run_id,)
                 )
             if turns is not None:
                 if run_id is None:
@@ -659,11 +718,18 @@ class Store:
             verdict = _VERDICT_OF.get(to_state)
             if to_state == State.WAITING_QUOTA:
                 verdict = Verdict.INTERRUPTED  # a run that hit the plan limit
+            if to_state == State.WAITING_HUMAN:
+                verdict = Verdict.INTERRUPTED if interrupted else Verdict.REJECTED
             if verdict:
+                review = (
+                    Verdict.CANCELLED if to_state == State.CANCELLED
+                    else Verdict.INTERRUPTED
+                )
                 self._db.execute(
-                    "UPDATE runs SET ended_at = ?, verdict = ?, reason = ?"
+                    "UPDATE runs SET ended_at = ?, reason = ?,"
+                    " verdict = CASE role WHEN ? THEN ? ELSE ? END"
                     " WHERE task_id = ? AND ended_at IS NULL",
-                    (now, verdict, reason, task_id),
+                    (now, reason, Role.CODER, verdict, review, task_id),
                 )
             self._db.execute(
                 "UPDATE tasks SET state = ?,"
@@ -684,12 +750,108 @@ class Store:
         return self.transition(task_id, State.READY, State.PREPARING, reason, model=model)
 
     def end_run(self, run_id: str, verdict: Verdict, reason: str) -> None:
-        """End an open run and move its task to the state that fits the verdict."""
+        """End a coder's open run and move its task to the state that fits the verdict.
+
+        Work that is refused while worked on, checked or reviewed waits for a human.
+        """
         run = self.run(run_id)
+        if run.role != Role.CODER:
+            raise WrongState(f"run {run_id} is a review: it ends with end_review")
         if run.ended_at is not None:
             raise WrongState(f"run {run_id} has already ended")
         state = self.task(run.task_id).state
-        self.transition(run.task_id, state, _STATE_AFTER[verdict], reason)
+        to_state = _STATE_AFTER[verdict]
+        if verdict == Verdict.REJECTED and state in _REFUSED_WAITS:
+            to_state = State.WAITING_HUMAN
+        self.transition(run.task_id, state, to_state, reason)
+
+    def start_review(self, coder_run_id: str, *, model: str) -> str:
+        """Start a reviewer's run that judges a coder's open run and return its ID.
+
+        The task must be reviewing and have no open review.
+        """
+        run_id = f"run-{secrets.token_hex(6)}"
+        with _transaction(self._db):
+            row = self._db.execute(
+                "SELECT task_id, state FROM runs JOIN tasks ON tasks.id = task_id"
+                " WHERE runs.id = ? AND role = ? AND ended_at IS NULL",
+                (coder_run_id, Role.CODER),
+            ).fetchone()
+            if row is None or row["state"] != State.REVIEWING:
+                raise WrongState(f"run {coder_run_id} is not waiting for a review")
+            if self._db.execute(
+                "SELECT 1 FROM runs WHERE task_id = ? AND role = ? AND ended_at IS NULL",
+                (row["task_id"], Role.REVIEWER),
+            ).fetchone():
+                raise WrongState(f"run {coder_run_id} has an open review")
+            self._db.execute(
+                "INSERT INTO runs (id, task_id, started_at, role, model, judged_run)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, row["task_id"], _now(), Role.REVIEWER, _storable(model),
+                 coder_run_id),
+            )
+        return run_id
+
+    def _require_open_review(self, run_id: str) -> None:
+        """Raise unless ``run_id`` is an open reviewer's run; inside a transaction."""
+        if not self._db.execute(
+            "SELECT 1 FROM runs WHERE id = ? AND role = ? AND ended_at IS NULL",
+            (run_id, Role.REVIEWER),
+        ).fetchone():
+            raise WrongState(f"run {run_id} is not an open review")
+
+    def add_review(
+        self, run_id: str, *, tree: str, answer: str, findings: list[dict[str, Any]]
+    ) -> None:
+        """Record one submission of an open review. It is never changed."""
+        with _transaction(self._db):
+            self._require_open_review(run_id)
+            self._db.execute(
+                "INSERT INTO reviews (run_id, time, tree, answer, findings)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (run_id, _now(), tree, answer, json.dumps(findings)),
+            )
+
+    def end_review(
+        self, run_id: str, verdict: Verdict, reason: str, *, turns: int | None = None
+    ) -> None:
+        """End an open review. The state of its task does not change."""
+        with _transaction(self._db):
+            self._require_open_review(run_id)
+            self._db.execute(
+                "UPDATE runs SET ended_at = ?, verdict = ?, reason = ?,"
+                " turns = coalesce(?, turns) WHERE id = ?",
+                (_now(), verdict, _storable(reason), turns, run_id),
+            )
+
+    def latest_review(self, run_id: str) -> Review | None:
+        """Return the newest submission of a review, or None."""
+        rows = self._rows(
+            "SELECT run_id, time, tree, answer, findings FROM reviews"
+            " WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+            run_id,
+        )
+        return self._to_review(rows[0]) if rows else None
+
+    def last_answered_review(self, coder_run_id: str) -> Review | None:
+        """Return the newest request for changes that a finished review of a run made."""
+        rows = self._rows(
+            "SELECT run_id, time, tree, answer, findings FROM reviews"
+            # Of each review, only the newest submission counts.
+            " WHERE id IN (SELECT max(id) FROM reviews GROUP BY run_id)"
+            " AND answer = 'changes' AND run_id IN (SELECT id FROM runs"
+            " WHERE judged_run = ? AND ended_at IS NOT NULL AND verdict = ?)"
+            " ORDER BY id DESC LIMIT 1",
+            coder_run_id,
+            Verdict.ACCEPTED,
+        )
+        return self._to_review(rows[0]) if rows else None
+
+    @staticmethod
+    def _to_review(row: sqlite3.Row) -> Review:
+        fields = dict(row)
+        fields["findings"] = json.loads(fields["findings"])
+        return Review(**fields)
 
     def run(self, run_id: str) -> Run:
         """Return one run."""

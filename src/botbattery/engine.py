@@ -14,7 +14,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from botbattery import gate
+from botbattery import gate, review
 from botbattery.checks import CheckResult, CheckRunner, CheckStatus, run_checks
 from botbattery.containers import DockerError
 from botbattery.contract import (
@@ -27,13 +27,25 @@ from botbattery.contract import (
     run_limits,
 )
 from botbattery.permissions import decide
-from botbattery.project import Project, Quota, load_project
+from botbattery.project import Project, ProjectError, Quota, load_project
 from botbattery.quota import Reading, format_reading
 from botbattery.recorder import Recorder, RecorderError, redact
-from botbattery.store import FINAL_STATES, Receipt, State, Store, StoreError, Task
+from botbattery.store import (
+    FINAL_STATES,
+    Receipt,
+    Review,
+    Role,
+    Run,
+    State,
+    Store,
+    StoreError,
+    Task,
+    Verdict,
+)
 from botbattery.worker import (
     Handlers,
     StopReason,
+    TurnResult,
     Usage,
     Worker,
     WorkerError,
@@ -55,6 +67,13 @@ WORK_DIR = "/work"  # the clone as the worker sees it
 _LOG_PARTS = (".git", "botbattery-claude", "projects")
 _MAX_REASON = 2000
 _WAIT_SLICE = 2.0  # seconds of one sleep while parked, so that a cancel is seen soon
+_IDLE_SECONDS = 3600  # a coder's session between turns, beyond checks and reviews
+# A refused run of these states waits for a human; a repair could have helped.
+_JUDGED_STATES = (State.WORKING, State.CHECKING, State.REVIEWING)
+_RUNNING_STATES = (State.PREPARING, *_JUDGED_STATES)
+# Far more of a diff than a prompt holds: `review` shortens its lines after the secrets are
+# removed, so what is read is several times what is shown.
+_DIFF_READ = 5 * review.MAX_DIFF
 _LIMIT_REASONS = {
     StopReason.TIME_LIMIT: "the run reached its time limit",
     StopReason.TURN_LIMIT: "the run reached its turn limit",
@@ -67,21 +86,26 @@ class EngineError(Exception):
 
 
 class _End(Exception):
-    """A run is over: the state its task goes to, and why. READY means interrupted."""
+    """A run is over: the state its task goes to, and why. READY means interrupted.
 
-    def __init__(self, state: State, reason: str) -> None:
+    ``interrupted`` gives that verdict to a run whose task waits for a human.
+    """
+
+    def __init__(self, state: State, reason: str, *, interrupted: bool = False) -> None:
         super().__init__(reason)
-        self.state, self.reason = state, reason
+        self.state, self.reason, self.interrupted = state, reason, interrupted
 
 
 @dataclass
 class _Run:
-    """What the engine holds of the run it is working on."""
+    """What the engine holds of a run it is working on, a coder's or a review."""
 
     task: Task
     id: str
-    state: State
+    state: State  # of the task
     recorder: Recorder
+    role: Role = Role.CODER
+    model: str = ""
     project: Project | None = None  # None in recovery, which needs no setting
     turns: int = 0
     workspace: Workspace | None = None
@@ -92,7 +116,7 @@ class _Run:
     prompts: int = 0
     prompting: bool = False
     answered: bool = False  # the worker has shown that it works
-    checked: Receipt | None = None  # the submission whose tree the checks ran on
+    checked: Receipt | None = None  # the submission whose tree is checked and reviewed
     fatal: Exception | None = None  # a lost record inside a handler
     dropped: bool = False  # the transcript is full
 
@@ -155,9 +179,10 @@ class Engine:
 
     def _attempt(self, task: Task, project: Project) -> None:
         """Make one run of a ready task."""
-        run_id = self.store.start_run(task.id, model=project.models.coder)
+        model = project.models.coder
+        run_id = self.store.start_run(task.id, model=model)
         with self._recorder(run_id) as recorder:
-            run = _Run(task, run_id, State.PREPARING, recorder, project)
+            run = _Run(task, run_id, State.PREPARING, recorder, model=model, project=project)
             with self._stopping_on_failure(run):
                 self._record(run, "state", {"from": State.READY, "to": State.PREPARING})
                 self.report(f"{task.id}: {State.PREPARING}")
@@ -216,24 +241,7 @@ class Engine:
         done: list[str] = []
         known = set()
         for task in self.store.tasks():
-            for run in self.store.runs(task.id):
-                known.add(run.id)
-                try:
-                    if run.ended_at is None:
-                        self._resume(self.store.task(task.id), run.id, run.turns)
-                        state = self.store.task(task.id).state
-                        done.append(f"{task.id}: recovered run {run.id}, the task is {state}")
-                    else:
-                        done += self._sweep(task, run.id)
-                except (WorkspaceError, DockerError, OSError) as error:
-                    reason = redact(str(error), self.secrets)
-                    done.append(
-                        f"{task.id}: run {run.id} could not be recovered and is left as it "
-                        f"is: {reason}"
-                    )
-                    if self.store.run(run.id).ended_at is None:
-                        self.unrecovered[task.id] = reason
-            done += self._settle(task.id)
+            done += self._recover_task(task, known)
         for kind in ("clones", "judges"):
             folder = self.data / kind
             if folder.is_dir():
@@ -243,6 +251,41 @@ class Engine:
                 ]
         return done
 
+    def _recover_task(self, task: Task, known: set[str]) -> list[str]:
+        """Recover the runs of one task and add their IDs to ``known``."""
+        done: list[str] = []
+        runs = self.store.runs(task.id)
+        known.update(run.id for run in runs)
+        # A review comes first: it works in a copy of its coder's workspace.
+        for run in runs:
+            if run.role == Role.REVIEWER and run.ended_at is None:
+                try:
+                    self._recover_review(task, run)
+                except (WorkspaceError, DockerError, OSError) as error:
+                    return [self._unrecovered(task, run.id, error)]
+                done.append(f"{task.id}: ended the review {run.id}, which was interrupted")
+        for run in self.store.runs(task.id):
+            try:
+                if run.ended_at is None:
+                    self._resume(self.store.task(task.id), run)
+                    state = self.store.task(task.id).state
+                    done.append(f"{task.id}: recovered run {run.id}, the task is {state}")
+                else:
+                    done += self._sweep(task, run.id)
+            except (WorkspaceError, DockerError, OSError) as error:
+                done.append(self._unrecovered(task, run.id, error))
+        known.update(run.id for run in self.store.runs(task.id))  # reviews started now
+        return done + self._settle(task.id)
+
+    def _unrecovered(self, task: Task, run_id: str, error: Exception) -> str:
+        """Note a run that cannot be recovered and return the line that says so."""
+        reason = redact(str(error), self.secrets)
+        if self.store.run(run_id).ended_at is None:
+            self.unrecovered[task.id] = reason
+        return (
+            f"{task.id}: run {run_id} could not be recovered and is left as it is: {reason}"
+        )
+
     # One method per state.
 
     def _drive(self, run: _Run) -> None:
@@ -250,9 +293,13 @@ class Engine:
         self._work(run)
         while True:
             problems, failing = self._check(run)
-            if not problems and not failing:
+            if problems or failing:
+                self._repair(run, problems, failing)
+                continue
+            answer = self._judge(run)
+            if answer.answer == "approve":
                 break
-            self._repair(run, problems, failing)
+            self._repair_after_review(run, answer)
         self._commit(run)
 
     def _prepare(self, run: _Run) -> None:
@@ -271,8 +318,10 @@ class Engine:
         self._stop_if_cancelled(run)
         self._move(run, State.WORKING, "the worker starts")
         run.deadline = self.clock() + run.limits.minutes * 60
-        model = run.project.models.coder
-        spec = WorkerSpec(run.id, run.workspace.clone, WORK_DIR, model, run.limits)
+        spec = WorkerSpec(
+            run.id, run.workspace.clone, WORK_DIR, run.model, run.limits,
+            idle_seconds=self._idle_seconds(run),
+        )
         try:
             run.session = self.worker.start(spec, self._handlers(run))
         except WorkerError as error:
@@ -281,6 +330,13 @@ class Engine:
             raise _End(State.READY, f"the worker did not start: {error}") from error
         self._raise_fatal(run)
         self._turn(run, self._first_prompt(run))
+
+    def _idle_seconds(self, run: _Run) -> int:
+        """Return how long the coder's session may wait for checks and reviews."""
+        repairs, contract = run.project.repairs, run.contract
+        checks = sum(2 * (check.timeout_seconds + 60) for check in contract.checks)
+        reviews = (1 + repairs.review) * 2 * (contract.limits.minutes * 60 + 120)
+        return _IDLE_SECONDS + (1 + repairs.checks + repairs.review) * checks + reviews
 
     def _check(self, run: _Run) -> tuple[list[gate.Problem], list[CheckResult]]:
         """Judge the submission: return what is wrong and the checks that did not pass."""
@@ -316,6 +372,19 @@ class Engine:
         self._move(run, State.WORKING, f"one repair: {summary}")
         self._turn(run, gate.repair_prompt(problems, failing))
 
+    def _repair_after_review(self, run: _Run, answer: Review) -> None:
+        objection = f"review {answer.run_id} asks for changes"
+        allowed = run.project.repairs.review
+        if self.store.run(run.id).review_repairs >= allowed:
+            verdict = (
+                "still, after the repair" if allowed else "and the project allows no repair"
+            )
+            raise _End(State.REJECTED, f"{objection} {verdict}")
+        if spent := self._spent_limit(run):
+            raise _End(State.REJECTED, f"{spent}, so there is no repair: {objection}")
+        self._move(run, State.WORKING, f"one repair: {objection}")
+        self._turn(run, review.repair_prompt(answer.findings))
+
     def _commit(self, run: _Run) -> None:
         self._stop_if_cancelled(run)
         plan = run.workspace.commit_plan(
@@ -333,6 +402,170 @@ class Engine:
         except BranchTaken as error:
             raise _End(State.REJECTED, str(error)) from error
 
+    # The review.
+
+    def _judge(self, run: _Run) -> Review:
+        """Have the checked tree reviewed; a review without an answer is replaced once."""
+        if run.state != State.REVIEWING:
+            self._move(run, State.REVIEWING, "a reviewer judges the work")
+        start = self.clock()
+        for last in (False, True):
+            self._stop_if_cancelled(run)
+            review_id, verdict, reason, stop = self._one_review(run)
+            if verdict == Verdict.ACCEPTED:
+                run.deadline += self.clock() - start  # the coder waited, it did not work
+                return self.store.latest_review(review_id)
+            if verdict == Verdict.CANCELLED:
+                raise _End(State.CANCELLED, "cancelled")
+            if stop == StopReason.PLAN_LIMIT:
+                raise self._plan_limit(run)
+            text = f"review {review_id}: {reason}"
+            if verdict == Verdict.REJECTED:
+                raise _End(State.REJECTED, text)
+            if last:
+                raise _End(State.READY, f"two reviews gave no answer; {text}")
+        raise AssertionError("unreachable")
+
+    def _one_review(self, run: _Run) -> tuple[str, Verdict, str, StopReason | None]:
+        """Make one reviewer's run, from its start to the removal of its folders."""
+        model = run.project.models.reviewer
+        review_id = self.store.start_review(run.id, model=model)
+        with self._recorder(review_id) as recorder:
+            judge = _Run(
+                run.task, review_id, State.REVIEWING, recorder, Role.REVIEWER, model,
+                run.project, contract=run.contract, limits=run.contract.limits,
+                checked=run.checked,
+            )
+            with self._stopping_on_failure(judge):
+                self._record(
+                    judge, "review.start", {"judged_run": run.id, "tree": run.checked.tree}
+                )
+                self.report(f"{run.task.id}: review {review_id} starts")
+                stop, failure = None, ""
+                try:
+                    stop = self._ask(run, judge)
+                except (WorkspaceError, WorkerError) as error:
+                    failure = str(error)
+                verdict, reason = self._review_verdict(judge, stop, failure)
+                self._close_review(judge, verdict, reason)
+        return review_id, verdict, reason, stop
+
+    def _ask(self, run: _Run, judge: _Run) -> StopReason:
+        """Start a reviewer on a copy of the checked tree and prompt it once."""
+        commit = run.workspace.review_commit(run.checked.tree)
+        judge.workspace = Workspace.create(run.workspace.judge, self.data, judge.id, commit)
+        spec = WorkerSpec(
+            judge.id, judge.workspace.clone, WORK_DIR, judge.model, judge.limits,
+            role=Role.REVIEWER,
+        )
+        judge.deadline = self.clock() + judge.limits.minutes * 60
+        try:
+            judge.session = self.worker.start(spec, self._handlers(judge))
+        finally:
+            self._raise_fatal(judge)
+        text = self._review_prompt(run)
+        if self.store.cancel_requested(run.task.id):
+            return StopReason.CANCELLED
+        return self._prompt(judge, text).stop_reason
+
+    def _review_verdict(
+        self, judge: _Run, stop: StopReason | None, failure: str
+    ) -> tuple[Verdict, str]:
+        """Say how a review ends. ``stop`` is None if ``failure`` kept it from ending."""
+        if self.store.cancel_requested(judge.task.id):
+            return Verdict.CANCELLED, "cancelled"
+        if stop == StopReason.PLAN_LIMIT:
+            return Verdict.INTERRUPTED, "the plan limit was reached"
+        if stop in _LIMIT_REASONS:
+            return Verdict.REJECTED, _LIMIT_REASONS[stop]
+        answer = self.store.latest_review(judge.id)
+        if stop == StopReason.FINISHED and answer:
+            return Verdict.ACCEPTED, f"the reviewer answered: {answer.answer}"
+        return Verdict.INTERRUPTED, f"the reviewer gave no answer: {failure or stop}"
+
+    def _close_review(self, judge: _Run, verdict: Verdict, reason: str) -> None:
+        """Stop the reviewer, keep its logs, end its run and remove its folders."""
+        if judge.session is not None:
+            judge.session.close()
+            judge.session = None
+        self.stop_containers(judge.id)
+        # Only the paths are needed: nothing but the logs is read from the clone.
+        workspace = Workspace(self.repo, self.data, judge.id, judge.task.base_commit)
+        reason = redact(reason, self.secrets)[:_MAX_REASON]
+        saved = True
+        if workspace.judge.is_dir():
+            try:
+                if workspace.clone.is_dir():
+                    self._save_logs(judge, workspace)
+                workspace.mark_saved()
+            except (WorkspaceError, OSError) as error:
+                saved = False
+                reason += f"; the clone is kept at {workspace.clone} ({error})"
+        answer = self.store.latest_review(judge.id)
+        self._record(
+            judge, "review.end",
+            {"verdict": verdict, "reason": reason, "answer": answer and answer.answer},
+        )
+        judge.recorder.sync()
+        self.store.end_review(judge.id, verdict, reason, turns=judge.turns)
+        said = f"{verdict} ({reason})"
+        if verdict == Verdict.ACCEPTED:
+            said = f"{answer.answer}, {len(answer.findings)} findings"
+        self.report(f"{judge.task.id}: review {judge.id}: {said}")
+        if saved:
+            self._remove(judge, workspace)
+
+    def _review_prompt(self, run: _Run) -> str:
+        """Return the reviewer's brief, without secrets."""
+
+        def clean(text: str) -> str:
+            return redact(text, self.secrets)
+
+        def diff(old: str) -> tuple[str, bool]:
+            text, cut = run.workspace.diff(old, run.checked.tree, _DIFF_READ)
+            return clean(text), cut
+
+        contract, findings, since = run.contract, None, None
+        if previous := self.store.last_answered_review(run.id):
+            findings = [self._redacted(finding) for finding in previous.findings]
+            since = diff(previous.tree)
+        return review.review_prompt(
+            title=clean(run.task.title),
+            prompt=clean(run.task.prompt),
+            protected=[clean(path) for path in (".harness/**", *contract.protected)],
+            checks=[
+                (clean(check.name), clean(" ".join(check.command))) for check in contract.checks
+            ],
+            files=[clean(name) for name in run.workspace.changed_files(run.checked.tree)],
+            diff=diff(run.task.base_commit),
+            summary=clean(run.checked.summary),
+            findings=findings,
+            since=since,
+        )
+
+    def _redacted(self, finding: dict[str, Any]) -> dict[str, Any]:
+        return finding | {
+            name: redact(finding[name], self.secrets)
+            for name in ("file", "text") if finding[name] is not None
+        }
+
+    def _plan_limit(self, run: _Run) -> _End:
+        """Say how a run ends at the plan limit: parked, or for a human after too many."""
+        rounds = 1
+        for event in reversed(self.store.events(run.task.id)):
+            if event.from_state == State.WAITING_HUMAN or (
+                event.to_state == State.READY and event.from_state in _RUNNING_STATES
+            ):
+                break
+            # A wait because of a reading has no run and does not count.
+            rounds += event.to_state == State.WAITING_QUOTA and event.run_id is not None
+        if rounds < run.project.quota.plan_limit_rounds:
+            return _End(State.WAITING_QUOTA, "the plan limit was reached")
+        return _End(
+            State.WAITING_HUMAN, f"the plan limit ended {rounds} runs in a row",
+            interrupted=True,
+        )
+
     # The end of a run.
 
     def _outcome(self, run: _Run, steps: Callable[[_Run], None]) -> _End:
@@ -340,6 +573,8 @@ class Engine:
         try:
             steps(run)
         except _End as end:
+            if end.state == State.REJECTED and run.state in _JUDGED_STATES:
+                return _End(State.WAITING_HUMAN, end.reason)
             return end
         except (ContractError, UnsuitableBase, BranchTaken) as error:
             return _End(State.REJECTED, str(error))
@@ -368,33 +603,54 @@ class Engine:
                     )
                     if end.state != State.ACCEPTED and (ref := workspace.salvage()):
                         reason += f"; the work is saved at {ref}"
-                    logs = self.data / "runs" / run.id / "logs"
-                    _remove_copy(logs)  # an earlier, killed run of this step may have left one
-                    report = workspace.copy_logs(_LOG_PARTS, logs, self.secrets)
-                    self._record(run, "logs", asdict(report))
+                    self._save_logs(run, workspace)
                 workspace.mark_saved()
             except (WorkspaceError, OSError) as error:
                 saved = False
                 reason += f"; the clone is kept at {workspace.clone} ({error})"
         if end.state == State.ACCEPTED and self.store.cancel_requested(run.task.id):
             reason += "; the cancel request came too late and was ignored"
-        self._move(run, end.state, reason)
+        self._move(run, end.state, reason, interrupted=end.interrupted)
         if saved:
-            try:
-                workspace.remove()
-            except WorkspaceError as error:
-                self._record(run, "cleanup.failed", str(error))
-                self.report(f"{run.task.id}: not removed, will be tried again: {error}")
+            self._remove(run, workspace)
+
+    def _save_logs(self, run: _Run, workspace: Workspace) -> None:
+        logs = self.data / "runs" / run.id / "logs"
+        _remove_copy(logs)  # an earlier, killed run of this step may have left one
+        report = workspace.copy_logs(_LOG_PARTS, logs, self.secrets)
+        self._record(run, "logs", asdict(report))
+
+    def _remove(self, run: _Run, workspace: Workspace) -> None:
+        try:
+            workspace.remove()
+        except WorkspaceError as error:
+            self._record(run, "cleanup.failed", str(error))
+            self.report(f"{run.task.id}: not removed, will be tried again: {error}")
 
     # Recovery.
 
-    def _resume(self, task: Task, run_id: str, turns: int) -> None:
+    def _recover_review(self, task: Task, run: Run) -> None:
+        """End a review that has no end: its reviewer is gone with the harness."""
+        with self._recorder(run.id) as recorder:
+            judge = _Run(
+                task, run.id, State.REVIEWING, recorder, Role.REVIEWER, run.model,
+                turns=run.turns,
+            )
+            with self._stopping_on_failure(judge):
+                self._record(judge, "recovery", {"state": task.state})
+                self._close_review(
+                    judge, Verdict.INTERRUPTED, "the harness stopped during the review"
+                )
+
+    def _resume(self, task: Task, stored: Run) -> None:
         """Bring a run that has no end to one, according to the state it was left in."""
-        with self._recorder(run_id) as recorder:
-            run = _Run(task, run_id, task.state, recorder, turns=turns)
+        with self._recorder(stored.id) as recorder:
+            run = _Run(
+                task, stored.id, task.state, recorder, model=stored.model, turns=stored.turns
+            )
             with self._stopping_on_failure(run):
                 self._record(run, "recovery", {"state": task.state})
-                self.stop_containers(run_id)
+                self.stop_containers(run.id)
                 self._end(run, self._outcome(run, self._recovery_steps))
 
     def _recovery_steps(self, run: _Run) -> None:
@@ -408,7 +664,7 @@ class Engine:
             return
         self._stop_if_cancelled(run)
         interrupted = _End(State.READY, f"the harness stopped while {run.state}")
-        if run.state != State.CHECKING:
+        if run.state not in (State.CHECKING, State.REVIEWING):
             raise interrupted
         run.workspace = Workspace.reopen(self.repo, self.data, run.id, task.base_commit)
         run.contract = load_contract(run.workspace.judge, task.base_commit, task.contract)
@@ -419,10 +675,20 @@ class Engine:
             or gate.verify(run.checked, run.workspace, run.contract)
         ):
             raise interrupted
-        results = self._run_checks(run)
-        self._stop_if_cancelled(run)
-        if any(result.status != CheckStatus.PASSED for result in results):
-            raise interrupted
+        try:
+            run.project = load_project(run.workspace.judge, task.base_commit)
+        except ProjectError as error:
+            raise interrupted from error
+        if run.state == State.CHECKING:
+            results = self._run_checks(run)
+            self._stop_if_cancelled(run)
+            if any(result.status != CheckStatus.PASSED for result in results):
+                raise interrupted
+        if self._judge(run).answer != "approve":
+            raise _End(
+                State.READY,
+                "the reviewer asks for changes, and the coder's session is gone",
+            )
         self._commit(run)
 
     def _sweep(self, task: Task, run_id: str) -> list[str]:
@@ -499,38 +765,21 @@ class Engine:
         return run.limits.tokens - self.store.usage_totals(run.id).total
 
     def _turn(self, run: _Run, text: str) -> None:
-        """Prompt the worker once. Returns only if it finished and claims to be done."""
+        """Prompt the coder once. Returns only if it finished and claims to be done."""
         self._stop_if_cancelled(run)
         if spent := self._spent_limit(run):
             raise _End(State.REJECTED, spent)
-        self._record(run, "prompt", {"text": text})
-        run.prompts += 1
-        self._count(run, Usage(), complete=False)  # state before step
-        run.prompting = True
         try:
-            result = run.session.prompt(
-                text,
-                seconds=run.deadline - self.clock(),
-                turns=run.limits.turns - run.turns,
-                tokens=self._tokens_left(run),
-            )
+            result = self._prompt(run, text)
         except WorkerError as error:
-            self._raise_fatal(run)
             state = State.REJECTED if run.answered else State.READY
             raise _End(state, f"the worker failed: {error}") from error
-        finally:
-            run.prompting = False
-        self._raise_fatal(run)
-        cut_off = result.stop_reason in (StopReason.DIED, StopReason.PROTOCOL_ERROR)
-        self._count(run, result.usage, cost=result.cost, complete=not cut_off)
-        run.turns = min(run.turns + result.turns, run.limits.turns)
-        self._record(run, "turn", asdict(result))
         self._stop_if_cancelled(run)
         stop = result.stop_reason
         if stop == StopReason.CANCELLED:
             raise _End(State.CANCELLED, "cancelled")
         if stop == StopReason.PLAN_LIMIT:
-            raise _End(State.WAITING_QUOTA, "the plan limit was reached")
+            raise self._plan_limit(run)
         if stop in _LIMIT_REASONS:
             raise _End(State.REJECTED, _LIMIT_REASONS[stop])
         if stop == StopReason.DIED and not run.answered:
@@ -542,6 +791,31 @@ class Engine:
         if receipt is not None and receipt.outcome == "blocked":
             raise _End(State.REJECTED, f"the worker is blocked: {receipt.summary}")
 
+    def _prompt(self, run: _Run, text: str) -> TurnResult:
+        """Prompt the run's session within its limits, and record and count the turn."""
+        self._record(run, "prompt", {"text": text})
+        run.prompts += 1
+        self._count(run, Usage(), complete=False)  # state before step
+        run.prompting = True
+        try:
+            result = run.session.prompt(
+                text,
+                seconds=run.deadline - self.clock(),
+                turns=run.limits.turns - run.turns,
+                tokens=self._tokens_left(run),
+            )
+        except WorkerError:
+            self._raise_fatal(run)
+            raise
+        finally:
+            run.prompting = False
+        self._raise_fatal(run)
+        cut_off = result.stop_reason in (StopReason.DIED, StopReason.PROTOCOL_ERROR)
+        self._count(run, result.usage, cost=result.cost, complete=not cut_off)
+        run.turns = min(run.turns + result.turns, run.limits.turns)
+        self._record(run, "turn", asdict(result))
+        return result
+
     def _count(
         self, run: _Run, usage: Usage, *, cost: float | None = None, complete: bool
     ) -> None:
@@ -549,7 +823,7 @@ class Engine:
         self.store.add_usage(
             run.id, turn=run.prompts, input_tokens=usage.input, output_tokens=usage.output,
             cache_read=usage.cache_read, cache_write=usage.cache_write,
-            model=run.project.models.coder, cost=cost, complete=complete,
+            model=run.model, cost=cost, complete=complete,
         )
 
     def _handlers(self, run: _Run) -> Handlers:
@@ -573,15 +847,12 @@ class Engine:
         def submit(arguments: Any) -> dict:
             run.answered |= run.prompting
             self._record(run, "submit.arguments", arguments)
-            result = gate.submit(arguments, run.workspace, run.contract)
-            if isinstance(result, gate.Accepted):
-                fields = asdict(result)
-                fields["summary"] = redact(result.summary, self.secrets)
-                fields["files"] = [redact(name, self.secrets) for name in result.files]
-                self.store.add_receipt(run.id, **fields)
-                answer = {"accepted": True}
-            else:
+            take = self._take_work if run.role == Role.CODER else self._take_review
+            result = take(run, arguments)
+            if isinstance(result, gate.Refused):
                 answer = {"accepted": False, "violations": result.violations}
+            else:
+                answer = {"accepted": True}
             self._record(run, "submit.answer", answer)
             return answer
 
@@ -599,10 +870,31 @@ class Engine:
             ),
         )
 
+    def _take_work(self, run: _Run, arguments: Any) -> gate.Accepted | gate.Refused:
+        """Judge a coder's submission and store its receipt."""
+        result = gate.submit(arguments, run.workspace, run.contract)
+        if isinstance(result, gate.Accepted):
+            fields = asdict(result)
+            fields["summary"] = redact(result.summary, self.secrets)
+            fields["files"] = [redact(name, self.secrets) for name in result.files]
+            self.store.add_receipt(run.id, **fields)
+        return result
+
+    def _take_review(self, run: _Run, arguments: Any) -> review.Answer | gate.Refused:
+        """Judge a reviewer's submission and store it."""
+        result = review.submit(arguments)
+        if isinstance(result, review.Answer):
+            findings = [self._redacted(finding) for finding in result.findings]
+            self.store.add_review(
+                run.id, tree=run.checked.tree, answer=result.answer, findings=findings
+            )
+        return result
+
     # Small things.
 
     def _run_checks(self, run: _Run) -> list[CheckResult]:
-        number = 1 + self.store.run(run.id).check_repairs
+        stored = self.store.run(run.id)
+        number = 1 + stored.check_repairs + stored.review_repairs
         results = run_checks(
             self.check_runner(run.id), run.workspace, run.checked.tree, run.contract,
             self.data / "runs" / run.id / f"checks-{number}",
@@ -611,14 +903,20 @@ class Engine:
             self._record(run, "check", asdict(result) | {"output_path": str(result.output_path)})
         return results
 
-    def _move(self, run: _Run, to_state: State, reason: str) -> None:
+    def _move(
+        self, run: _Run, to_state: State, reason: str, *, interrupted: bool = False
+    ) -> None:
         """Change the state of the run's task. The transcript is on disk before."""
         reason = redact(reason, self.secrets)
         self._record(run, "state", {"from": run.state, "to": to_state, "reason": reason})
         run.recorder.sync()
-        repairs = run.project.repairs.checks if run.project else 0
+        repairs = 0
+        if run.project:  # the allowance of what is repaired now
+            allowed = run.project.repairs
+            repairs = allowed.review if run.state == State.REVIEWING else allowed.checks
         self.store.transition(
-            run.task.id, run.state, to_state, reason, turns=run.turns, repairs=repairs
+            run.task.id, run.state, to_state, reason, turns=run.turns, repairs=repairs,
+            interrupted=interrupted,
         )
         run.state = to_state
         self.report(f"{run.task.id}: {to_state} ({reason})")

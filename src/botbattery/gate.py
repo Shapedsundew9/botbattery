@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from botbattery.checks import CheckResult, CheckStatus
 from botbattery.contract import Contract, protected_changes
 from botbattery.permissions import SUBMIT_NAME
+from botbattery.store import Role
 from botbattery.workspace import Workspace, WorkspaceError, is_settings_path
 
 MAX_SUMMARY = 4000
@@ -66,8 +67,12 @@ class HasTree(Protocol):
     def tree(self) -> str: ...
 
 
-def submit_schema() -> dict[str, Any]:
-    """Return name, description and JSON schema of the submit tool."""
+def submit_schema(role: Role = Role.CODER) -> dict[str, Any]:
+    """Return name, description and JSON schema of the submit tool of ``role``."""
+    if role == Role.REVIEWER:
+        from botbattery import review  # imported here: `review` imports this module
+
+        return review.submit_schema()
     return {
         "name": SUBMIT_NAME,
         "description": (

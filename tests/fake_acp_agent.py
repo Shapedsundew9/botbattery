@@ -113,6 +113,8 @@ def run_step(step):
         if '"accepted": false' in answer["content"][0]["text"]:
             for other in step.get("if_refused", []):
                 run_step(other)
+    elif "tools" in step:  # the tools as the server describes them
+        notes.append(mcp("tools/list", {})["tools"])
     elif "request" in step:
         notes.append(ask(step["request"], step.get("params", {})))
     elif "text" in step:

@@ -44,6 +44,7 @@ class LoadTests(unittest.TestCase):
         self.assertEqual((project.repairs.checks, project.repairs.review), (1, 1))
         quota = project.quota
         self.assertEqual((quota.five_hour, quota.week, quota.interval_seconds), (20, 10, 600))
+        self.assertEqual(quota.plan_limit_rounds, 3)
         self.assertEqual(project.approval, "phase")
         self.assertIsNone(project.accept_token_risk)
         self.assertEqual(project.tests, ["tests/**"])
@@ -74,6 +75,7 @@ class LoadTests(unittest.TestCase):
             "quota.five_hour": MODELS + "[quota]\nfive_hour = 100\n",
             "quota.week": MODELS + "[quota]\nweek = nan\n",
             "quota.interval_seconds": MODELS + "[quota]\ninterval_seconds = 59\n",
+            "quota.plan_limit_rounds": MODELS + "[quota]\nplan_limit_rounds = 0\n",
         }
         for key, content in cases.items():
             with self.subTest(key):
@@ -84,6 +86,7 @@ class LoadTests(unittest.TestCase):
         for content in (MODELS + "[quota]\nfive_hour = -1\n",
                         MODELS + "[quota]\ninterval_seconds = 86401\n",
                         MODELS + "[quota]\ninterval_seconds = 60.5\n",
+                        MODELS + "[quota]\nplan_limit_rounds = 101\n",
                         '[models]\ncoder = "a\\nb"\nreviewer = "r"\n', "= broken"):
             with self.subTest(content), self.assertRaisesRegex(ProjectError, "project.toml"):
                 self.load(content)
@@ -132,7 +135,7 @@ class EngineSettingsTests(engine_tests.Case):
         self.run_task()
         (run,) = self.runs()
         self.assertEqual((self.worker.sessions[0].spec.model, run.model), ("m", "m"))
-        rows = self.store._rows("SELECT model FROM usage")
+        rows = self.store._rows("SELECT model FROM usage WHERE run_id = ?", run.id)
         self.assertEqual([row[0] for row in rows], ["m"])
 
     def test_a_worker_may_not_change_the_project_file_and_the_task_keeps_its_base(self):
@@ -147,7 +150,7 @@ class EngineSettingsTests(engine_tests.Case):
             engine_tests.PROJECT + "[repairs]\nchecks = 5\n"
         )
         git(self.repo, *engine_tests.IDENTITY, "commit", "--quiet", "-am", "later")
-        self.assert_rejected(self.run_task(turn), ".harness/project.toml")
+        self.assert_refused(self.run_task(turn), ".harness/project.toml")
         self.assertEqual(self.runs()[0].check_repairs, 1)  # the base allows one
 
 

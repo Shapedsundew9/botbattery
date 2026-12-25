@@ -44,10 +44,12 @@ PATHS = {
     State.PREPARING: [State.PREPARING],
     State.WORKING: [State.PREPARING, State.WORKING],
     State.CHECKING: [State.PREPARING, State.WORKING, State.CHECKING],
+    State.REVIEWING: [State.PREPARING, State.WORKING, State.CHECKING, State.REVIEWING],
     State.COMMITTING: [
         State.PREPARING,
         State.WORKING,
         State.CHECKING,
+        State.REVIEWING,
         State.COMMITTING,
     ],
     State.WAITING_HUMAN: [State.WAITING_HUMAN],
@@ -61,8 +63,9 @@ PATHS[State.ACCEPTED] = [*PATHS[State.COMMITTING], State.ACCEPTED]
 ALLOWED = {
     "ready": "preparing cancelled waiting_human waiting_quota",
     "preparing": "working ready rejected cancelled",
-    "working": "checking ready rejected cancelled waiting_quota",
-    "checking": "committing working ready rejected cancelled",
+    "working": "checking ready cancelled waiting_quota waiting_human",
+    "checking": "reviewing working ready rejected cancelled waiting_human",
+    "reviewing": "committing working ready rejected cancelled waiting_human waiting_quota",
     "committing": "accepted rejected",
     "waiting_human": "ready cancelled",
     "waiting_quota": "ready cancelled",
@@ -153,7 +156,7 @@ class TransitionTests(StoreTestCase):
         store = self.store_with_task(State.WORKING)
         before = snapshot(store)
         with self.assertRaises(WrongState):
-            store.transition("a", State.CHECKING, State.COMMITTING, "why")
+            store.transition("a", State.CHECKING, State.REVIEWING, "why")
         self.assertEqual(snapshot(store), before)
 
     def test_unknown_task(self):
@@ -454,7 +457,7 @@ class FailureTests(StoreTestCase):
 
         def newer() -> None:
             Store.open(self.path).close()
-            database("PRAGMA user_version = 3")
+            database("PRAGMA user_version = 4")
 
         def older() -> None:
             Store.open(self.path).close()
@@ -610,12 +613,14 @@ class UpgradeTests(StoreTestCase):
         self.assert_upgraded()
 
     def test_a_failing_statement_leaves_the_old_version(self):
-        (step,) = store_module._STEPS
-        broken = (step[:3] + ("SELECT * FROM missing",) + step[3:],)
-        with mock.patch.object(store_module, "_STEPS", broken):
-            with self.assertRaises(StoreError):
-                Store.open(self.path)
-        self.assert_old(self.path)
+        for number, step in enumerate(store_module._STEPS):
+            with self.subTest(step=number):
+                broken = list(store_module._STEPS)
+                broken[number] = step[:3] + ("SELECT * FROM missing",) + step[3:]
+                with mock.patch.object(store_module, "_STEPS", tuple(broken)):
+                    with self.assertRaises(StoreError):
+                        Store.open(self.path)
+                self.assert_old(self.path)
         self.assert_upgraded()
 
     def test_a_kill_at_any_moment_leaves_a_whole_database(self):
@@ -644,11 +649,224 @@ class UpgradeTests(StoreTestCase):
                     [sys.executable, "-c", code, str(self.path), text or ""], timeout=30
                 )
                 self.assertEqual(done.returncode, -signal.SIGKILL)
-                self.assertEqual(schema(self.path)[2], (2,) if name == "after" else (1,))
+                self.assertEqual(schema(self.path)[2], (3,) if name == "after" else (1,))
                 if name != "after":
                     self.assertEqual(contents(self.path), self.old)
                 self.assert_old(self.backup)
                 self.assert_upgraded()
+
+
+def make_version_2(path: Path) -> None:
+    """A database of version 2: version 1 and the first step, written out."""
+    make_version_1(path)
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("""
+            ALTER TABLE runs ADD COLUMN role TEXT NOT NULL DEFAULT 'coder';
+            ALTER TABLE runs ADD COLUMN model TEXT;
+            UPDATE runs SET model = 'old-model';
+            ALTER TABLE runs RENAME COLUMN repair_used TO check_repairs;
+            ALTER TABLE usage ADD COLUMN cost REAL;
+            ALTER TABLE usage ADD COLUMN complete INTEGER NOT NULL DEFAULT 1;
+            CREATE UNIQUE INDEX one_row_per_turn ON usage (run_id, turn);
+            PRAGMA user_version = 2;
+        """)
+
+
+class SecondUpgradeTests(StoreTestCase):
+    def test_version_2_keeps_every_value_and_gets_the_schema_of_a_new_file(self):
+        make_version_2(self.path)
+        old = contents(self.path)
+        store = self.open_store()
+        (run,) = store.runs("a")
+        self.assertEqual(
+            (run.verdict, run.check_repairs, run.turns, run.role, run.model,
+             run.review_repairs, run.judged_run),
+            (Verdict.ACCEPTED, 1, 7, Role.CODER, "old-model", 0, None),
+        )
+        store.close()
+        new = contents(self.path)
+        self.assertEqual(new.pop("runs"), [(*row, 0, None) for row in old.pop("runs")])
+        self.assertEqual(new, old)
+        self.assertEqual(schema(self.folder / "state.db.v2.bak")[2], (2,))
+        Store.open(self.folder / "new.db").close()
+        self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+class ReviewStoreTests(StoreTestCase):
+    def reviewing(self):
+        """Return a store whose task is in review, and the coder's run."""
+        store = self.store_with_task(State.REVIEWING)
+        return store, store.runs("a")[0].id
+
+    def add(self, store, run_id, answer="approve", tree="t"):
+        store.add_review(run_id, tree=tree, answer=answer, findings=[{"text": answer}])
+
+    def everything(self, store, run_id):
+        return snapshot(store), store.latest_review(run_id)
+
+    def test_a_review_is_a_run_of_its_own_beside_the_coders(self):
+        store, coder = self.reviewing()
+        events = store.events("a")
+        run_id = store.start_review(coder, model="r")
+        run = store.run(run_id)
+        self.assertEqual(
+            (run.role, run.model, run.judged_run, run.ended_at),
+            (Role.REVIEWER, "r", coder, None),
+        )
+        self.assertIsNone(store.run(coder).ended_at)
+        self.assertEqual(store.events("a"), events)
+        self.assertIsNone(store.latest_review(run_id))
+        self.add(store, run_id, "changes")
+        self.add(store, run_id)
+        latest = store.latest_review(run_id)
+        self.assertEqual(
+            (latest.run_id, latest.tree, latest.answer, latest.findings),
+            (run_id, "t", "approve", [{"text": "approve"}]),
+        )
+        store.end_review(run_id, Verdict.ACCEPTED, "ok", turns=4)
+        run = store.run(run_id)
+        self.assertEqual((run.verdict, run.reason, run.turns), (Verdict.ACCEPTED, "ok", 4))
+        self.assertEqual(store.task("a").state, State.REVIEWING)
+
+    def test_transition_acts_on_the_coders_run_only(self):
+        store, coder = self.reviewing()
+        run_id = store.start_review(coder, model="r")
+        store.transition("a", State.REVIEWING, State.WORKING, "repair", turns=3)
+        self.assertEqual((store.run(coder).turns, store.run(run_id).turns), (3, 0))
+        self.assertEqual(
+            (store.run(coder).review_repairs, store.run(coder).check_repairs), (1, 0)
+        )
+        self.assertIsNone(store.run(run_id).ended_at)
+
+    def test_each_cause_has_its_own_repairs(self):
+        store, coder = self.reviewing()
+        store.transition("a", State.REVIEWING, State.WORKING, "r", repairs=1)
+        store.transition("a", State.WORKING, State.CHECKING, "again")
+        store.transition("a", State.CHECKING, State.WORKING, "r", repairs=1)
+        store.transition("a", State.WORKING, State.CHECKING, "again")
+        store.transition("a", State.CHECKING, State.REVIEWING, "again")
+        with self.assertRaises(BadTransition):
+            store.transition("a", State.REVIEWING, State.WORKING, "r", repairs=1)
+
+    def test_what_ends_the_coders_run_ends_the_open_review(self):
+        cases = {
+            State.READY: Verdict.INTERRUPTED,
+            State.CANCELLED: Verdict.CANCELLED,
+            State.REJECTED: Verdict.INTERRUPTED,
+            State.WAITING_QUOTA: Verdict.INTERRUPTED,
+            State.WAITING_HUMAN: Verdict.INTERRUPTED,
+        }
+        store = self.open_store()
+        for target, expected in cases.items():
+            with self.subTest(target):
+                store.add_task(target, **TASK)
+                advance(store, target, State.REVIEWING)
+                coder = store.runs(target)[0].id
+                run_id = store.start_review(coder, model="r")
+                store.transition(target, State.REVIEWING, target, "why")
+                run = store.run(run_id)
+                self.assertEqual((run.verdict, run.reason), (expected, "why"))
+                self.assertIsNotNone(store.run(coder).ended_at)
+
+    def test_the_review_can_end_before_its_coder(self):
+        store, coder = self.reviewing()
+        run_id = store.start_review(coder, model="r")
+        store.end_review(run_id, Verdict.REJECTED, "limit")
+        store.transition("a", State.REVIEWING, State.WAITING_HUMAN, "why")
+        self.assertEqual(store.run(run_id).reason, "limit")
+        self.assertEqual(store.run(coder).verdict, Verdict.REJECTED)
+
+    def test_a_wait_for_a_human_can_be_called_interrupted(self):
+        store, coder = self.reviewing()
+        store.transition("a", State.REVIEWING, State.WAITING_HUMAN, "why", interrupted=True)
+        self.assertEqual(store.run(coder).verdict, Verdict.INTERRUPTED)
+
+    def test_end_run_refused_work_waits_for_a_human(self):
+        store = self.open_store()
+        for state, expected in [
+            (State.PREPARING, State.REJECTED), (State.WORKING, State.WAITING_HUMAN),
+            (State.CHECKING, State.WAITING_HUMAN), (State.REVIEWING, State.WAITING_HUMAN),
+            (State.COMMITTING, State.REJECTED),
+        ]:
+            with self.subTest(state):
+                store.add_task(state, **TASK)
+                advance(store, state, state)
+                run_id = store.runs(state)[0].id
+                store.end_run(run_id, Verdict.REJECTED, "bad")
+                self.assertEqual(store.task(state).state, expected)
+                self.assertEqual(store.run(run_id).verdict, Verdict.REJECTED)
+
+    def test_a_second_open_review_or_coders_run_is_refused(self):
+        store, coder = self.reviewing()
+        store.start_review(coder, model="r")
+        before = snapshot(store)
+        with self.assertRaises(WrongState):
+            store.start_review(coder, model="r")
+        self.assertEqual(snapshot(store), before)
+        other = sqlite3.connect(self.path)
+        self.addCleanup(other.close)
+        for role in ("coder", "reviewer"):
+            with self.subTest(role), self.assertRaisesRegex(sqlite3.IntegrityError, "UNIQUE"):
+                other.execute(
+                    "INSERT INTO runs (id, task_id, started_at, role)"
+                    " VALUES ('r2', 'a', 'now', ?)", (role,)
+                )
+
+    def test_reviews_cannot_be_changed_or_deleted(self):
+        store, coder = self.reviewing()
+        self.add(store, store.start_review(coder, model="r"))
+        other = sqlite3.connect(self.path)
+        self.addCleanup(other.close)
+        for statement in ("UPDATE reviews SET tree = 'x'", "DELETE FROM reviews"):
+            with self.subTest(statement):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "reviews are never"):
+                    other.execute(statement)
+
+    def test_calls_in_a_wrong_state_change_nothing(self):
+        store = self.store_with_task(State.CHECKING)
+        coder = store.runs("a")[0].id
+        with self.assertRaises(WrongState):
+            store.start_review(coder, model="r")  # not reviewing yet
+        store.transition("a", State.CHECKING, State.REVIEWING, "r")
+        ended = store.start_review(coder, model="r")
+        store.end_review(ended, Verdict.INTERRUPTED, "gone")
+        before = self.everything(store, ended)
+        calls = {
+            "a review of a review": lambda: store.start_review(ended, model="r"),
+            "add to an ended review": lambda: self.add(store, ended),
+            "add to a coder": lambda: self.add(store, coder),
+            "add to no run": lambda: self.add(store, "run-none"),
+            "end twice": lambda: store.end_review(ended, Verdict.ACCEPTED, "x"),
+            "end a coder": lambda: store.end_review(coder, Verdict.ACCEPTED, "x"),
+            "end_run of a review": lambda: store.end_run(ended, Verdict.ACCEPTED, "x"),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                with self.assertRaises(WrongState):
+                    call()
+                self.assertEqual(self.everything(store, ended), before)
+        store.transition("a", State.REVIEWING, State.READY, "over")
+        with self.assertRaises(WrongState):
+            store.start_review(coder, model="r")
+
+    def test_the_last_answered_review_of_a_run(self):
+        store, coder = self.reviewing()
+        self.assertIsNone(store.last_answered_review(coder))
+
+        def review(verdict, *answers):
+            run_id = store.start_review(coder, model="r")
+            for answer in answers:
+                self.add(store, run_id, answer, tree=run_id)
+            store.end_review(run_id, verdict, "r")
+            return run_id
+
+        first = review(Verdict.ACCEPTED, "changes")
+        review(Verdict.ACCEPTED, "changes", "approve")  # its newest counts
+        review(Verdict.INTERRUPTED, "changes")
+        open_run = store.start_review(coder, model="r")
+        self.add(store, open_run, "changes")
+        self.assertEqual(store.last_answered_review(coder).run_id, first)
+        self.assertIsNone(store.last_answered_review("run-none"))
 
 
 class ProcessTests(StoreTestCase):
@@ -732,7 +950,8 @@ class ProcessTests(StoreTestCase):
             "run = store.start_run('a')",
             "store.transition('a', State.PREPARING, State.WORKING, 'r')",
             "store.transition('a', State.WORKING, State.CHECKING, 'r')",
-            "store.transition('a', State.CHECKING, State.COMMITTING, 'r')",
+            "store.transition('a', State.CHECKING, State.REVIEWING, 'r')",
+            "store.transition('a', State.REVIEWING, State.COMMITTING, 'r')",
             "store.set_commit_plan(run, {'tree': 't'})",
             "store.end_run(run, Verdict.ACCEPTED, 'r')",
         ]

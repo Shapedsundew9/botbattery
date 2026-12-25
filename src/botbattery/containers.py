@@ -23,8 +23,6 @@ _TOKEN_NAME = "CLAUDE_CODE_OAUTH_TOKEN"  # in the worker's
 _DOCKER_TIMEOUT = 60.0  # seconds for one short Docker command
 _REMOVE_TRIES = 10
 _CONFIG_FOLDER = "botbattery-claude"  # below the clone's `.git`
-# Seconds a container may live beyond the worker's time, for the checks between turns.
-_LIFETIME_MARGIN = 3600
 _VOLUME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}")
 _ESCAPES = re.compile(
@@ -263,7 +261,7 @@ class ContainerWorker:
         try:
             command = worker_command(
                 spec.run_id, spec.clone, self.image, self.agent_command,
-                seconds=spec.limits.minutes * 60 + _LIFETIME_MARGIN, volume=self.volume,
+                seconds=spec.limits.minutes * 60 + spec.idle_seconds, volume=self.volume,
                 with_token=token is not None, mountinfo=self.mountinfo, docker=self.docker,
             )
             # `docker run` would try to pull a missing image from a public registry.
