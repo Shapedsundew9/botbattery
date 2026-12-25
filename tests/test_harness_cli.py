@@ -299,6 +299,39 @@ class CancelTests(CliCase):
         self.assertEqual(self.command("cancel", "other")[0], 2)
 
 
+class VersionTests(unittest.TestCase):
+    def run_version(self, *argv, version=None, error=None):
+        patch = mock.patch(
+            "importlib.metadata.version", return_value=version, side_effect=error,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with patch as lookup, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(list(argv), config_path=mock.sentinel.absent)
+        return code, out.getvalue(), err.getvalue(), lookup
+
+    def test_prints_the_installed_version_and_exits_0(self):
+        code, out, err, lookup = self.run_version("--version", version="1.2.3")
+        self.assertEqual((code, out, err), (0, "botbattery 1.2.3\n", ""))
+        lookup.assert_called_once_with("Python-Base")
+
+    def test_without_an_installed_package_it_says_so_and_exits_2(self):
+        from importlib.metadata import PackageNotFoundError
+
+        code, out, err, _ = self.run_version(
+            "--version", error=PackageNotFoundError("Python-Base"),
+        )
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err.count("\n"), 1)
+        self.assertIn("Python-Base", err)
+        self.assertIn("not installed", err)
+
+    def test_the_version_is_not_looked_up_for_other_commands(self):
+        with mock.patch("importlib.metadata.version") as lookup:
+            cli._parser()
+            self.assertEqual(main(["--help"], config_path=mock.sentinel.absent), 0)
+        lookup.assert_not_called()
+
+
 class ConfigTests(CliCase):
     def test_defaults_and_values(self):
         self.assertEqual(load_config(self.config), Config())
