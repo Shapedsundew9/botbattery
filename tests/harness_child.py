@@ -1,0 +1,163 @@
+"""The `botbattery` command as a real process, for the gate tests. It uses no Docker or model.
+
+Run as ``python harness_child.py PLAN.json <arguments of botbattery>``. It calls the
+command's `main` with these stand-ins:
+
+- the worker is ``fake_acp_agent.py`` as a local process behind the real `AcpSession`. The
+  fake agent does the steps it is given as its prompt, so the text of each prompt of the
+  harness is noted in a file and replaced by the next list of steps of the plan;
+- a check runs as a local process on the exported tree;
+- "stop the containers of a run" kills the processes that were started for that run.
+
+The plan has ``turns`` (a list of step lists, the last one repeats), ``prompts`` (the file
+for the prompts), ``hold`` and ``reached``. ``hold`` names a point at which this process
+touches ``reached`` and then waits to be killed; None runs without any such point.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from tools.harness.acp_worker import AcpSession, Timings
+from tools.harness.checks import CheckResult, CheckStatus
+from tools.harness.cli import main
+from tools.harness.containers import DockerError
+from tools.harness.workspace import Workspace
+
+MARK = "BOTBATTERY_GATE"  # in the environment of every process of one test
+RUN_MARK = "BOTBATTERY_GATE_RUN"  # in that of a worker or check, with its run ID
+HOLD_SECONDS = 60  # a held process that nobody kills ends by itself
+AGENT = Path(__file__).with_name("fake_acp_agent.py")
+
+
+def marked(mark: str, run_id: str | None = None) -> set[int]:
+    """Return the processes that have this test's mark, of one run if it is given."""
+    wanted = {f"{MARK}={mark}".encode()}
+    if run_id is not None:
+        wanted.add(f"{RUN_MARK}={run_id}".encode())
+    found = set()
+    for folder in Path("/proc").iterdir():
+        if folder.name.isdigit():
+            try:
+                environment = (folder / "environ").read_bytes()
+            except OSError:  # another user's, or gone
+                continue
+            if wanted <= set(environment.split(b"\0")):
+                found.add(int(folder.name))
+    return found
+
+
+def _environment(run_id: str) -> dict[str, str]:
+    return {"PATH": os.environ["PATH"], MARK: os.environ[MARK], RUN_MARK: run_id}
+
+
+class _Session:
+    def __init__(self, session: AcpSession, plan: dict) -> None:
+        self.session, self.plan, self.number = session, plan, 0
+
+    def prompt(self, text, **limits):
+        with open(self.plan["prompts"], "a") as out:
+            out.write(json.dumps(text) + "\n")
+        turns = self.plan["turns"]
+        steps = turns[min(self.number, len(turns) - 1)]
+        self.number += 1
+        return self.session.prompt(json.dumps(steps), **limits)
+
+    def close(self):
+        self.session.close()
+
+
+class _Worker:
+    def __init__(self, plan: dict) -> None:
+        self.plan = plan
+
+    def start(self, spec, handlers):
+        session = AcpSession(
+            [sys.executable, str(AGENT)], _environment(spec.run_id),
+            replace(spec, cwd=str(spec.clone)), handlers,
+            timings=Timings(start=30, cancel_grace=1, close_wait=1, cancel_poll=0.05),
+        )
+        return _Session(session, self.plan)
+
+
+class _Runner:
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+
+    def run(self, check, tree_tar, output_path):
+        with tempfile.TemporaryDirectory(prefix="gate-check-") as folder:
+            with tarfile.open(tree_tar) as tar:
+                tar.extractall(folder, filter="data")
+            with output_path.open("wb") as out:
+                done = subprocess.run(
+                    check.command, cwd=folder, env=_environment(self.run_id) | check.env,
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=out, check=False,
+                    timeout=check.timeout_seconds,
+                )
+        status = CheckStatus.PASSED if done.returncode == 0 else CheckStatus.FAILED
+        output = output_path.read_text(errors="replace")[-2000:]
+        summary = f"exit code {done.returncode}\n{output}"
+        return CheckResult(check.name, status, done.returncode, 0.0, summary, output_path)
+
+
+def _stop_processes(run_id: str) -> None:
+    deadline = time.monotonic() + 5
+    while found := marked(os.environ[MARK], run_id):
+        if time.monotonic() > deadline:
+            raise DockerError(f"processes of {run_id} do not end: {found}")
+        for pid in found:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.02)
+
+
+def _wait_to_be_killed(plan: dict) -> None:
+    Path(plan["reached"]).touch()
+    time.sleep(HOLD_SECONDS)
+    os._exit(99)  # nobody killed us: the test has failed, and nothing may go on
+
+
+def _add_hold(plan: dict) -> None:
+    """Wrap the one method of the workspace at which the plan wants this process held."""
+    hold = plan["hold"]
+    if hold is None:
+        return
+    name = {"preparing": "_make_clone", "before_commit": "commit",
+            "after_commit": "commit", "tree_in_checking": "_on_files"}[hold]
+    real = getattr(Workspace, name)
+    trees = []
+
+    def held(workspace, *args):
+        if hold == "before_commit":
+            _wait_to_be_killed(plan)
+        result = real(workspace, *args)
+        if hold in ("preparing", "after_commit"):
+            _wait_to_be_killed(plan)
+        if hold == "tree_in_checking" and args[1] == "add":
+            trees.append(args)
+            if len(trees) == 2:  # the first is the submission's, the second the check's
+                _wait_to_be_killed(plan)
+        return result
+
+    setattr(Workspace, name, held)
+
+
+if __name__ == "__main__":
+    PLAN = json.loads(Path(sys.argv[1]).read_text())
+    _add_hold(PLAN)
+    sys.exit(main(
+        sys.argv[2:],
+        build_worker=lambda config, data: _Worker(PLAN),
+        build_check_runner=lambda config, run_id: _Runner(run_id),
+        stop_containers=_stop_processes,
+        config_path=Path(sys.argv[1]).with_name("no-config.toml"),
+    ))

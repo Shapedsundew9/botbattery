@@ -18,6 +18,10 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
+# For the checks of this repository, which have no network: the versions of `.venv`.
+RUN pip install --no-cache-dir pydantic==2.14.4 pydantic_core==2.50.5 annotated-types==0.8.0 \
+    typing-inspection==0.4.5 typing_extensions==4.16.0
+
 COPY --from=packages /usr/local/bin/node /usr/local/bin/node
 COPY --from=packages /usr/local/lib/node_modules /usr/local/lib/node_modules
 

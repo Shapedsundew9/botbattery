@@ -1,0 +1,27 @@
+id = "version-option"
+title = "Add botbattery --version"
+contract = "coding"
+prompt = """
+Add the option `--version` to the `botbattery` command. `botbattery --version` prints one line,
+`botbattery <version>`, to standard output and exits with code 0. It needs no subcommand, no Git
+repository and no configuration file.
+
+Where things are:
+- The command is in `src/tools/harness/cli.py`: `_parser()` builds an argparse parser with a
+  required subcommand, and `main()` turns the parser's `SystemExit` into the exit code.
+- Its tests are in `tests/test_harness_cli.py` (unittest). Add your test there.
+- The version is that of the installed distribution, which `pyproject.toml` names `Python-Base`.
+  Read it with `importlib.metadata.version("Python-Base")`. Do not write the version number in
+  the code, and do not change `pyproject.toml`.
+
+Important: in this container the package is not installed, it runs from the source folder, so
+`importlib.metadata.version` raises `PackageNotFoundError` here. Therefore:
+- Look the version up only when `--version` is given, never while the parser is built. All other
+  commands must keep working without an installed package.
+- If the package is not installed, `--version` prints one line that says so to standard error
+  and exits with code 2.
+- In the tests, replace `importlib.metadata.version` with a mock. Test the printed version and
+  the case that the package is not installed.
+
+Run the tests with `PYTHONPATH=/work/src python3 -m unittest tests.test_harness_cli`.
+"""

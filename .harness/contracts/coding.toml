@@ -1,0 +1,54 @@
+# The contract of coding tasks in this repository. The harness reads it from the base commit.
+version = 1
+protected = [".harness/**", ".shared/**", ".devcontainer/**", ".github/**", ".claude/**"]
+
+[limits]
+minutes = 30
+turns = 60
+tokens = 5000000  # all four counts together, cache reads included
+
+# The whole suite, in the worker image and without network. The package is not installed
+# there: it is imported from `src`. Tests that need Docker skip themselves, as does the
+# test on a clone of this repository (an export has no Git history). Left out by name:
+# - test_spike_*: the image has neither `agent-client-protocol` nor `mcp`;
+# - test_hooks_from_configuration_do_not_run: needs hooks from Git's configuration,
+#   which the image's Git 2.39 does not have;
+# - test_every_push_fails: the image has no `ssh`, and its Git reports the push otherwise.
+# A pass is only as good as the diff that the user reads before merging: the tests are the
+# worker's to change, and code that runs as a test can forge any result.
+#
+# So that the tree cannot stand in for the standard library, `-P` keeps its root off
+# `sys.path`, its folders are appended at the end, and child processes of the tests find
+# `tools` through a .pth file (PYTHONPATH would come before the standard library).
+# So that an early exit is no pass, the file /tmp/all-tests-ran is written only at the end.
+[[checks]]
+name = "unit"
+command = ["sh", "-c", 'rm -f /tmp/all-tests-ran; python3 -P -c "$1" && test -e /tmp/all-tests-ran', "sh", """
+import os, site, sys, unittest
+from pathlib import Path
+
+LEFT_OUT = ("test_hooks_from_configuration_do_not_run", "test_every_push_fails")
+FEWEST_TESTS = 400
+
+packages = Path(site.getusersitepackages())
+packages.mkdir(parents=True, exist_ok=True)
+(packages / "tree.pth").write_text(os.getcwd() + "/src\\n")
+os.environ["PYTHONSAFEPATH"] = "1"
+sys.path += [os.getcwd() + "/src", os.getcwd()]
+
+def cases(suite):
+    for item in suite:
+        yield from cases(item) if isinstance(item, unittest.TestSuite) else [item]
+
+# By name and not by `discover`, which would put the tree's folder first on `sys.path`.
+names = sorted(f"tests.{path.stem}" for path in Path("tests").glob("test_*.py")
+               if not path.stem.startswith("test_spike_"))
+found = unittest.defaultTestLoader.loadTestsFromNames(names)
+suite = unittest.TestSuite(t for t in cases(found) if not t.id().endswith(LEFT_OUT))
+result = unittest.TextTestRunner().run(suite)
+if result.testsRun < FEWEST_TESTS:
+    print(f"only {result.testsRun} tests ran, at least {FEWEST_TESTS} are expected")
+elif result.wasSuccessful():
+    Path("/tmp/all-tests-ran").touch()
+"""]
+timeout_seconds = 900

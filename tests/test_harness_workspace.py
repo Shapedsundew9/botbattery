@@ -778,6 +778,29 @@ class RemoveTests(WorkspaceCase):
         self.assert_gone()
         again.remove()
 
+    def test_the_temporary_index_of_a_killed_tree_goes_with_the_run(self):
+        seen = []
+        real = Workspace._on_files
+
+        def spy(work, env, *args):
+            seen.append(Path(env["GIT_INDEX_FILE"]).parent)
+            return real(work, env, *args)
+
+        with mock.patch.object(Workspace, "_on_files", spy):
+            self.work.tree()
+        self.assertEqual({folder.parent for folder in seen}, {self.work.judge})
+        self.assertFalse(seen[0].exists())
+        # As a SIGKILL during `tree` leaves it: the folder, with an index and its lock.
+        left = self.work.judge / "botbattery-index-left"
+        left.mkdir()
+        (left / "index").write_bytes(b"cut")
+        (left / "index.lock").write_bytes(b"")
+        again = Workspace.reopen(self.repo, self.data, "run-1", self.head)
+        self.assertEqual(again.tree(), self.base)
+        again.mark_saved()
+        again.remove()
+        self.assert_gone()
+
     def test_hostile_contents(self):
         outside = self.root / "outside"
         outside.mkdir()

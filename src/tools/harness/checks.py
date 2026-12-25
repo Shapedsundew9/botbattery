@@ -86,7 +86,8 @@ def run_checks(
     """
     folder.mkdir(parents=True, exist_ok=True)
     results = []
-    with tempfile.TemporaryDirectory(dir=folder) as temp:
+    # In the judge, so that what a killed harness leaves goes with the run.
+    with tempfile.TemporaryDirectory(prefix="botbattery-tree-", dir=workspace.judge) as temp:
         tar = Path(temp) / "tree.tar"
         with tar.open("wb") as out:
             workspace.export(tree, out)

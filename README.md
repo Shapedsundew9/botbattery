@@ -11,6 +11,32 @@ This repository provides a minimal starting point with:
 - project metadata in `pyproject.toml`
 - a docs folder for project notes and guidance
 
+## Running a task with botbattery
+
+Build the worker and check image once, in the dev container:
+
+```bash
+docker build --label botbattery.run=1 --tag botbattery-worker - < docker/worker.Dockerfile
+```
+
+**Token risk:** the worker can read its own token and, with an open network, send it away.
+To accept that, set `accept_token_risk = "the worker can read its own token"` in
+`~/.config/botbattery/config.toml`. The token goes in `~/.config/botbattery/worker-token`,
+mode 0600, one `CLAUDE_CODE_OAUTH_TOKEN=...` line.
+
+The contract (`.harness/contracts/`) must be committed, as it is read from the base commit:
+
+```bash
+botbattery run .harness/tasks/version-option.toml  # run a task, or continue after a stop
+botbattery status                                  # show all tasks
+botbattery cancel version-option                   # cancel a task
+```
+
+Accepted work is one commit on the branch `botbattery/<task>`, refused work is under
+`refs/harness/rejected/<run>`, and transcripts and check logs are in `.botbattery/runs/`.
+Read the whole diff (`git log -p HEAD..botbattery/<task>`), tests included, before you merge
+with `git merge --no-ff botbattery/<task>`: the checks run tests the worker may have changed.
+
 ## Project Structure
 
 ```text

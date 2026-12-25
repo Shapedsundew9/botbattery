@@ -311,8 +311,11 @@ class Workspace:
 
     @contextlib.contextmanager
     def _index(self) -> Iterator[dict[str, str]]:
-        """Give the environment for a temporary index that holds the base."""
-        with tempfile.TemporaryDirectory(prefix="botbattery-index-") as temp:
+        """Give the environment for a temporary index that holds the base.
+
+        Its folder is in the judge, so that what a killed harness leaves goes with the run.
+        """
+        with tempfile.TemporaryDirectory(prefix="botbattery-index-", dir=self.judge) as temp:
             # An index made from the base has no flags and no file times to trust.
             env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
             self._on_files(env, "read-tree", self.base)
