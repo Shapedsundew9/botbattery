@@ -1,6 +1,8 @@
 """Everything the harness does with Git and with a worker's files.
 
-The user's repository only ever gets one branch and, for refused work, one ref. Each run has
+The user's repository only ever gets one branch and, for refused work, one ref. The one
+exception is a merge that the user approves: the checked-out branch, index and files then get
+a merge commit, which is the user's. Each run has
 two folders below the data folder: `clones/<run-id>/`, which the worker writes and which is
 hostile afterwards, and `judges/<run-id>/`, a bare Git folder that only the harness writes.
 Once the worker has started, no Git command uses the clone's `.git`: the clone only gives files.
@@ -70,6 +72,15 @@ class WorkspaceError(Exception):
     """A Git or file operation of the workspace failed, or the workspace cannot be trusted."""
 
 
+class GitFailed(WorkspaceError):
+    """Git exited with something else than 0."""
+
+    def __init__(self, message: str, returncode: int, output: bytes) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.output = output
+
+
 class UnsuitableBase(WorkspaceError):
     """The base commit holds something the harness does not work with."""
 
@@ -93,7 +104,7 @@ def git(
 
     Inherited ``GIT_*`` variables and the worker's token are dropped, and the system and
     user configuration are not read. ``env`` adds variables, ``data`` is the input.
-    Raises WorkspaceError if Git fails or takes longer than ``GIT_TIMEOUT``.
+    Raises GitFailed if Git fails, WorkspaceError if it takes longer than ``GIT_TIMEOUT``.
     """
     clean = {
         name: value for name, value in os.environ.items()
@@ -119,7 +130,8 @@ def git(
         raise WorkspaceError(f"git {command} took over {GIT_TIMEOUT} s") from error
     if done.returncode:
         message = done.stderr.decode(errors="replace").strip()
-        raise WorkspaceError(f"git {command} failed: {message}")
+        failure = f"git {command} failed: {message}"
+        raise GitFailed(failure, done.returncode, done.stdout or b"")
     return done.stdout or b""
 
 
@@ -159,6 +171,55 @@ def create_branch(repo: Path, branch: str, commit: str) -> None:
         raise BranchTaken(f"{ref} exists already with other content")
     check_branch_free(repo, branch)
     _create_ref(repo, commit, ref, _disabled_hooks(repo))
+
+
+def current_branch(repo: Path) -> str | None:
+    """Return the name of the branch that `HEAD` is on, or None if it is on none."""
+    try:
+        ref = os.fsdecode(git(repo, "symbolic-ref", "--quiet", "HEAD")).removesuffix("\n")
+    except WorkspaceError:
+        return None
+    return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else None
+
+
+def merge_unfinished(repo: Path) -> bool:
+    """Say if `MERGE_HEAD` exists."""
+    path = os.fsdecode(git(repo, "rev-parse", "--git-path", "MERGE_HEAD")).removesuffix("\n")
+    return os.path.lexists(repo / path)
+
+
+def merge_commit(repo: Path, commit: str, message: str, identity: dict[str, str]) -> str:
+    """Merge ``commit`` into the checked-out branch and return the ID of the merge commit.
+
+    There is always a merge commit. No hook runs. ``identity`` holds the variables of the
+    author and committer. Raises WorkspaceError if `HEAD` is on no branch, a merge is not
+    finished or Git fails. A merge that fails is aborted.
+    """
+    branch = current_branch(repo)
+    if branch is None:
+        raise WorkspaceError("HEAD is on no branch")
+    env = _disabled_hooks(repo)
+    # Git would add these options to ours. A variable, as the branch name may hold `=`.
+    number = int(env["GIT_CONFIG_COUNT"])
+    env[f"GIT_CONFIG_KEY_{number}"] = f"branch.{branch}.mergeOptions"
+    env[f"GIT_CONFIG_VALUE_{number}"] = ""
+    env["GIT_CONFIG_COUNT"] = str(number + 1)
+    if merge_unfinished(repo):  # not ours: nothing may abort it
+        raise WorkspaceError("a merge is not finished: MERGE_HEAD exists")
+    # Each option is there so that the repository's configuration cannot change the merge.
+    try:
+        git(repo, *_QUIET_REPO, "-c", "merge.directoryRenames=conflict", "merge",
+            "--no-ff", "-s", "ort", "--commit", "--no-squash", "--no-autostash", "--no-edit",
+            "--no-gpg-sign", "--no-stat", "--no-log", "--no-verify-signatures",
+            "--cleanup=whitespace", "-m", message, commit, env=env | identity)
+    except BaseException as error:  # also Ctrl-C: nothing may be left half merged
+        if merge_unfinished(repo):
+            try:
+                git(repo, *_QUIET_REPO, "merge", "--abort", env=env | identity)
+            except WorkspaceError as abort:
+                raise WorkspaceError(f"{error}; and {abort}") from error
+        raise
+    return git(repo, "rev-parse", "--verify", "HEAD").decode().strip()
 
 
 def export_tree(git_dir: Path, tree: str, out: IO[bytes]) -> None:
