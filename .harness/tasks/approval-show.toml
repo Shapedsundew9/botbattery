@@ -1,0 +1,87 @@
+id = "approval-show"
+title = "Add botbattery show"
+contract = "coding"
+prompt = '''
+Add the command `botbattery show <phase>`. It prints what a finished phase would bring into the
+user's branch: its commits and its whole diff, with the changed tests first. The user reads it
+before merging, so nothing may be missing or hidden in it. It is the first of three packages.
+The next ones add `botbattery approve`, which prints the same text, asks and merges. Do not build
+any part of `approve`, and leave README.md alone: the last package describes both commands.
+
+A phase is stored by `botbattery phase`; you do not run one here. What exists (all in
+`src/botbattery/`, read only what you need):
+- `cli.py`: `_parser()`, `main()` and the handler `_status()`, which is a model for a command that
+  only reads. `main()` turns every exception into one line on standard error and exit code 2, with
+  the secrets of its list `secrets` removed. `_say` prints one line and folds its white space, so
+  it cannot print a diff.
+- `store.py`: `Store.open_readonly(path)` works while a harness runs. `store.phase(phase_id)` returns
+  a `Phase` (`id`, `title`, `state`, `base_commit`, `commit_id`, `branch`, `reason`) or raises
+  `UnknownPhase`. A finished phase has the state `PhaseState.ACCEPTED`, and only that one can be shown.
+- `config.py`: `data_folder(repo)` and `DATABASE` give the path of the database.
+- `project.py`: `load_project(repo, base).tests` are the patterns that say which paths are tests, and
+  `contract.py`: `matching(patterns, paths)` returns the paths that match. `_changed_tests` in
+  `report.py` uses both.
+- `workspace.py`: `git(folder, *args)` runs Git and returns bytes. Use it for every Git call.
+- `review.py`: `visible(text)` shows control and invisible characters as escapes, and keeps newlines
+  and tabs.
+- `recorder.py`: `redact(text, secrets)`.
+
+Write `src/botbattery/approve.py` with these three and what they need:
+- `class ApproveError(Exception)`: "A phase cannot be shown or approved as asked."
+- `finished_phase(store: Store, phase_id: str) -> Phase`: return the phase. If it is not accepted,
+  raise ApproveError with its ID and its state.
+- `describe(repo: Path, phase: Phase) -> str`: return the text below. It reads Git only, and it uses the
+  stored commits `phase.base_commit` and `phase.commit_id`, never the branch, which may have moved.
+
+The text of `describe`, in this order:
+1. `Phase <id>: <title>`, then `Commit <full ID> on <branch>`, then `Base <full ID>`.
+2. `Commits:` and one line for each commit from the base to the phase's commit, oldest first: its short
+   ID and its subject.
+3. `Changed tests:` and one line for each changed path that is a test: two spaces, the letter that Git
+   gives for the change (A, M, D or T), a space and the path. `  none` if there is none.
+4. `Other changed files:` in the same form.
+5. The whole diff from the base to the commit: first the files of 3, then those of 4.
+
+Rules for it:
+- The settings that say what is a test come from the phase's base commit.
+- Renames are not detected (`--no-renames`), so a moved test shows as one deleted and one added file.
+- The diff is made with `diff-tree -r -p` and `--no-renames --ignore-submodules=none --no-ext-diff --no-textconv
+  --no-color --text`, so that neither configuration nor a `.gitattributes` file can hide a change. The list
+  of names has the first two options too. Nothing is cut.
+- File names are read with `-z`. They may hold any byte: decode them with `os.fsdecode`. Give them to Git
+  after `--` with the global option `--literal-pathspecs`, as `*` or `:` in a name must not be a
+  pattern. Use at most 500 paths in one call, and make no call without paths: Git would then
+  show all files. If a file was replaced by a folder of the same name, Git may show a change twice. That
+  is fine: nothing is missing.
+- Decode other output of Git with `errors="backslashreplace"`.
+- Everything goes through `visible`: the text comes from workers. A newline in a title or a path is shown
+  as `\n`, so that each stays on one line.
+
+The command in `cli.py`:
+- `show`, with the help "show the commits and the diff of a finished phase" and one argument `phase_id`.
+- It prints `describe` as it is and exits with 0. The value of the variable `BOTBATTERY_WORKER_TOKEN`, if
+  it is set, is removed from the text with `redact`, and is added to the list `secrets` of `main()`.
+- These end with exit code 2 and one line on standard error: no database or no such phase
+  (`no phase '<id>'`), a phase that is not accepted, a commit that Git no longer has.
+- It changes nothing: no file, ref, index or database row, and it creates no `.botbattery` folder.
+
+Tests, in the new file `tests/test_harness_approve.py` (unittest, real Git, no Docker, no model):
+- `PhaseCase` in `tests/test_harness_phase.py` makes a repository with a phase `p` of three packages.
+  `self.phase_command()` runs it to the end with a scripted worker, whose work is chosen by
+  `self.worker.turn = package_turn`. `self.command("show", "p")` returns exit code, output and errors.
+  Import the module (`from tests import test_harness_phase as phase_tests`) and not the class, or its tests
+  run twice. Define `setUpModule` as that file does, and give your turn function files below `tests/`.
+- Test at least: the order of commits, names and diff, with a test file whose name sorts after the
+  other files; no changed test; a deleted test; a file that `.gitattributes` marks as `-diff`; a name with `*`; an
+  escape sequence in a file, which is shown and not sent to the terminal; the token (use a made-up
+  value with `mock.patch.dict(os.environ, ...)`) in a file; a moved phase branch; an unknown phase, no
+  database, and a phase that is not finished; and that nothing changes, database included.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the
+variables they need, as below. Tests about secrets use made-up values and compare to booleans, so that
+a failure does not print a value.
+
+You have about 60 tool calls and 15 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_approve tests.test_harness_cli`.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''

@@ -11,8 +11,9 @@ Progress of [phase3-plan.md](phase3-plan.md), and the choices the orchestrator m
 | WP-3.3 | **Done**, 25 December 2026 | $6.77, estimate $3 to $4 | 5 h 63%, week 85% left | 5 h 44%, week 83% left |
 | WP-3.4 | **Done**, 25 December 2026 | $7.06, estimate $3 to $4 | 5 h 43%, week 82% left | 5 h 32%, week 81% left |
 | WP-3.5 | **Done**, 25 December 2026 | $5.11, estimate $1 to $2 | 5 h 31%, week 81% left | 5 h 100% after a reset, week 78% left |
+| WP-3.6 | **Files done**, 26 December 2026. The phase itself has not run: the user starts it | $5.10 without the phase, estimate $4 to $6 with it | 5 h 97%, week 100% left | 5 h 89%, week 98% left |
 
-Next: WP-3.6.
+Next: the user starts the gate phase with `.venv/bin/botbattery phase .harness/phases/approval.toml`, from a clean tree. Then the gate in §4.2 of the plan.
 
 ## WP-3.1: ACP SDK, live limits, token from the host
 
@@ -297,3 +298,47 @@ Review of the script, before the trials it concerns: no "must fix", three findin
 - `park` waits up to five hours. Started first, it let all other trials run meanwhile.
 - `five_hour = 20` in `.harness/project.toml` is what WP-3.6 will use, unless the user wants the 10% there as well.
 - This package cost $5.11: orchestrator $3.35, implementer $1.11, review $0.58, mechanic $0.01, and $0.07 for the trials. The cost was taken just before the commit. It is over the top of its estimate, like all the others.
+
+## WP-3.6: The gate phase
+
+The phase file and its three briefs are written: `.harness/phases/approval.toml` and `.harness/tasks/approval-show.toml`, `approval-merge.toml`, `approval-refusals.toml`. No worker of the harness has run.
+
+### Proof of WP-3.6, before the phase
+
+| Criterion | Result |
+| :--- | :--- |
+| The harness accepts the phase | From a commit in a scratch clone: phase, tasks, settings and contract load, the tree is clean, a workspace can be made, and the IDs and branches are free |
+| The briefs can be followed | An implementer (Sonnet 5.6) built all three from the briefs alone in a throwaway copy, in 8 minutes, and once more after the repairs in 4: 61 tests of its two modules pass. It had not seen the last changes of wording |
+| Exit check `commands` in the worker image | All 16 cases right on that build, 22 seconds. It fails on today's code, and on the first build in the three cases that the review found |
+| The check of `coding.toml` in the worker image, on the commit before this package | 717 tests pass, 5 skipped, 425 seconds |
+| Whole suite, `BOTBATTERY_DOCKER_TESTS=1` | 838 tests pass, none skipped, 128 seconds in parallel, while a reviewer worked |
+
+First review: three "must fix". `approve`, built as the briefs said, could merge without the phase's work (`mergeOptions=-s ours`), bring in commits that were not shown (a `HEAD` without the phase's base), and
+overwrite an ignored file. All were repaired. The second, narrow review ended in `CHANGES NEEDED` for one rare case: an edit in a file marked `assume-unchanged` that the user had renamed was lost. The orchestrator stopped, as the
+rules say. **The user agreed on 26 December 2026** to one more repair without a third review. The new rule was tried on the reproduced case with Git 2.39: it finds the file.
+
+### Choices in WP-3.6
+
+| ID | Decision | Why | Undo |
+| :--- | :--- | :--- | :--- |
+| DEC-3.50 | A second exit check, `commands`, uses `show` and `approve` on a real terminal and on small repositories | The first, the check of the contract, has already passed on the same commit. This one is not among the tests, so no worker can change it | Remove it from the phase file |
+| DEC-3.51 | The exit check `unit` wants at least 700 tests, the contract 400 | 717 ran before the phase, so lost tests would be noticed | One number |
+| DEC-3.52 | The merge commit has the user's own name, no hook runs, and it is not signed | The user decides on the merge, but nothing in the repository may run or change it, as for all else the harness does there | The brief of `approval-merge` |
+| DEC-3.53 | `approve` also refuses a `HEAD` without the phase's base, files that Git would overwrite unseen, and any file marked `assume-unchanged`. The plan does not name these | Only what was shown may be merged, and no work may be lost | The brief of `approval-refusals` |
+| DEC-3.54 | `approve` writes nothing to the database. That a phase is merged is read from Git | No new state is needed | Later, with a migration |
+| DEC-3.55 | The briefs were rehearsed with a throwaway build, $0.81. The workers do not get it | A failed phase costs more, and only two are allowed | - |
+
+### Where the plan and the code disagreed in WP-3.6
+
+- The plan names `approve.py`, `cli.py`, `README.md` and tests for the workers. The merge itself goes to `workspace.py`, where the harness's other changes to the user's repository are.
+
+### Left open by WP-3.6
+
+- The check of the contract took 425 seconds in the worker image, against 238 in WP-3.3, and it counts against the coder's 30 minutes, while a review does not. A package that needs both repairs could reach the time limit.
+- `five_hour` in `.harness/project.toml` is still 20, not the 10 of DEC-3.44. The phase waits for quota at 20% or less of the five-hour window.
+- `.botbattery/harness.db` is still at version 1. Starting the phase upgrades it and keeps a backup.
+
+### Lessons of WP-3.6
+
+- A brief about Git needs an attack with Git. Every fault was in what the brief left out, and a worker who follows it, its tests and its reviewer would all have missed it.
+- This package cost $5.10 before the phase: orchestrator $3.55, rehearsal $0.81, reviews $0.75. The cost was taken just before the commit.

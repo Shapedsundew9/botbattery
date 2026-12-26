@@ -1,0 +1,86 @@
+id = "approval-refusals"
+title = "Make botbattery approve refuse what is not safe to merge"
+contract = "coding"
+prompt = '''
+`botbattery approve <phase>` shows a finished phase, asks, and merges it into the checked-out branch after
+a typed `yes`. Make it refuse what is not safe to merge, and describe `show` and `approve` in README.md. It is
+the last of three packages; the first two added both commands.
+
+What exists (in `src/botbattery/`, read only what you need):
+- `approve.py`: `ApproveError`, `finished_phase`, `describe`, and the reading of the user's identity.
+- `cli.py`: the handler of `approve`, and `main()` with its keyword argument `ask`. An exception becomes one
+  line on standard error and exit code 2.
+- `workspace.py`: `git()`, which raises WorkspaceError if Git exits with anything but 0; `merge_commit`.
+- `phase.py`: `check_clean(repo)` raises PhaseError if the tree has changes or untracked files that are not
+  ignored.
+
+Refuse with exit code 2 and one line that says what is wrong and what to do. Every refusal comes
+before the text and the question, and changes no ref, file, index or configuration:
+1. **No terminal.** The input must be a terminal, so that nobody approves by a pipe. This comes first of
+   all. It is a new keyword argument of `main()`, `is_terminal: Callable[[], bool]`, whose default asks
+   `sys.stdin`; a closed standard input (`sys.stdin` is None) is no terminal. `show` needs none.
+2. **The phase's branch is gone or not at the accepted commit** (`phase.branch`, `phase.commit_id`). The message
+   names both commits, or says that the branch is gone.
+3. **A `HEAD` without the phase's base**: `phase.base_commit` is not in the history of `HEAD`, for example because
+   another branch is checked out than the one the phase started from. The merge would then bring in
+   commits that the text does not show.
+4. **A tree that is not clean**: use `check_clean`. Refuse also if `MERGE_HEAD` exists: a merge is not finished.
+5. **A file of the user that the merge could overwrite and that `check_clean` does not see:**
+   - No file of the index may be marked as `assume-unchanged`, at any path, changed by the phase or not: in
+     `git ls-files -v -z` the letter of such a file is in lower case. Git loses edits in such files even when the
+     merge fails.
+   - For every path that differs between `phase.base_commit` and `phase.commit_id`: if the index does not have
+     the path, nothing may be there on disk (`os.path.lexists`), and none of its parent folders may be a file
+     or a link that the index does not have. Git overwrites ignored files in a merge without a word. One exception: a folder may be there if the index has every file in it, as
+     the phase then replaces a folder by a file.
+   - For the same paths: if the index has it, it may not be marked as `skip-worktree`, which has the letter `S`.
+   The message names the first such path, through `review.visible`.
+6. **A conflict.** Find it without touching the work tree or the index: `git -c merge.directoryRenames=conflict
+   merge-tree --write-tree --name-only --no-messages -z HEAD <commit>` (Git 2.38 or newer; here it is 2.39). The `-c`
+   is the one of the merge. It exits with 0 without a conflict, with 1 for a conflict, and with something else
+   for an error. It may leave objects in Git's store that nothing refers to; that is fine. For a conflict, its
+   output is the tree ID and then the names of the files, each ended by NUL. `git()` does not give you the
+   output of a call that exits with 1: extend it in a small way or run this one call beside it with the same
+   clean environment. The message names at most 5 files, through `review.visible`, and how many more there are.
+
+A phase that is merged already is still no error: one line and exit code 0, but only after the first
+refusal. A deleted branch or a tree with changes does not matter then.
+
+**After the `yes`:** the user may have read for an hour. Look at all of it again: the same branch is checked
+out, `HEAD` is at the same commit as when the text was made, and 2 to 6 still hold. If not, refuse with
+exit code 2, say what changed, and merge nothing. Use one function for both looks.
+
+**If the merge itself still fails**, leave nothing half merged: run `git merge --abort` if `MERGE_HEAD` exists, then
+raise the error of the merge. Do this in `merge_commit`. If `MERGE_HEAD` is there just before the merge, it
+is not ours: raise WorkspaceError there and abort nothing.
+
+README.md: after the section "### Running a phase", add a section "### Approving a phase" of at most 25 lines. It
+says what `botbattery show <phase>` prints, that changed tests come first and why that matters, that `approve`
+merges with `--no-ff` into the checked-out branch only after a typed `yes`, what it refuses, that the merge
+commit has the user's own name, and that no hook of the repository runs and nothing is pushed. Give the
+exit codes: 0 merged, or merged already; 1 not merged, as the answer was not `yes`; 2 refused or an
+error. The section "Running a task" tells the user to read the diff of a single task and merge it by hand;
+that stays true.
+
+Tests, in `tests/test_harness_approve.py`. The existing tests of `approve` need `is_terminal` to say yes: give it
+once, in their helper. Test at least:
+- each refusal, with a snapshot of `HEAD`, index, files and refs before and after, and that nothing was
+  asked: no terminal, a branch that moved, a deleted branch, a `HEAD` without the base, a changed file, an
+  untracked file, an unfinished merge without changes, an ignored file at a path that the phase adds, a
+  file marked as `assume-unchanged` that the phase does not change, a conflict;
+- a conflict leaves no `MERGE_HEAD`, and the message names the file;
+- inside `ask`, before it returns `yes`: a new commit on the checked-out branch, another branch checked
+  out, a moved phase branch, a changed file. Each is refused and nothing is merged;
+- a merge that fails (for example, replace the check for conflicts by one that finds none) leaves the
+  repository as it was;
+- the default of `is_terminal` with `sys.stdin` None and with a pipe.
+Do not weaken a test that is there.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the
+variables they need, as below. Tests about secrets use made-up values and compare to booleans, so that
+a failure does not print a value.
+
+You have about 60 tool calls and 15 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_approve tests.test_harness_cli`.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''
