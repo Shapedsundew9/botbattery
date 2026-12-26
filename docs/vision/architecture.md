@@ -353,6 +353,16 @@ normalise content such as line endings. So checks run in a checkout of the hashe
   is still caught there.
 * **Reopen If:** Work without files cannot be verified well enough by a project's own checks.
 
+### D-15: AppArmor and deny rules keep a login from the worker
+
+* **Status:** Accepted for `agy` as reviewer, to be built in WP-5.5
+* **Origin:** Proposal of the user, 26 December 2026; [spike 6](../research/spike-6-login.md)
+* **Context:** An agent needs its login, and its shell and tools must not have it (C-8). `agy` also gives the shell the secret of its own local server.
+* **Decision:** The agent runs in an AppArmor profile that may read its login. Every program it starts gets a stricter one stacked on it, without the login and without a network.
+  The agent's own file reading is denied in its settings. The harness refuses to start such a worker if the profile is not active.
+* **Rationale:** The kernel enforces it for all that is started, and the agent keeps its own shell. Two containers with tools of ours were the alternative.
+* **Reopen If:** `agy` changes version (repeat spike 6), a coder needs a network, or a host without AppArmor must be supported.
+
 ## 10. Risks & Spikes
 
 The M1 plan holds the full test for each spike.
@@ -364,6 +374,7 @@ The M1 plan holds the full test for each spike.
 | R-3 | A worker can submit through our MCP server | High | 3: valid and invalid payloads | Receipt stored, violations fixed in session | D-5 fallback | [PASS](../research/spike-3-submit.md): 3 of 3 runs. The tree hash had to be redesigned (D-7) |
 | R-4 | Repair in the same session reuses the cache | Med | 4: second prompt after the turn ends | At least 80% of the second prompt read from cache | Start fresh for repairs | [PASS](../research/spike-4-repair.md): 96%. Expiry after one hour was not tested |
 | R-5 | A container can hold a working, isolated worker | High | 5: probe from inside | Every probe refused, and a task completes | D-3 fallback, with the user's approval | [FAIL](../research/spike-5-isolation.md): tasks completed and 14 of 15 probes were refused; the worker can read its own token. See D-11 and Q-5 |
+| R-6 | An agent can use a login that nothing it starts, and no tool of the model, can read | High | 6: a fake login, probes and the real `agy` | Every probe refused, one review completed | Two containers, then another vendor | [PASS](../research/spike-6-login.md), 26 December 2026, with both AppArmor and deny rules |
 
 ## 11. Open Questions
 
@@ -374,4 +385,4 @@ The M1 plan holds the full test for each spike.
 | Q-3 | Which states need human approval? | M3 | **Answered by the user, 25 December 2026:** the project decides (D-13). By default the user starts a phase, merges it at the end, and handles every exception in `waiting_human` |
 | Q-4 | What is quota use per accepted task? | M3 gate | **Answered by the user, 25 December 2026:** the harness records it for each task, failed runs included. The comparison with work by hand is dropped, and the user judges the figures at the gate |
 | Q-5 | How is the worker token kept from the worker, or is the risk accepted? | Unattended workers (M3) | **Answered by the user, 25 December 2026:** the risk is accepted, unattended workers included. The proxy is deferred (TB-19). The token comes from the host as `BOTBATTERY_WORKER_TOKEN` (WP-3.1) |
-| Q-6 | How does an `agy` worker run without being able to read the user's Google login? | The Antigravity adapter (M5) | Spike of phase 5. First an AppArmor profile that keeps the login from all that `agy` starts, then two containers, see [agy-first-look.md](../research/agy-first-look.md). The risk accepted in Q-5 does not cover this login |
+| Q-6 | How does an `agy` worker run without being able to read the user's Google login? | The Antigravity adapter (M5) | **Answered by [spike 6](../research/spike-6-login.md), 26 December 2026:** two stacked AppArmor profiles and strict settings (D-15). The risk accepted in Q-5 does not cover this login |

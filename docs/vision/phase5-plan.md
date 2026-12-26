@@ -82,6 +82,8 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 
 ### WP-5.1: Spike, Protect the Login
 
+**Done, 26 December 2026: PASS,** see [spike-6-login.md](../research/spike-6-login.md). Claude's token under the same kind of profile was not tried and moves to WP-5.5.
+
 - **Goal & Scope:** find out if `agy` can work in a container while nothing it starts, and no tool of the model, can read its login. Throwaway code. Out of scope: any change to `src/`.
 - **Governing Directives & References:** Q-5, Q-6, C-4, C-8, INV-4 to INV-7.
 - **Inputs & Preconditions:** AppArmor is active on the host (Ubuntu 26.04) and in worker containers. `agy` is logged out. The user loads the profile on the host.
@@ -162,6 +164,8 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 - **Implementation Tasks:**
   1. Session, permissions, `submit`, live token counts and quota, with settings of its own and never the user's.
   2. Refuse to start if the protection is not active on this host.
+  3. Withhold `.agents/` from the clone, and put the format of the answer into the prompt.
+  4. Try the same kind of profile for Claude's token.
 - **Verification & Proof Criteria:** the hostile-message tests of the Claude adapter pass for this one; the probes of the spike are refused with the real image; without the profile no worker starts.
 
 ### WP-5.6: Gate and Record
