@@ -1,4 +1,5 @@
-"""The `botbattery` command: run a task or a phase, show the tasks or a phase, cancel a task."""
+"""The `botbattery` command: run a task or a phase, show the tasks or a phase, approve a phase,
+cancel a task."""
 
 import argparse
 import contextlib
@@ -13,7 +14,14 @@ from functools import partial
 from pathlib import Path
 
 from botbattery import containers
-from botbattery.approve import describe, finished_phase
+from botbattery.approve import (
+    checked_out_branch,
+    describe,
+    finished_phase,
+    is_merged,
+    merge_message,
+    user_identity,
+)
 from botbattery.checks import CheckRunner, ContainerCheckRunner
 from botbattery.config import (
     CONFIG_PATH,
@@ -41,6 +49,7 @@ from botbattery.project import Project, load_project
 from botbattery.quota import Reading, take_reading
 from botbattery.recorder import redact
 from botbattery.report import write_report
+from botbattery.review import visible
 from botbattery.store import (
     FINAL_STATES,
     HarnessRunning,
@@ -54,7 +63,7 @@ from botbattery.store import (
     request_cancel,
 )
 from botbattery.worker import Worker
-from botbattery.workspace import check_branch_free, git, resolve_base
+from botbattery.workspace import check_branch_free, git, merge_commit, resolve_base
 
 EXIT_ACCEPTED = 0
 EXIT_REFUSED = 1  # rejected, cancelled or interrupted
@@ -394,8 +403,8 @@ def _status() -> int:
     return EXIT_ACCEPTED
 
 
-def _show(phase_id: str, secrets: list[str]) -> int:
-    """Print what a finished phase would bring into the user's branch; change nothing."""
+def _finished(phase_id: str, secrets: list[str]) -> tuple[Path, Phase]:
+    """Return the repository and its finished phase; add the token to ``secrets``."""
     if token := os.environ.get("BOTBATTERY_WORKER_TOKEN"):
         secrets.append(token)
     repo = _repository()
@@ -403,9 +412,44 @@ def _show(phase_id: str, secrets: list[str]) -> int:
     if not database.exists():
         raise UnknownPhase(f"no phase {phase_id!r}")
     with Store.open_readonly(database) as store:
-        phase = finished_phase(store, phase_id)
+        return repo, finished_phase(store, phase_id)
+
+
+def _print_phase(repo: Path, phase: Phase, secrets: Sequence[str]) -> None:
     # Not `_say`, which folds white space.
     print(redact(describe(repo, phase), secrets), end="", flush=True)
+
+
+def _show(phase_id: str, secrets: list[str]) -> int:
+    """Print what a finished phase would bring into the user's branch; change nothing."""
+    repo, phase = _finished(phase_id, secrets)
+    _print_phase(repo, phase, secrets)
+    return EXIT_ACCEPTED
+
+
+def _approve(phase_id: str, secrets: list[str], ask: Callable[[str], str]) -> int:
+    """Show a finished phase and merge it into the checked-out branch if the user says yes."""
+    repo, phase = _finished(phase_id, secrets)
+    branch = checked_out_branch(repo)
+
+    def line(text: str) -> str:
+        return redact(visible(text), secrets)
+
+    if is_merged(repo, phase.commit_id):
+        print(line(f"phase {phase.id} is merged into {branch} already"), flush=True)
+        return EXIT_ACCEPTED
+    identity = user_identity(repo)  # before the user is asked for nothing
+    _print_phase(repo, phase, secrets)
+    try:
+        answer = ask(line(f"merge phase {phase.id} into {branch}? Only yes merges: "))
+    except EOFError:
+        print()  # ends the line of the question
+        answer = ""
+    if answer.strip() != "yes":
+        print("not merged", flush=True)
+        return EXIT_REFUSED
+    commit = merge_commit(repo, phase.commit_id, merge_message(phase), identity)
+    print(line(f"merged into {branch}: commit {commit}"), flush=True)
     return EXIT_ACCEPTED
 
 
@@ -456,6 +500,8 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="show all tasks of this repository")
     show = commands.add_parser("show", help="show the commits and the diff of a finished phase")
     show.add_argument("phase_id")
+    approve = commands.add_parser("approve", help="merge a finished phase after you say yes")
+    approve.add_argument("phase_id")
     cancel = commands.add_parser("cancel", help="cancel a task")
     cancel.add_argument("task_id")
     return parser
@@ -470,6 +516,7 @@ def main(
     config_path: Path = CONFIG_PATH,
     read_quota: Callable[[float, float], Reading] = take_reading,
     sleep: Callable[[float], None] = time.sleep,
+    ask: Callable[[str], str] = input,
 ) -> int:
     """Run the command and return its exit code.
 
@@ -486,6 +533,8 @@ def main(
             return _status()
         if args.command == "show":
             return _show(args.phase_id, secrets)
+        if args.command == "approve":
+            return _approve(args.phase_id, secrets, ask)
         if args.command == "cancel":
             return _cancel(args.task_id)
         command = _phase if args.command == "phase" else _run

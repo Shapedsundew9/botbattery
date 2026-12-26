@@ -1,6 +1,8 @@
 """Everything the harness does with Git and with a worker's files.
 
-The user's repository only ever gets one branch and, for refused work, one ref. Each run has
+The user's repository only ever gets one branch and, for refused work, one ref. The one
+exception is a merge that the user approves: the checked-out branch, index and files then get
+a merge commit, which is the user's. Each run has
 two folders below the data folder: `clones/<run-id>/`, which the worker writes and which is
 hostile afterwards, and `judges/<run-id>/`, a bare Git folder that only the harness writes.
 Once the worker has started, no Git command uses the clone's `.git`: the clone only gives files.
@@ -159,6 +161,38 @@ def create_branch(repo: Path, branch: str, commit: str) -> None:
         raise BranchTaken(f"{ref} exists already with other content")
     check_branch_free(repo, branch)
     _create_ref(repo, commit, ref, _disabled_hooks(repo))
+
+
+def current_branch(repo: Path) -> str | None:
+    """Return the name of the branch that `HEAD` is on, or None if it is on none."""
+    try:
+        ref = os.fsdecode(git(repo, "symbolic-ref", "--quiet", "HEAD")).removesuffix("\n")
+    except WorkspaceError:
+        return None
+    return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else None
+
+
+def merge_commit(repo: Path, commit: str, message: str, identity: dict[str, str]) -> str:
+    """Merge ``commit`` into the checked-out branch and return the ID of the merge commit.
+
+    There is always a merge commit. No hook runs. ``identity`` holds the variables of the
+    author and committer. Raises WorkspaceError if `HEAD` is on no branch or Git fails.
+    """
+    branch = current_branch(repo)
+    if branch is None:
+        raise WorkspaceError("HEAD is on no branch")
+    env = _disabled_hooks(repo)
+    # Git would add these options to ours. A variable, as the branch name may hold `=`.
+    number = int(env["GIT_CONFIG_COUNT"])
+    env[f"GIT_CONFIG_KEY_{number}"] = f"branch.{branch}.mergeOptions"
+    env[f"GIT_CONFIG_VALUE_{number}"] = ""
+    env["GIT_CONFIG_COUNT"] = str(number + 1)
+    # Each option is there so that the repository's configuration cannot change the merge.
+    git(repo, *_QUIET_REPO, "-c", "merge.directoryRenames=conflict", "merge",
+        "--no-ff", "-s", "ort", "--commit", "--no-squash", "--no-autostash", "--no-edit",
+        "--no-gpg-sign", "--no-stat", "--no-log", "--no-verify-signatures",
+        "--cleanup=whitespace", "-m", message, commit, env=env | identity)
+    return git(repo, "rev-parse", "--verify", "HEAD").decode().strip()
 
 
 def export_tree(git_dir: Path, tree: str, out: IO[bytes]) -> None:

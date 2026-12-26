@@ -1,4 +1,4 @@
-"""Tests for botbattery.approve and `botbattery show`: real Git, a scripted worker."""
+"""Tests for botbattery.approve, `botbattery show` and `approve`: real Git, a scripted worker."""
 
 import os
 import re
@@ -8,7 +8,7 @@ from unittest import mock
 from tests import test_harness_engine as engine_tests
 from tests import test_harness_phase as phase_tests
 from botbattery import approve
-from botbattery.workspace import git
+from botbattery.workspace import WorkspaceError, git, merge_commit
 
 TOKEN = "made-up-token-0123456789"
 
@@ -40,20 +40,24 @@ ORDER = {
 }
 
 
-class ShowTests(phase_tests.PhaseCase):
+class FinishedCase(phase_tests.PhaseCase):
+    """A case that can finish the phase."""
+
     def finish(self, turn=None):
         if turn:
             self.worker.turn = turn
         code, out, err = self.phase_command()
         self.assertEqual((code, err), (0, ""), out)
 
+    def rev(self, name):
+        return git(self.repo, "rev-parse", name).decode().strip()
+
+
+class ShowTests(FinishedCase):
     def show(self):
         code, out, err = self.command("show", "p")
         self.assertEqual((code, err), (0, ""))
         return out
-
-    def rev(self, name):
-        return git(self.repo, "rev-parse", name).decode().strip()
 
     def diffed(self, out):
         return re.findall(r"^diff --git a/(.*) b/", out, re.MULTILINE)
@@ -179,6 +183,217 @@ class ShowTests(phase_tests.PhaseCase):
         git(self.repo, "reflog", "expire", "--expire=now", "--all")
         git(self.repo, "gc", "--quiet", "--prune=now")
         self.assertIn(commit, self.refused())
+
+
+HOOKS = ("pre-merge-commit", "commit-msg", "post-merge")
+
+
+class ApproveTests(FinishedCase):
+    def setUp(self):
+        super().setUp()
+        git(self.repo, "config", "user.name", "Ada User")
+        git(self.repo, "config", "user.email", "ada@example.org")
+        self.questions = []
+
+    def approve(self, answer="yes"):
+        """Run `approve p`. An answer that is an exception is raised by the question."""
+
+        def ask(question):
+            self.questions.append(question)
+            print("<asked>")
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        return self.command("approve", "p", ask=ask)
+
+    def merged(self):
+        code, out, err = self.approve()
+        self.assertEqual((code, err), (0, ""), out)
+        return out
+
+    def state(self):
+        """Return all that a refusal must leave alone."""
+        files = {
+            path: path.read_bytes() for path in self.repo.rglob("*")
+            if path.is_file() and ".git" not in path.parts
+            and not path.name.endswith(("-wal", "-shm"))
+        }
+        return (
+            (self.repo / ".git" / "HEAD").read_bytes(),
+            git(self.repo, "for-each-ref"),
+            git(self.repo, "ls-files", "--stage"),
+            (self.repo / ".git" / "config").read_bytes(),
+            files,
+        )
+
+    def assert_merge(self, old):
+        commit = self.rev("botbattery/p")
+        self.assertEqual(self.rev("HEAD^1"), old)
+        self.assertEqual(self.rev("HEAD^2"), commit)
+        for name in ("one.txt", "two.txt", "three.txt"):
+            self.assertEqual(
+                (self.repo / name).read_bytes(), git(self.repo, "show", f"{commit}:{name}")
+            )
+        self.assertEqual(git(self.repo, "status", "--porcelain"), b"")
+
+    def test_yes_merges(self):
+        self.finish()
+        old, stored = self.rev("HEAD"), self.dump()
+        other = git(self.repo, "for-each-ref", "refs/heads/botbattery")
+        out = self.merged()
+        self.assert_merge(old)
+        log = git(self.repo, "log", "-1", "--format=%an <%ae>|%cn <%ce>|%B").decode()
+        user = "Ada User <ada@example.org>"
+        self.assertEqual(log.strip(), f"{user}|{user}|Merge phase p: The phase")
+        self.assertEqual(len(self.questions), 1)
+        self.assertNotIn("\n", self.questions[0])
+        for part in ("phase p", "into main", "Only yes"):
+            self.assertIn(part, self.questions[0])
+        self.assertTrue(out.endswith(f"<asked>\nmerged into main: commit {self.rev('HEAD')}\n"))
+        self.assertEqual(git(self.repo, "for-each-ref", "refs/heads/botbattery"), other)
+        self.assertEqual(self.dump(), stored)
+
+    def test_space_around_yes_and_a_branch_that_moved_on(self):
+        self.finish()
+        (self.repo / "mine.txt").write_text("mine\n")
+        phase_tests.commit_all(self.repo)
+        old = self.rev("HEAD")
+        self.assertEqual(self.approve(" yes \n")[0], 0)
+        self.assert_merge(old)
+        self.assertEqual((self.repo / "mine.txt").read_text(), "mine\n")
+
+    def test_every_other_answer_changes_nothing(self):
+        self.finish()
+        before = self.state()
+        for answer in ("y", "YES", "", "no", "yes please", EOFError()):
+            with self.subTest(answer=answer):
+                code, out, err = self.approve(answer)
+                self.assertEqual((code, err), (1, ""))
+                self.assertTrue(out.endswith("\nnot merged\n"))
+                self.assertEqual(self.state(), before)
+
+    def test_the_text_of_show_comes_before_the_question(self):
+        self.finish(files_turn(ORDER | {"one": {"c.txt": f"key={TOKEN}\n"}}))
+        with mock.patch.dict(os.environ, {"BOTBATTERY_WORKER_TOKEN": TOKEN}):
+            shown = self.command("show", "p")[1]
+            out = self.approve("no")[1]
+        self.assertFalse(TOKEN in out)
+        self.assertTrue(out == f"{shown}<asked>\nnot merged\n")
+
+    def test_merged_already(self):
+        self.finish()
+        self.merged()
+        before = self.state()
+        self.questions.clear()
+        code, out, err = self.approve()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "phase p is merged into main already\n")
+        self.assertEqual((self.questions, self.state()), ([], before))
+
+    def refused(self):
+        before = self.state()
+        code, out, err = self.approve()
+        self.assertEqual((code, out, self.questions), (2, "", []))
+        self.assertEqual(err.count("\n"), 1, err)
+        self.assertEqual(self.state(), before)
+        return err
+
+    def test_a_detached_head(self):
+        self.finish()
+        git(self.repo, "update-ref", "--no-deref", "HEAD", self.rev("HEAD"))
+        self.assertIn("detached", self.refused())
+
+    def test_no_identity(self):
+        self.finish()
+        empty = self.data.parent / "empty-home"
+        empty.mkdir(exist_ok=True)
+        with mock.patch.dict(os.environ, {"HOME": str(empty), "XDG_CONFIG_HOME": str(empty)}):
+            git(self.repo, "config", "--unset", "user.email")
+            err = self.refused()
+            self.assertIn("no user.email", err)
+            self.assertIn("git config --global user.email", err)
+            self.assertNotIn("user.name", err)
+            git(self.repo, "config", "user.name", "")
+            self.assertIn("no user.name and no user.email", self.refused())
+            # The global configuration counts.
+            git(self.repo, "config", "--unset", "user.name")
+            (empty / ".gitconfig").write_text(
+                "[user]\n\tname = Global\n\temail = global@example.org\n"
+            )
+            self.merged()
+        log = git(self.repo, "log", "-1", "--format=%an <%ae>").decode().strip()
+        self.assertEqual(log, "Global <global@example.org>")
+
+    def test_hooks_do_not_run(self):
+        self.finish()
+        ran = self.data.parent / "hook-ran"
+        (self.repo / ".git" / "hooks").mkdir(exist_ok=True)
+        for name in HOOKS:
+            hook = self.repo / ".git" / "hooks" / name
+            hook.write_text(f"#!/bin/sh\ntouch '{ran}'\nexit 1\n")
+            hook.chmod(0o755)
+        old = self.rev("HEAD")
+        self.merged()
+        self.assert_merge(old)
+        self.assertFalse(ran.exists())
+
+    def test_the_configuration_changes_nothing_of_the_merge(self):
+        self.finish()
+        old = self.rev("HEAD")
+        # A change in the stash, which no setting may touch.
+        (self.repo / ".harness" / "tasks" / "one.toml").write_text("stashed\n")
+        git(self.repo, "stash", "push", "--quiet", env={
+            "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@b",
+            "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@b",
+        })
+        stash = git(self.repo, "stash", "list")
+        git(self.repo, "branch", "other")
+        git(self.repo, "branch", "-m", "a=b")
+        plain = (self.repo / ".git" / "config").read_bytes()
+        settings = (
+            ("merge.log", "true"),
+            ("merge.verifySignatures", "true"),
+            ("merge.ff", "only"),
+            ("pull.twohead", "ours"),
+            ("branch.a=b.mergeOptions", "--squash"),
+            ("branch.a=b.mergeOptions", "-s ours"),
+            ("commit.cleanup", "strip"),
+        )
+        for key, value in settings:
+            with self.subTest(key=key, value=value):
+                git(self.repo, "config", key, value)
+                if key == "commit.cleanup":
+                    git(self.repo, "config", "core.commentChar", "M")
+                config = (self.repo / ".git" / "config").read_bytes()
+                others = git(self.repo, "for-each-ref", "refs/heads/other", "refs/heads/botbattery")
+                self.merged()
+                self.assert_merge(old)
+                message = git(self.repo, "log", "-1", "--format=%B").decode().strip()
+                self.assertEqual(message, "Merge phase p: The phase")
+                self.assertEqual((self.repo / ".git" / "config").read_bytes(), config)
+                self.assertEqual(git(self.repo, "stash", "list"), stash)
+                self.assertEqual(
+                    git(self.repo, "for-each-ref", "refs/heads/other", "refs/heads/botbattery"),
+                    others,
+                )
+                git(self.repo, "reset", "--quiet", "--hard", old)
+                (self.repo / ".git" / "config").write_bytes(plain)
+
+    def test_autostash_does_not_move_the_users_change(self):
+        shared = self.repo / "shared.txt"
+        shared.write_text("base\n")
+        phase_tests.commit_all(self.repo)
+        self.finish(files_turn(ORDER | {"one": {"shared.txt": "phase\n"}}))
+        git(self.repo, "config", "merge.autostash", "true")
+        shared.write_text("unstaged\n")
+        before = self.state()
+        identity = approve.user_identity(self.repo)
+        # Not through the command: what is tested is the merge itself, with a changed file.
+        with self.assertRaises(WorkspaceError):
+            merge_commit(self.repo, self.rev("botbattery/p"), "message", identity)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(git(self.repo, "stash", "list"), b"")
 
 
 if __name__ == "__main__":
