@@ -8,7 +8,7 @@ repeats or discards it.
 import contextlib
 import shutil
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -27,7 +27,7 @@ from botbattery.contract import (
     run_limits,
 )
 from botbattery.permissions import decide
-from botbattery.project import Project, ProjectError, Quota, load_project
+from botbattery.project import Project, ProjectError, load_project
 from botbattery.quota import Reading, format_reading
 from botbattery.recorder import Recorder, RecorderError, redact
 from botbattery.store import (
@@ -96,6 +96,14 @@ class _End(Exception):
         self.state, self.reason, self.interrupted = state, reason, interrupted
 
 
+@dataclass(frozen=True)
+class Built:
+    """What the engine has of one kind of worker."""
+
+    worker: Worker
+    read_quota: Callable[[float, float], Reading]
+
+
 @dataclass
 class _Run:
     """What the engine holds of a run it is working on, a coder's or a review."""
@@ -130,26 +138,25 @@ class Engine:
         store: Store,
         repo: Path,
         data: Path,
-        worker: Worker,
+        workers: Mapping[str, Built],
         check_runner: Callable[[str], CheckRunner],
         *,
         stop_containers: Callable[[str], None],
-        read_quota: Callable[[float, float], Reading],
         sleep: Callable[[float], None] = time.sleep,
         secrets: Sequence[str] = (),
         report: Callable[[str], None] = lambda line: None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """``check_runner`` and ``stop_containers`` are given a run ID.
+        """``workers`` are by kind. ``check_runner`` and ``stop_containers`` are given a run ID.
 
         ``secrets`` are removed from all that is recorded or stored. ``report`` gets one
         line for each change of state and each reading of the quota that is not ok.
-        ``read_quota`` is given the five-hour and the week threshold. ``clock`` counts the
+        A ``read_quota`` is given the five-hour and the week threshold. ``clock`` counts the
         seconds of a run and of a wait, which is made of calls of ``sleep``.
         """
         self.store, self.repo, self.data = store, Path(repo), Path(data)
-        self.worker, self.check_runner = worker, check_runner
-        self.stop_containers, self.read_quota, self.sleep = stop_containers, read_quota, sleep
+        self.workers, self.check_runner = dict(workers), check_runner
+        self.stop_containers, self.sleep = stop_containers, sleep
         self.secrets, self.report, self.clock = list(secrets), report, clock
         self.unrecovered: dict[str, str] = {}  # task ID: why `recover` left its run open
 
@@ -160,17 +167,26 @@ class Engine:
         task was cancelled. While the plan has too little quota, the task is parked in
         waiting_quota and this waits, without end. READY means that the run was
         interrupted and may be tried again. A task that is final or waits for a human is
-        not touched. Call `recover` first. Raises ProjectError before anything is changed.
+        not touched. Call `recover` first. Raises ProjectError, or EngineError for a kind
+        of worker that was not built, before anything is changed.
         """
+        task = self.store.task(task_id)
+        project = None
+        if task.state not in (*FINAL_STATES, State.WAITING_HUMAN):
+            if task.state not in (State.READY, State.WAITING_QUOTA):
+                raise EngineError(f"task {task_id} is {task.state}: recover first")
+            project = load_project(self.repo, task.base_commit)
+            for kind in project.kinds():
+                if kind not in self.workers:
+                    raise EngineError(
+                        f"task {task_id} needs a worker of kind {kind!r}, which was not built"
+                    )
         self._settle(task_id)
         task = self.store.task(task_id)
         if task.state in FINAL_STATES or task.state == State.WAITING_HUMAN:
             return task.state
-        if task.state not in (State.READY, State.WAITING_QUOTA):
-            raise EngineError(f"task {task_id} is {task.state}: recover first")
-        project = load_project(self.repo, task.base_commit)
         limit_hit = False
-        while self._wait_for_quota(task_id, project.quota, pause=limit_hit):
+        while self._wait_for_quota(task_id, project, pause=limit_hit):
             self._attempt(task, project)
             self._settle(task_id)
             if self.store.task(task_id).state != State.WAITING_QUOTA:
@@ -180,7 +196,7 @@ class Engine:
 
     def _attempt(self, task: Task, project: Project) -> None:
         """Make one run of a ready task."""
-        model = task.coder_model or project.models.coder
+        model = task.coder_model or project.worker(Role.CODER).model
         run_id = self.store.start_run(task.id, model=model)
         with self._recorder(run_id) as recorder:
             run = _Run(task, run_id, State.PREPARING, recorder, model=model, project=project)
@@ -189,20 +205,20 @@ class Engine:
                 self.report(f"{task.id}: {State.PREPARING}")
                 self._end(run, self._outcome(run, self._drive))
 
-    def _wait_for_quota(self, task_id: str, quota: Quota, *, pause: bool) -> bool:
+    def _wait_for_quota(self, task_id: str, project: Project, *, pause: bool) -> bool:
         """Wait until a run of the task may start and it is ready. False if cancelled.
 
         With ``pause``, one interval passes before the first reading.
         """
+        interval = project.quota.interval_seconds
         if pause:
-            self._pause(task_id, quota.interval_seconds)
+            self._pause(task_id, interval)
         while not self.store.cancel_requested(task_id):
-            reading = self.read_quota(quota.five_hour, quota.week)
+            ok, text = self._read_quota(task_id, project)
             if self.store.cancel_requested(task_id):
                 break
             state = self.store.task(task_id).state
-            text = format_reading(reading)
-            if reading.status == "ok":
+            if ok:
                 if state == State.WAITING_QUOTA:
                     self._shift(task_id, state, State.READY, f"there is quota again: {text}")
                 return True
@@ -210,9 +226,33 @@ class Engine:
                 self._shift(task_id, state, State.WAITING_QUOTA, text)
             else:  # parked already: no new event
                 self.report(f"{task_id}: {state} ({redact(text, self.secrets)})")
-            self._pause(task_id, quota.interval_seconds)
+            self._pause(task_id, interval)
         self._settle(task_id)
         return False
+
+    def _read_quota(self, task_id: str, project: Project) -> tuple[bool, str]:
+        """Read the quota of each kind that a run needs, up to the first that is not ok.
+
+        Return whether all are ok, and the text of the one that is not, or of all. A cancel
+        ends the reading too.
+        """
+        kinds = project.kinds()
+        filled = [project.worker(role) for role in (Role.CODER, Role.REVIEWER)]
+        texts = []
+        for kind in kinds:
+            if texts and self.store.cancel_requested(task_id):
+                break
+            same = [worker for worker in filled if worker.kind == kind]
+            reading = self.workers[kind].read_quota(
+                max(worker.five_hour for worker in same), max(worker.week for worker in same)
+            )
+            text = format_reading(reading)
+            if len(kinds) > 1:
+                text = f"{kind}: {text}"
+            if reading.status != "ok":
+                return False, text
+            texts.append(text)
+        return True, "; ".join(texts)
 
     def _pause(self, task_id: str, seconds: float) -> None:
         """Sleep for ``seconds``, or until a cancel of the task is asked for."""
@@ -324,7 +364,8 @@ class Engine:
             idle_seconds=self._idle_seconds(run),
         )
         try:
-            run.session = self.worker.start(spec, self._handlers(run))
+            worker = self.workers[run.project.worker(Role.CODER).kind].worker
+            run.session = worker.start(spec, self._handlers(run))
         except WorkerError as error:
             self._raise_fatal(run)
             self._stop_if_cancelled(run)
@@ -430,7 +471,7 @@ class Engine:
 
     def _one_review(self, run: _Run) -> tuple[str, Verdict, str, StopReason | None]:
         """Make one reviewer's run, from its start to the removal of its folders."""
-        model = run.project.models.reviewer
+        model = run.project.worker(Role.REVIEWER).model
         review_id = self.store.start_review(run.id, model=model)
         with self._recorder(review_id) as recorder:
             judge = _Run(
@@ -462,7 +503,8 @@ class Engine:
         )
         judge.deadline = self.clock() + judge.limits.minutes * 60
         try:
-            judge.session = self.worker.start(spec, self._handlers(judge))
+            worker = self.workers[run.project.worker(Role.REVIEWER).kind].worker
+            judge.session = worker.start(spec, self._handlers(judge))
         finally:
             self._raise_fatal(judge)
         text = self._review_prompt(run)
@@ -694,6 +736,10 @@ class Engine:
             run.project = load_project(run.workspace.judge, task.base_commit)
         except ProjectError as error:
             raise interrupted from error
+        kind = run.project.worker(Role.REVIEWER).kind
+        if kind not in self.workers:  # built for another task, with another project file
+            reason = f"{interrupted.reason}, and no worker of kind {kind!r} was built"
+            raise _End(State.READY, reason)
         if run.state == State.CHECKING:
             results = self._run_checks(run)
             self._stop_if_cancelled(run)

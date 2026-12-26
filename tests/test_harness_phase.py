@@ -18,6 +18,7 @@ from tests import harness_child
 from tests import test_harness_cli as cli_tests
 from tests import test_harness_engine as engine_tests
 from tests import test_harness_gates as gates
+from botbattery import cli
 from botbattery.checks import CheckResult, CheckStatus
 from botbattery.engine import Engine
 from botbattery.phase import check_clean, check_task_path
@@ -135,6 +136,36 @@ class PhaseCase(cli_tests.CliCase):
         self.assertEqual(bases, [self.head, *commits[:2]])
 
 
+class TwoKindsPhaseTests(PhaseCase):
+    def test_the_secrets_of_all_workers_are_removed_from_everything(self):
+        (self.repo / ".harness" / "project.toml").write_text(engine_tests.TWO_KINDS)
+        commit_all(self.repo)
+
+        def turn(number, session):
+            name = next(n for n in NAMES if f"package-{n}" in session.prompts[0])
+            session.write(f"{name}.txt", "good")
+            session.submit(engine_tests.submission(
+                [f"{name}.txt"], summary="alpha-secret and beta-secret"
+            ))
+
+        beta = engine_tests.Worker()
+        self.worker.turn = turn
+        self.worker.secrets = lambda: ["alpha-secret"]
+        beta.secrets = lambda: ["beta-secret"]
+        code, out, err = self.phase_command(kinds={
+            "alpha": cli.Kind(lambda *_: self.worker, self.quota),
+            "beta": cli.Kind(lambda *_: beta, self.quota),
+        })
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(beta.reviews), len(NAMES))
+        kept = [p.read_bytes() for p in self.data.rglob("*") if p.is_file()]
+        kept += [(out + err).encode(), git(self.repo, "log", "--all", "--format=%B")]
+        self.assertIn(b"[redacted] and [redacted]", kept[-1])
+        for content in kept:
+            self.assertNotIn(b"alpha-secret", content)
+            self.assertNotIn(b"beta-secret", content)
+
+
 class RunPhaseTests(PhaseCase):
     def test_the_packages_build_on_each_other_and_the_branch_is_made(self):
         code, out, err = self.phase_command()
@@ -152,7 +183,7 @@ class RunPhaseTests(PhaseCase):
     def test_a_final_phase_needs_no_worker_and_changes_nothing(self):
         self.phase_command()
         before, report = self.dump(), (self.data / "phases/p/report.md").read_bytes()
-        code, out, _ = self.phase_command(build_worker=self.fail)
+        code, out, _ = self.phase_command(kinds={"claude": cli.Kind(self.fail, self.fail)})
         self.assertEqual(code, 0, out)
         self.assertEqual(self.dump(), before)
         self.assertEqual((self.data / "phases/p/report.md").read_bytes(), report)
@@ -261,7 +292,7 @@ class RunPhaseTests(PhaseCase):
         report = self.data / "phases" / "p" / "report.md"
         self.assertTrue(token in report.read_text())  # no secret of the scripted worker
         with mock.patch.dict(os.environ, {"BOTBATTERY_WORKER_TOKEN": token}):
-            code, out, err = self.phase_command(build_worker=self.fail)
+            code, out, err = self.phase_command(kinds={"claude": cli.Kind(self.fail, self.fail)})
         self.assertEqual(code, 3)
         written = report.read_text() + report.with_suffix(".json").read_text()
         self.assertFalse(token in written + out + err)
@@ -275,7 +306,8 @@ class RunPhaseTests(PhaseCase):
         self.assertEqual(code, 1, out)
         self.assertEqual(self.phase().state, PhaseState.REJECTED)
         self.assertIn("package two is cancelled", self.phase().reason)
-        self.assertEqual(self.phase_command("--continue", build_worker=self.fail)[0], 1)
+        kinds = {"claude": cli.Kind(self.fail, self.fail)}
+        self.assertEqual(self.phase_command("--continue", kinds=kinds)[0], 1)
 
     def test_run_cannot_take_the_id_of_a_package_not_started(self):
         self.worker.turn = bad_second

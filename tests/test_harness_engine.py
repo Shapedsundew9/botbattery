@@ -14,7 +14,7 @@ from unittest import mock
 from botbattery import engine as engine_module
 from botbattery.checks import CheckResult, CheckStatus
 from botbattery.containers import DockerError, clean_output
-from botbattery.engine import Engine, EngineError
+from botbattery.engine import Built, Engine, EngineError
 from botbattery.project import ProjectError
 from botbattery.quota import Reading
 from botbattery.recorder import read_transcript
@@ -37,6 +37,18 @@ timeout_seconds = 5
 PROJECT = """[models]
 coder = "m"
 reviewer = "r"
+"""
+TWO_KINDS = """[workers.writer]
+kind = "alpha"
+model = "a-model"
+five_hour = 30
+week = 15
+[workers.judge]
+kind = "beta"
+model = "b-model"
+[roles]
+coder = "writer"
+reviewer = "judge"
 """
 
 
@@ -208,12 +220,15 @@ class Case(unittest.TestCase):
             self.store.close()
         self.store = Store.open(self.database)
         self.engine = Engine(
-            self.store, self.repo, self.data, self.worker, lambda run_id: self.runner,
+            self.store, self.repo, self.data, self.built(), lambda run_id: self.runner,
             stop_containers=self.stop, secrets=["s3cret"], report=self.lines.append,
-            read_quota=lambda *thresholds: self.quota(*thresholds), sleep=self.sleep,
-            clock=lambda: self.now,
+            sleep=self.sleep, clock=lambda: self.now,
         )
         return self.engine
+
+    def built(self):
+        """Return the workers by kind, as the engine gets them."""
+        return {"claude": Built(self.worker, lambda *thresholds: self.quota(*thresholds))}
 
     def stop(self, run_id):
         self.stopped.append(run_id)
@@ -625,6 +640,147 @@ class TaskModelTests(Case):
         self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
         self.assertEqual(self.models(), ["other", "other"])
         self.assertEqual([session.spec.model for session in self.worker.reviews], ["r"])
+
+
+class TwoKindsCase(Case):
+    """The coder is of the kind `alpha`, in `self.worker`, and the reviewer of `beta`."""
+
+    def setUp(self):
+        self.beta = Worker()
+        self.kinds = ("alpha", "beta")  # those that are built
+        self.quotas = {"alpha": Quota(), "beta": Quota()}
+        self.read = []  # (kind, five_hour, week) of each reading
+        super().setUp()
+
+    def add_task(self, **limits):
+        self.commit_project(TWO_KINDS)
+        super().add_task(**limits)
+
+    def commit_project(self, content):
+        (self.repo / ".harness" / "project.toml").write_text(content)
+        git(self.repo, *IDENTITY, "commit", "--quiet", "--allow-empty", "-am", "settings")
+        self.base = git(self.repo, "rev-parse", "HEAD").decode().strip()
+
+    def built(self):
+        def reader(kind):
+            def read(five_hour, week):
+                self.read.append((kind, five_hour, week))
+                return self.quotas[kind](five_hour, week)
+
+            return read
+
+        workers = {"alpha": self.worker, "beta": self.beta}
+        return {kind: Built(workers[kind], reader(kind)) for kind in self.kinds}
+
+    def second_task(self):
+        self.store.add_task(
+            "u", title="Title", base_commit=self.base, contract="code", prompt="Do it.",
+            branch="botbattery/u", limits={}, rerun_of="t", coder_model="other",
+        )
+
+    def tables(self):
+        names = self.store._rows("SELECT name FROM sqlite_master WHERE type = 'table'")
+        return {row[0]: [tuple(r) for r in self.store._rows(f"SELECT * FROM {row[0]}")]
+                for row in names}
+
+
+class TwoKindsTests(TwoKindsCase):
+    def test_each_role_is_started_by_its_worker_with_its_model(self):
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual([s.spec.model for s in self.worker.sessions], ["a-model"])
+        self.assertEqual([s.spec.model for s in self.beta.reviews], ["b-model"])
+        self.assertEqual((self.worker.reviews, self.beta.sessions), ([], []))
+        self.assertEqual([run.model for run in self.store.runs("t")], ["a-model", "b-model"])
+
+    def test_a_repair_after_a_review_stays_in_the_coders_session(self):
+        self.worker.turn = changed_turn
+        self.beta.review = changes_once
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        (session,) = self.worker.sessions
+        self.assertEqual(len(session.prompts), 2)
+        self.assertEqual((len(self.beta.reviews), self.worker.reviews), (2, []))
+
+    def test_a_rerun_with_another_coder_model_is_still_of_the_coders_kind(self):
+        self.second_task()
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
+        self.assertEqual([s.spec.model for s in self.worker.sessions], ["other"])
+        self.assertEqual(self.beta.sessions, [])
+        self.assertEqual([s.spec.model for s in self.beta.reviews], ["b-model"])
+
+    def test_a_missing_kind_raises_and_changes_nothing(self):
+        self.kinds = ("alpha",)
+        self.restart()
+        before = self.tables()
+        with self.assertRaisesRegex(
+            EngineError, "task t needs a worker of kind 'beta', which was not built"
+        ):
+            self.engine.run_task("t")
+        self.assertEqual(self.tables(), before)
+        self.assertEqual((self.read, self.worker.sessions), ([], []))
+
+
+class TwoKindsRecoveryTests(TwoKindsCase):
+    def kill_in_checking(self, task="t"):
+        def die():
+            raise Crash
+
+        self.runner.during = die
+        with self.assertRaises(Crash):
+            self.engine.run_task(task)
+        self.runner.during = lambda: None
+
+    def kill_in_reviewing(self, task="t"):
+        def die(number, session):
+            raise Crash
+
+        self.beta.review = die
+        with self.assertRaises(Crash):
+            self.engine.run_task(task)
+        self.beta.review = approve
+
+    def recover_without_beta(self, state):
+        def die(number, session):
+            raise Crash
+
+        self.second_task()
+        self.restart()
+        self.worker.turn = die
+        with self.assertRaises(Crash):
+            self.engine.run_task("u")
+        self.kinds = ("alpha",)
+        checks, reviews = self.runner.calls, len(self.beta.reviews)
+        self.restart().recover()
+        self.assertEqual(self.store.task("t").state, State.READY)
+        self.assertIn(  # the saved work is named after it
+            f"the harness stopped while {state}, and no worker of kind 'beta' was built;",
+            self.reason(),
+        )
+        self.assertEqual((self.runner.calls, len(self.beta.reviews)), (checks, reviews))
+        self.assertEqual(self.store.task("u").state, State.READY)
+        self.assertEqual(self.engine.unrecovered, {})
+
+    def test_in_checking_without_the_reviewers_kind_the_run_is_interrupted(self):
+        self.kill_in_checking()
+        self.recover_without_beta("checking")
+
+    def test_in_reviewing_without_the_reviewers_kind_the_run_is_interrupted(self):
+        self.kill_in_reviewing()
+        self.recover_without_beta("reviewing")
+
+    def recover_without_alpha(self):
+        self.kinds = ("beta",)
+        reviews = len(self.beta.reviews)
+        self.restart().recover()
+        self.assertEqual(len(self.beta.reviews), reviews + 1)
+        self.assertEqual(self.store.task("t").state, State.ACCEPTED)
+
+    def test_in_checking_the_coders_kind_is_not_needed(self):
+        self.kill_in_checking()
+        self.recover_without_alpha()
+
+    def test_in_reviewing_the_coders_kind_is_not_needed(self):
+        self.kill_in_reviewing()
+        self.recover_without_alpha()
 
 
 class TakenAndKeptTests(Case):

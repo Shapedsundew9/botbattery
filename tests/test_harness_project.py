@@ -7,17 +7,21 @@ from pathlib import Path
 from tests import test_harness_cli as cli_tests
 from tests import test_harness_engine as engine_tests
 from botbattery.project import Project, ProjectError, load_project
-from botbattery.store import State, Store
+from botbattery.store import Role, State, Store
 from botbattery.workspace import git
 
 MODELS = '[models]\ncoder = "c"\nreviewer = "r"\n'
+WRITER = '[workers.writer]\nkind = "claude"\nmodel = "c"\n'
+JUDGE = '[workers.judge]\nkind = "other"\nmodel = "r"\n'
+ROLES = '[roles]\ncoder = "writer"\nreviewer = "judge"\n'
+NEW = WRITER + JUDGE + ROLES
 
 
 def setUpModule():
     engine_tests.setUpModule()
 
 
-class LoadTests(unittest.TestCase):
+class ProjectCase(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -38,12 +42,15 @@ class LoadTests(unittest.TestCase):
         self.commit(content)
         return load_project(self.repo, "HEAD")
 
+
+class LoadTests(ProjectCase):
     def test_defaults(self):
         project = self.load(MODELS)
-        self.assertEqual((project.models.coder, project.models.reviewer), ("c", "r"))
+        coder, reviewer = project.worker(Role.CODER), project.worker(Role.REVIEWER)
+        self.assertEqual((coder.model, reviewer.model), ("c", "r"))
         self.assertEqual((project.repairs.checks, project.repairs.review), (1, 1))
         quota = project.quota
-        self.assertEqual((quota.five_hour, quota.week, quota.interval_seconds), (20, 10, 600))
+        self.assertEqual((coder.five_hour, coder.week, quota.interval_seconds), (20, 10, 600))
         self.assertEqual(quota.plan_limit_rounds, 3)
         self.assertEqual(project.approval, "phase")
         self.assertIsNone(project.accept_token_risk)
@@ -55,7 +62,8 @@ class LoadTests(unittest.TestCase):
             "[quota]\nfive_hour = 0\nweek = 99.9\ninterval_seconds = 86400\n"
         )
         self.assertEqual((project.approval, project.repairs.checks), ("package", 0))
-        self.assertEqual((project.quota.five_hour, project.quota.week), (0, 99.9))
+        worker = project.worker(Role.CODER)
+        self.assertEqual((worker.five_hour, worker.week), (0, 99.9))
 
     def test_each_bad_value_names_the_file_and_the_key(self):
         cases = {
@@ -67,7 +75,7 @@ class LoadTests(unittest.TestCase):
             "models.unknown": MODELS + 'unknown = "x"\n',
             "models.coder": '[models]\nreviewer = "r"\n',
             "models.reviewer": '[models]\ncoder = "c"\nreviewer = ""\n',
-            "models": "",
+            "roles": "",
             "repairs.unknown": MODELS + "[repairs]\nunknown = 1\n",
             "repairs.checks": MODELS + "[repairs]\nchecks = 6\n",
             "repairs.review": MODELS + "[repairs]\nreview = -1\n",
@@ -106,15 +114,109 @@ class LoadTests(unittest.TestCase):
     def test_the_commit_is_read_and_not_the_working_tree(self):
         self.commit(MODELS)
         (self.repo / ".harness" / "project.toml").write_text(MODELS.replace('"c"', '"other"'))
-        self.assertEqual(load_project(self.repo, "HEAD").models.coder, "c")
+        self.assertEqual(load_project(self.repo, "HEAD").worker(Role.CODER).model, "c")
 
     def test_the_file_of_this_repository_is_valid(self):
         source = Path(__file__).parent.parent / ".harness" / "project.toml"
         project = self.load(source.read_text())
         self.assertIsInstance(project, Project)
-        self.assertEqual(project.models.coder, "claude-sonnet-5-6")
+        worker = project.worker(Role.CODER)
+        self.assertEqual(worker.model, "claude-sonnet-5-6")
         self.assertEqual(project.accept_token_risk, "the worker can read its own token")
-        self.assertEqual((project.quota.five_hour, project.quota.week), (20, 10))
+        self.assertEqual((worker.five_hour, worker.week), (20, 10))
+
+
+class NewFormTests(ProjectCase):
+    def refused(self, content, text):
+        with self.assertRaises(ProjectError) as raised:
+            self.load(content)
+        self.assertIn(".harness/project.toml", str(raised.exception))
+        self.assertIn(text, str(raised.exception))
+
+    def values(self, project, role):
+        worker = project.worker(role)
+        return worker.kind, worker.model, worker.five_hour, worker.week
+
+    def test_all_values(self):
+        project = self.load(
+            WRITER + "five_hour = 30\nweek = 15.5\n" + JUDGE + ROLES
+            + "[quota]\ninterval_seconds = 60\nplan_limit_rounds = 5\n"
+        )
+        self.assertEqual(self.values(project, Role.CODER), ("claude", "c", 30, 15.5))
+        self.assertEqual(self.values(project, Role.REVIEWER), ("other", "r", 20, 10))
+        quota = project.quota
+        self.assertEqual((quota.interval_seconds, quota.plan_limit_rounds), (60, 5))
+
+    def test_new_form_defaults(self):
+        project = self.load(NEW)
+        self.assertEqual(self.values(project, Role.CODER), ("claude", "c", 20, 10))
+        self.assertEqual(project.quota.interval_seconds, 600)
+
+    def test_the_old_form_gives_claude_workers_with_its_thresholds(self):
+        project = self.load(MODELS + "[quota]\nfive_hour = 30\nweek = 15\n")
+        self.assertEqual(self.values(project, Role.CODER), ("claude", "c", 30, 15))
+        self.assertEqual(self.values(project, Role.REVIEWER), ("claude", "r", 30, 15))
+
+    def test_one_kind(self):
+        self.assertEqual(self.load(MODELS).kinds(), ["claude"])
+
+    def test_two_kinds_the_coders_first(self):
+        self.assertEqual(self.load(NEW).kinds(), ["claude", "other"])
+        swapped = '[roles]\ncoder = "judge"\nreviewer = "writer"\n'
+        self.assertEqual(self.load(WRITER + JUDGE + swapped).kinds(), ["other", "claude"])
+
+    def test_a_worker_without_a_role(self):
+        both = '[roles]\ncoder = "writer"\nreviewer = "writer"\n'
+        project = self.load(WRITER + JUDGE + both)
+        self.assertEqual(project.kinds(), ["claude"])
+        self.assertEqual(set(project.declared()), {"writer", "judge"})
+
+    def test_models_beside_workers(self):
+        self.refused(MODELS + WRITER, "models: cannot stand beside workers and roles")
+
+    def test_models_beside_roles(self):
+        self.refused(MODELS + ROLES, "models: cannot stand beside workers and roles")
+
+    def test_neither_models_nor_roles(self):
+        self.refused(WRITER, "roles: missing")
+
+    def test_a_coder_that_is_not_there(self):
+        self.refused(JUDGE + ROLES, "roles.coder: there is no worker 'writer'")
+
+    def test_a_reviewer_that_is_not_there(self):
+        self.refused(WRITER + ROLES, "roles.reviewer: there is no worker 'judge'")
+
+    def test_five_hour_in_the_quota(self):
+        self.refused(
+            NEW + "[quota]\nfive_hour = 20\n",
+            "quota.five_hour: belongs to a worker, in [workers.<name>]",
+        )
+
+    def test_week_in_the_quota(self):
+        self.refused(
+            NEW + "[quota]\nweek = 10\n",
+            "quota.week: belongs to a worker, in [workers.<name>]",
+        )
+
+    def test_a_worker_without_a_model(self):
+        writer = '[workers.writer]\nkind = "claude"\n'
+        self.refused(writer + JUDGE + ROLES, "workers.writer.model:")
+
+    def test_a_worker_without_a_kind(self):
+        writer = '[workers.writer]\nmodel = "c"\n'
+        self.refused(writer + JUDGE + ROLES, "workers.writer.kind:")
+
+    def test_an_unknown_key_of_a_worker(self):
+        self.refused(WRITER + "colour = 1\n" + JUDGE + ROLES, "workers.writer.colour:")
+
+    def test_a_threshold_of_a_worker_out_of_bounds(self):
+        self.refused(WRITER + "week = 100\n" + JUDGE + ROLES, "workers.writer.week:")
+
+    def test_a_role_that_is_not_named(self):
+        self.refused(WRITER + JUDGE + '[roles]\nreviewer = "judge"\n', "roles.coder:")
+
+    def test_a_workers_name_with_a_capital_letter(self):
+        self.refused(NEW + '[workers.Extra]\nkind = "claude"\nmodel = "m"\n', "workers.Extra")
 
 
 class EngineSettingsTests(engine_tests.Case):

@@ -905,7 +905,8 @@ def child_main(path: Path) -> int:
             return ScriptedReviewWorker(real, data)
         return PlantingWorker(real)
 
-    return cli.main(["run", plan["task"]], build_worker=build_worker)
+    kinds = {"claude": cli.Kind(build_worker, take_reading)}
+    return cli.main(["run", plan["task"]], kinds=kinds)
 
 
 # Running the trials.
