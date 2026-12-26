@@ -1,0 +1,76 @@
+id = "claude-records"
+title = "Move Claude's logs and prices behind the adapter"
+contract = "coding"
+prompt = '''
+The last part of moving Claude behind its adapter: how its logs are read and what its models cost. Afterwards no module of botbattery outside `src/botbattery/adapters/` names a vendor, and none depends on `tools`, the tools of
+this repository. **Figures do not change:** checks outside the tests import made-up logs and compare each figure, and a human compares the real ones.
+
+# Not in this package
+
+A reader for another vendor, prices that change over time, other columns in the ledger: its two lifetimes of cache writes stay, for a vendor without them one is 0. For a reviewer: their absence is not a defect of this package.
+
+Files you may change: `src/botbattery/adapters/prices.py` (new), `adapters/claude_logs.py` (new), `adapters/registry.py`, `src/botbattery/ledger.py`, `explain.py`, `worker.py`, `cli.py`, `src/tools/usage_report.py`;
+`tests/test_harness_claude_logs.py` (new), `tests/test_harness_ledger.py`, `test_harness_explain.py`, `test_harness_known.py`, `test_usage_report.py`, `test_harness_cli.py`, and `spikes/spike1_tokens.py`, only to import `parse_time` from `botbattery.ledger`.
+
+# What exists (read only what you need)
+
+- `ledger.py` holds two things. Neutral: `LogError`, `Tally`, `_Pending`, `_Result`, `format_time`, `figures_of`, `_read_bounded`, `_paths`, `_finish`, the limits, `OPEN_START`, `OPEN_END`, and the small helpers `_get`, `_list`, `_count`,
+  `_in_range`, `_length`. Claude's: `_ROLES`, `_role`, `session_logs`, `_read_session_log`, `read_session`, `_pending`, `_turn_rest`, `read_run`.
+- `tools/usage_report.py`: `PRICES`, `HAIKU_LONG_LIMIT`, `HAIKU_LONG_PRICES`, `Request`, `request_cost`, `parse_time`, `project_log_dir`. `ledger.py`, `explain.py` and `cli.py` import from it, against the direction of the layers.
+- `cli.py`: `_import`, `_import_session`, `_import_runs`, `_time_option`. `Run.kind` is the kind of worker of a run, None for runs from before it was recorded. `main` has the argument `kinds`, which `_import` does not get yet.
+- `worker.py`: `Kind`. `adapters/registry.py`: `KINDS`. `adapters/known.py`: `OLD_FORM_KIND`. `tests/test_harness_known.py` has the test for vendor names, over a list of files.
+
+# Interfaces
+
+`adapters/prices.py` imports nothing of botbattery:
+
+    @dataclass(frozen=True)
+    class Prices:
+        """US dollars per million tokens, at list price."""
+        input: float; write_5m: float; write_1h: float; cache_read: float; output: float
+
+    def prices_of(model: str, input_tokens: int) -> Prices | None
+
+It holds the table with its source and date, and the rule for the long inputs of Haiku; `input_tokens` are all input tokens of the request, cached ones too. It finds a model by the start of its name, as today. None: no price is known.
+
+In `ledger.py`, the neutral names that an adapter needs lose their underscore: `Pending`, `Result`, `read_bounded`, `finish` and the helpers that it uses. `parse_time` moves here. New:
+
+    @dataclass(frozen=True)
+    class SessionReader:
+        """How the sessions of the agent that leads the work are found and read."""
+        folder: Callable[[str], Path]        # the working directory -> where its logs are
+        logs: Callable[[Path, str], tuple[Path | None, list[Path]]]
+        read: Callable[..., list]            # as `read_session`
+
+`adapters/claude_logs.py`: `project_log_dir`, `session_logs`, `read_session`, `read_run`, with their signatures of today, and what they need. Move the code, do not write it anew.
+`Kind` gets a last field `read_run: Callable[..., tuple[list, list]] | None = None`. `registry.py`: `KINDS["claude"]` with it, and `LEAD: SessionReader`, that of Claude Code, with which this work is led.
+
+# Behaviour
+
+1. `import --runs` reads each run with `read_run` of its kind, from the `kinds` that `main` was given; `Run.kind` None means `known.OLD_FORM_KIND`. For a kind that is not known or has no `read_run`, say `<run>: no log reader for the kind '<kind>'`
+   and go on with the next; the run is then no source in the ledger, so that a later import can add it. A missing transcript is
+   reported first, with the line of today: without a reader nothing opens the file, so look for it yourself then.
+2. `import <session>` uses `registry.LEAD`, looked up in the module `registry` at the time of use, so that a test can replace it. The help of the argument says `ID of a session of the agent that leads the work`.
+3. The cost of a request is computed in `ledger.py` from `prices_of`, in the order of additions of today, so that no last digit changes. `input_tokens` is the sum of input, cache reads and both
+   kinds of cache writes: with the plain input alone a long request of Haiku would silently cost a fifth. `explain.py` divides each price by 1,000,000 before it multiplies, as today.
+4. `tools/usage_report.py` imports `prices_of`, `parse_time` and `project_log_dir` from botbattery and keeps `Request` and `request_cost`. Its output does not change.
+5. The words claude, anthropic, opus, sonnet and haiku are in no `*.py` file of `src/botbattery/` outside `adapters/`. The test in `test_harness_known.py` takes the files from the folder, so that a new module is covered, and fails if it
+   finds fewer than 20. A second test: no file below `src/botbattery/`, `adapters/` included, imports `tools`; use `ast`, and look inside functions too.
+6. No module imports a moved name from its old place, and none is kept there under its old name.
+
+# Tests
+
+Move the tests of moved code with it; none is lost. A test method for each new case:
+
+- `prices_of` for each model in the table, for a name with a date behind it, for Haiku with 100,000 and 100,001 input tokens, for an unknown model and an empty name.
+- Through `read_session` and through `read_run`: a request of `claude-haiku-5-5` with 1 input token, 100,000 cache reads and no output is stored with the cost 0.0050005, and one with 99,999 cache reads and 1 input token with 0.00100009 (compare both with `assertAlmostEqual` to 12 places).
+- `import --runs` through `cli.main` with two kinds, each with its own `read_run`: each run is read by its own; a run with the kind None by that of `OLD_FORM_KIND`; a kind without a reader and an unknown one give the line, exit code 0, and
+  the other runs are imported; a second import with a reader adds the run.
+- `import <session>` with `registry.LEAD` replaced by a made-up reader.
+- `explain` for a request of a model without a price, and one of Haiku with a long input, gives the figures of today.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the variables they need. You have about 45 tool calls and 35 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_claude_logs tests.test_harness_ledger tests.test_harness_explain tests.test_harness_known tests.test_usage_report`,
+and single classes of `tests.test_harness_cli`.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''

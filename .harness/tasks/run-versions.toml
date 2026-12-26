@@ -1,0 +1,75 @@
+id = "run-versions"
+title = "Record with each run what it ran on"
+contract = "coding"
+prompt = '''
+Each run of a worker is stored with the kind of worker, the ID of the image it ran in, and the version of botbattery. `botbattery compare` shows where these differ between tasks, in place of saying
+that they are not recorded.
+
+# Not in this package
+
+Reading logs by kind, moving logs and prices behind an adapter (both in the next package), the image of the checks, versions in `status`, `show` or the report of a phase. For a reviewer: their absence is
+not a defect of this package.
+
+Files you may change: `src/botbattery/version.py` (new), `store.py`, `engine.py`, `containers.py`, `worker.py`, `cli.py`, `compare.py`; `tests/test_harness_version.py` (new), `tests/test_harness_store.py`,
+`test_harness_engine.py`, `test_harness_containers.py`, `test_harness_claude.py`, `test_harness_compare.py`, `test_harness_cli.py`, `test_harness_phase.py`; `README.md`.
+
+# What exists (read only what you need)
+
+- `store.py`: `_SCHEMA_VERSION`, now 6, and `_STEPS`; `Run`; `start_run(task_id, reason, *, model)`, which calls `transition(..., model=)`; `start_review(coder_run_id, *, model)`. A test there uses a version that is not known
+  yet: raise it to 8.
+- `engine.py`: `_attempt` starts the coder's run, `_one_review` the reviewer's; `_work` and `_ask` start the sessions; `project.worker(role).kind`; `refuse_all`, the default of `Built.decide`. `worker.py`: `Kind.decide` has a
+  default of its own that does the same.
+- `containers.py`: `ContainerWorker._start` runs `docker image inspect --format {{.Id}} <image>` before `docker run`, only to see that the image is there, and `_ContainerSession`.
+- `cli.py`: `_harness` and `_phase` construct the engine; `DISTRIBUTION`; `_VersionAction` prints `importlib.metadata.version`.
+- `compare.py`: `_inputs`, whose order is the order of `differences`; `NOT_RECORDED`.
+
+# Schema version 7, as one new step
+
+    ALTER TABLE runs ADD COLUMN kind TEXT
+    ALTER TABLE runs ADD COLUMN image TEXT
+    ALTER TABLE runs ADD COLUMN botbattery TEXT
+
+`Run` gets `kind`, `image` and `botbattery`, each `str | None`, as its last fields. NULL means that it was not recorded: the step fills in nothing for old runs, not even the kind.
+
+# Interfaces
+
+- `Store.start_run(..., *, model=None, kind=None, botbattery=None)` and `Store.start_review(..., *, model, kind=None, botbattery=None)`: stored with the row of the run, in the same transaction.
+- `Store.set_image(run_id, image)`: for an open run; UnknownRun if there is none with this ID, WrongState if it has ended.
+- `version.code_version() -> str`: `<version>+<hash>`. The version is that of the installed distribution, `unknown` if it is not installed. The hash is the first 12 characters of a SHA-256 over all `*.py` files of the
+  package `botbattery`, those in subfolders too: sorted by relative path in POSIX form, and for each the path, its length, the content and its length, so that text cannot move from one file to the next without a change.
+  `__pycache__` and files that are no Python source do not count. The number alone would say nothing: it has been 0.1.0 all along. If a file cannot be read, the hash is `unreadable`.
+- `Engine(..., version: str | None = None)`, a keyword. `run`, `rerun` and `phase` call `code_version()` once, at their start and before they open the store for the first time: later the files on disk
+  may be others than the code that runs.
+- A session may have an attribute `image: str | None`. The engine reads it with `getattr(session, "image", None)`, as workers without a container have none.
+
+# Behaviour
+
+1. `ContainerWorker._start` takes the ID from the output of `docker image inspect`. If the whole output, stripped, matches `sha256:[0-9a-f]{64}`, `docker run` starts that ID in place of the name, so that the record is true
+   even if the name is given to a new image between the two commands, and the session's `image` is the ID. Otherwise all is as today: `docker run` gets the name, and `image` is None.
+2. The engine stores the image directly after the session has started, for the coder and the reviewer. A run whose worker did not start has none. An error of the store there is treated like any other error of the store in
+   that place: the session is closed and the container removed.
+3. A re-run, a repair and a recovery need nothing of their own: a review that recovery starts is a new run with the version of the code that runs now.
+4. `compare` has three more inputs after `reviewer`: `worker kind`, `worker image` and `botbattery`. The value of a task is the sorted, distinct values of all its runs, those of the reviewers too, joined with `, `. A run without one counts as `(not recorded)`, and a
+   task without runs is `(none)`. An image is shown as `sha256:` and 12 characters; the difference is decided on the whole ID. If two tasks differ only behind these 12 characters, show the whole IDs of all.
+5. `NOT_RECORDED` has one entry left: `which version of a model its vendor ran`.
+6. `refuse_all` moves to `worker.py` and is the default of `Kind.decide` and of `Built.decide`.
+
+# Tests
+
+A test method for each case. Tests of an upgrade write the old schema out as SQL, like the ones there.
+
+- Store: the upgrade from version 6 keeps every value, gives NULL in the new columns and the schema of a new file; both kinds of run with and without the new values; `set_image` for an open, an ended and an unknown run.
+- Version: a change of one byte, a renamed file, text moved from the end of one file to the start of the next, a new file in a subfolder: each changes the hash; a `.pyc` file, a text file and the order of the folder do not.
+  Not installed; an unreadable file. Use a made-up folder: give the function that does the work the folder as an argument.
+- Container: the ID is what `docker run` gets, and `image` of the session; output that is empty, two lines, or no ID.
+- Engine: both runs have their kind, image and version, with two kinds of worker whose sessions have different images; a session without `image`; a worker that does not start; an error of the store at `set_image` closes the session.
+- Through `cli.main`, once for `run` and once for `phase`: the version in the database is the one that `code_version` gave, called once.
+- Compare: the same and different images; two tasks that differ only in the image of a reviewer's run; two that differ only in the kind; two that differ only at their end; a task with recorded and unrecorded runs; one without runs; the exact text of `not_recorded`.
+
+In `README.md`, the text about `compare` says what is compared; add the three.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the variables they need. You have about 40 tool calls and 35 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_version tests.test_harness_compare tests.test_harness_containers`, and single classes of
+`tests.test_harness_store`, `tests.test_harness_engine`, `tests.test_harness_cli` and `tests.test_harness_phase`, which are slow as a whole.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''

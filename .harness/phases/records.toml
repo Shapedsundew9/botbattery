@@ -1,0 +1,765 @@
+# The last packages of WP-5.3 in docs/vision/phase5-plan.md. Start it from a clean tree:
+# botbattery phase .harness/phases/records.toml
+id = "records"
+title = "Claude behind its adapter: its records"
+tasks = [
+    ".harness/tasks/run-versions.toml",
+    ".harness/tasks/claude-records.toml",
+]
+
+# The exit checks run on the last commit. The first is the check of .harness/contracts/coding.toml,
+# which explains it. Only FEWEST_TESTS is higher: 991 tests ran before this phase.
+[[checks]]
+name = "unit"
+command = ["sh", "-c", 'rm -f /tmp/all-tests-ran; python3 -P -c "$1" && test -e /tmp/all-tests-ran', "sh", """
+import os, site, sys, unittest
+from pathlib import Path
+
+LEFT_OUT = ("test_hooks_from_configuration_do_not_run", "test_every_push_fails")
+FEWEST_TESTS = 980
+
+packages = Path(site.getusersitepackages())
+packages.mkdir(parents=True, exist_ok=True)
+(packages / "tree.pth").write_text(os.getcwd() + "/src\\n")
+os.environ["PYTHONSAFEPATH"] = "1"
+sys.path += [os.getcwd() + "/src", os.getcwd()]
+
+def cases(suite):
+    for item in suite:
+        yield from cases(item) if isinstance(item, unittest.TestSuite) else [item]
+
+# By name and not by `discover`, which would put the tree's folder first on `sys.path`.
+names = sorted(f"tests.{path.stem}" for path in Path("tests").glob("test_*.py")
+               if not path.stem.startswith("test_spike_"))
+found = unittest.defaultTestLoader.loadTestsFromNames(names)
+suite = unittest.TestSuite(t for t in cases(found) if not t.id().endswith(LEFT_OUT))
+result = unittest.TextTestRunner().run(suite)
+if result.testsRun < FEWEST_TESTS:
+    print(f"only {result.testsRun} tests ran, at least {FEWEST_TESTS} are expected")
+elif result.wasSuccessful():
+    Path("/tmp/all-tests-ran").touch()
+"""]
+timeout_seconds = 900
+
+# Whole tasks with two made-up kinds of worker, from the phases `roles` and `adapter`.
+[[checks]]
+name = "roles"
+command = ["python3", "-P", "-c", '''
+import contextlib, functools, io, os, subprocess, sys, tempfile
+from pathlib import Path
+
+sys.path.append(os.getcwd() + "/src")
+from botbattery import cli
+from botbattery.checks import CheckResult, CheckStatus
+from botbattery.quota import Reading
+from botbattery.store import Role, Store
+from botbattery.worker import StopReason, TurnResult, Usage
+
+SECRETS = {"alpha": "made-up-secret-4711", "beta": "made-up-secret-4712"}
+now = [0.0]  # a wait takes no time
+cli.Engine = functools.partial(cli.Engine, clock=lambda: now[0])
+wrong = []
+
+def expect(name, good, output=""):
+    print("right:" if good else "WRONG:", name)
+    if not good:
+        wrong.append(name)
+        print(output)
+
+class Session:
+    def __init__(self, fake, spec, handlers):
+        self.fake, self.spec, self.handlers = fake, spec, handlers
+        if fake.name == "alpha":
+            self.image = "made-up-image"
+
+    def prompt(self, text, *, seconds, turns, tokens=None):
+        if self.spec.role == Role.REVIEWER:
+            self.handlers.submit({"answer": "approve", "findings": []})
+        else:
+            (self.spec.clone / "work.txt").write_text("good")
+            logs = self.spec.clone / ".git" / f"{self.fake.name}-logs"
+            logs.mkdir(exist_ok=True)
+            (logs / "x.jsonl").write_text('{"made": "up"}\n')
+            for tool in ("alpha-tool", "beta-tool"):
+                self.fake.log.append(("allowed", tool, self.handlers.permission(tool, {})))
+            self.handlers.submit({"outcome": "done", "summary": f"did it {' '.join(SECRETS.values())}", "files_changed": ["work.txt"],
+                                  "contract_version": 1})
+        return TurnResult(StopReason.FINISHED, Usage(10, 5), turns=1)
+
+    def close(self):
+        pass
+
+class Fake:
+    """A kind of worker, its quota and what was asked of both."""
+    def __init__(self, name, log, statuses=("ok",), secret=None):
+        self.name, self.log, self.statuses = name, log, list(statuses)
+        if secret:
+            self.secrets = lambda: [secret]
+
+    def start(self, spec, handlers):
+        self.log.append(("start", self.name, str(spec.role), spec.model))
+        return Session(self, spec, handlers)
+
+    def build(self, config, project, data):
+        self.log.append(("build", self.name))
+        return self
+
+    def decide(self, tool, data, *, workspace_root, in_container):
+        return tool == f"{self.name}-tool" and workspace_root == "/work" and in_container is True
+
+    def read(self, five_hour, week):
+        self.log.append(("quota", self.name, five_hour, week))
+        status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        return Reading(status, 50, 50, reason="made up")
+
+class Checks:
+    def run(self, check, tree_tar, output_path):
+        output_path.write_text("fine")
+        return CheckResult(check.name, CheckStatus.PASSED, 0, 0.0, "fine", output_path)
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), "-c", "user.name=u", "-c", "user.email=u@example.invalid", *args],
+                          capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"git {args} failed: {done.stderr}")
+    return done.stdout.strip()
+
+def repository(folder, project):
+    repo = Path(folder).resolve() / "repo"
+    (repo / ".harness/contracts").mkdir(parents=True)
+    (repo / ".harness/contracts/code.toml").write_text(
+        'version = 1\nprotected = [".harness/**"]\n[limits]\nminutes = 5\nturns = 20\ntokens = 10000\n'
+        '[[checks]]\nname = "unit"\ncommand = ["true"]\ntimeout_seconds = 5\n')
+    (repo / ".harness/project.toml").write_text(project)
+    (repo / ".gitignore").write_text(".botbattery/\n")
+    (repo.parent / "task.toml").write_text('id = "t"\ntitle = "T"\ncontract = "code"\nprompt = "Do it."\n')
+    git(repo, "init", "--quiet", "--initial-branch=main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "x")
+    return repo
+
+def command(repo, log, kinds, *argv):
+    out = io.StringIO()
+    def sleep(seconds):
+        now[0] += seconds
+        log.append(("sleep",))
+    with contextlib.chdir(repo), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        code = cli.main(
+            [str(arg) for arg in argv], build_check_runner=lambda config, run_id: Checks(),
+            stop_containers=lambda run_id: None, sleep=sleep,
+            config_path=repo.parent / "none.toml",
+            **({"kinds": {name: cli.Kind(fake.build, fake.read, fake.decide, (".git", f"{name}-logs")) for name, fake in kinds.items()}} if kinds else {}))
+    return code, out.getvalue()
+
+def case(project, statuses=None, names=("alpha", "beta"), then=()):
+    """Run the task once in a new repository. Return code, output, log, repository."""
+    folder = tempfile.mkdtemp()
+    repo, log = repository(folder, project), []
+    kinds = {name: Fake(name, log, (statuses or {}).get(name, ("ok",)), SECRETS.get(name)) for name in names}
+    code, out = command(repo, log, kinds, "run", repo.parent / "task.toml")
+    for argv in then:
+        log.append(("then",))
+        code, more = command(repo, log, kinds, *argv)
+        out += more
+    return code, out, log, repo
+
+def of(log, what):
+    return [entry[1:] for entry in log if entry[0] == what]
+
+WORKERS = """
+[workers.one]
+kind = "alpha"
+model = "model-a"
+five_hour = 30
+week = 15
+[workers.two]
+kind = "beta"
+model = "model-b"
+five_hour = 7
+week = 3
+"""
+NEW = WORKERS + '[roles]\ncoder = "one"\nreviewer = "two"\n'
+OLD = '[models]\ncoder = "c"\nreviewer = "r"\n[quota]\nfive_hour = 25\n'
+
+code, out, log, repo = case(NEW)
+expect("two kinds: accepted", code == 0, out)
+expect("each role has its kind and model", of(log, "start") == [("alpha", "coder", "model-a"), ("beta", "reviewer", "model-b")], log)
+expect("each quota has its thresholds, before the coder",
+       log[2:4] == [("quota", "alpha", 30, 15), ("quota", "beta", 7, 3)] and len(of(log, "quota")) == 2, log)
+expect("the coder's calls are judged by its own kind", of(log, "allowed") == [("alpha-tool", True), ("beta-tool", False)], log)
+copies = [path.read_text() for path in repo.glob(".botbattery/runs/*/logs/**/x.jsonl")]
+expect("the log of the coder is copied", len(copies) == 1 and '"made"' in copies[0], copies)
+if code == 0:
+    files = b"".join(path.read_bytes() for path in (repo / ".botbattery").rglob("*") if path.is_file())
+    message = git(repo, "log", "-1", "--format=%B", "botbattery/t")
+    for kind, secret in SECRETS.items():
+        expect(f"the secret of {kind} is nowhere", secret.encode() not in files and secret not in out + message)
+    with Store.open_readonly(repo / ".botbattery/harness.db") as store:
+        expect("the models are in the runs", [run.model for run in store.runs("t")] == ["model-a", "model-b"])
+        expect("the kinds and the version are in the runs", [run.kind for run in store.runs("t")] == ["alpha", "beta"]
+               and len({run.botbattery for run in store.runs("t")}) == 1 and len(store.runs("t")[0].botbattery.partition("+")[2]) == 12
+               and [run.image for run in store.runs("t")] == ["made-up-image", None], store.runs("t"))
+
+code, out, log, repo = case(NEW, {"beta": ("pause", "ok")})
+first = log.index(("start", "alpha", "coder", "model-a")) if of(log, "start") else 0
+expect("the reviewer's limit stops the coder from starting", code == 0 and ("sleep",) in log[:first]
+       and [entry[0] for entry in of(log[:first], "quota")] == ["alpha", "beta", "alpha", "beta"], log)
+expect("the wait names the kind", "beta: " in out, out)
+
+code, out, log, repo = case(WORKERS + '[roles]\ncoder = "one"\nreviewer = "one"\n')
+expect("one kind for both roles is built and read once, the other never",
+       code == 0 and of(log, "build") == [("alpha",)] and of(log, "quota") == [("alpha", 30, 15)]
+       and [entry[1:] for entry in of(log, "start")] == [("coder", "model-a"), ("reviewer", "model-a")], (out, log))
+
+code, out, log, repo = case(NEW, then=[("rerun", "t", "--coder", "other")])
+expect("a re-run changes the model and not the kind",
+       code == 0 and of(log[log.index(("then",)):], "start") == [("alpha", "coder", "other"), ("beta", "reviewer", "model-b")], (out, log))
+
+code, out, log, repo = case(OLD, names=("claude",))
+expect("the old form works", code == 0 and of(log, "quota") == [("claude", 25, 10)]
+       and of(log, "start") == [("claude", "coder", "c"), ("claude", "reviewer", "r")], (out, log))
+
+for name, project, text in (
+    ("an unknown kind", NEW.replace('"beta"', '"gamma"'), "workers.two: unknown kind 'gamma', known are: alpha, beta"),
+    ("an unknown kind without a role", NEW + '[workers.three]\nkind = "gamma"\nmodel = "m"\n', "workers.three: unknown kind 'gamma'"),
+    ("a worker that is not there", NEW.replace('reviewer = "two"', 'reviewer = "six"'), "roles.reviewer: there is no worker 'six'"),
+    ("an unknown role", NEW + 'tester = "one"\n', "roles.tester"),
+    ("both forms", '[models]\ncoder = "c"\nreviewer = "r"\n' + NEW, "models: cannot stand beside workers and roles"),
+    ("no form", 'approval = "phase"\n', "roles: missing"),
+    ("a threshold in [quota]", NEW + "[quota]\nweek = 10\n", "quota.week: belongs to a worker"),
+):
+    code, out, log, repo = case(project)
+    expect(f"refused: {name}", code == 2 and text in out and not log and not (repo / ".botbattery").exists(), (code, out, log))
+
+repo = repository(tempfile.mkdtemp(), OLD)
+code, out = command(repo, [], None, "run", repo.parent / "task.toml")
+expect("the real command knows claude and asks for the accepted risk",
+       sorted(cli.KINDS) == ["claude"] and code == 2 and "Q-5" in out and not (repo / ".botbattery").exists(), out)
+
+sys.exit(f"{len(wrong)} wrong: {wrong}" if wrong else 0)
+''']
+timeout_seconds = 300
+
+# What the code did before the phase `adapter`, and no vendor outside the adapters.
+[[checks]]
+name = "same"
+command = ["python3", "-P", "-c", '''
+import hashlib, importlib, json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+sys.path.append(os.getcwd() + "/src")
+TOKEN = "made-up-token-4711"
+os.environ["BOTBATTERY_WORKER_TOKEN"] = TOKEN
+os.environ["MADE_UP_VARIABLE"] = "must not get through"
+from botbattery import cli, workspace
+from botbattery.config import Config
+from botbattery.contract import Limits, parse_toml
+from botbattery.project import Project
+from botbattery.store import Role
+from botbattery.worker import Handlers, WorkerSpec
+
+wrong = []
+
+def expect(name, good, output=""):
+    print("right:" if good else "WRONG:", name)
+    if not good:
+        wrong.append(name)
+        print(output)
+
+# A Docker client that is also the agent: it writes down how it was called and all it is told.
+DOCKER = """#!%s
+import json, os, sys
+log = open(%r, "a")
+def note(kind, data):
+    log.write(json.dumps([kind, data]) + "\\n"); log.flush()
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0"} | message), flush=True)
+note("argv", sys.argv[1:])
+if sys.argv[1] != "run":
+    sys.exit(0)
+note("env", sorted(name for name in os.environ if name not in ("LC_CTYPE", "PWD", "SHLVL", "_")))
+note("token", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == %r)
+def ask(number, name, meta, data):
+    call = {"toolCallId": "c", "rawInput": data} | ({"name": name} if name else {})
+    call |= {"_meta": {"claudeCode": {"toolName": meta}}} if meta else {}
+    send({"id": number, "method": "session/request_permission", "params": {"sessionId": "s", "toolCall": call, "options": [
+        {"optionId": "yes", "name": "y", "kind": "allow_once"}, {"optionId": "no", "name": "n", "kind": "reject_once"}]}})
+def live(event, parent=None, session="s"):
+    send({"method": "_claude/sdkMessage", "params": {"sessionId": session, "message": {"type": "stream_event", "parent_tool_use_id": parent, "event": event}}})
+def start(name, i, o, r, w):
+    return {"type": "message_start", "message": {"id": name, "usage": {"input_tokens": i, "output_tokens": o, "cache_read_input_tokens": r, "cache_creation_input_tokens": w}}}
+for line in sys.stdin:
+    message = json.loads(line)
+    note("told", message)
+    method, number = message.get("method"), message.get("id")
+    if method == "initialize": send({"id": number, "result": {"protocolVersion": 1}})
+    elif method == "session/new": send({"id": number, "result": {"sessionId": "s"}})
+    elif method == "session/set_mode": send({"id": number, "result": {}})
+    elif method == "session/prompt":
+        live(start("m1", 3, 1, 100, 20)); live({"type": "message_delta", "usage": {"output_tokens": 40}})
+        live(start("m2", 5, 1, 200, 0), "sub"); live({"type": "message_delta", "usage": {"output_tokens": 9}}, "sub")
+        live({"type": "message_delta", "usage": {"output_tokens": 50}}); live(start("m3", 9, 9, 9, 9), session="other")
+        live({"type": "content_block_delta"})
+        ask(101, "Bash", None, {"command": "ls"}); ask(102, None, "Bash", {"command": "ls"}); ask(103, "Bash", "Read", {"command": "ls"})
+        ask(104, None, None, {"command": "ls"}); ask(105, "WebFetch", None, {"url": "x"}); prompt = number; answers = 0
+    elif number and number > 100:
+        answers += 1
+        if answers == 5:
+            send({"id": prompt, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 8, "outputTokens": 59, "cachedReadTokens": 300, "cachedWriteTokens": 20, "totalTokens": 387}}})
+"""
+kind = cli.KINDS["claude"]
+decide = getattr(kind, "decide", None) or importlib.import_module("botbattery.permissions").decide
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder).resolve()
+    clone = root / ".botbattery/clones/r1"
+    (clone / ".git").mkdir(parents=True)
+    docker, log, mounts = root / "docker", root / "log", root / "mountinfo"
+    docker.write_text(DOCKER % (sys.executable, str(log), TOKEN))
+    docker.chmod(0o755)
+    mounts.write_text(f"1 1 0:1 /d/volumes/botbattery/_data {root} rw - ext4 x rw\n")
+    project = parse_toml(Project, b'accept_token_risk = "the worker can read its own token"\n'
+        b'[workers.one]\nkind = "claude"\nmodel = "made-up-model"\n[roles]\ncoder = "one"\nreviewer = "one"\n', "project")
+    worker = kind.build(Config(), project, root)
+    worker.docker, worker.mountinfo, worker.log_folder = str(docker), mounts, None
+    asked, records, usages = [], [], []
+    def permission(name, data):
+        asked.append(name)
+        return decide(name, data, workspace_root="/work", in_container=True)
+    session = worker.start(
+        WorkerSpec("r1", clone, "/work", "made-up-model", Limits(minutes=5, turns=9, tokens=9000), Role.CODER, 60),
+        Handlers(permission, lambda data: {}, lambda what, data: records.append((what, data)), lambda: False,
+                 lambda usage: usages.append([usage.input, usage.output, usage.cache_read, usage.cache_write])))
+    settings = [(str(path.relative_to(clone)), json.loads(path.read_text())) for path in clone.rglob("*") if path.is_file()]
+    result = session.prompt("Do it.", seconds=30, turns=9)
+    session.close()
+    seen = [json.loads(line) for line in log.read_text().splitlines()]
+
+text = re.sub(r"[0-9a-f]{32}", "<id>", json.dumps([entry for entry in seen if entry[1] != ["x"]], sort_keys=True))
+text = re.sub(r'"id": [0-9]{6,}', '"id": 0', text)
+seen = json.loads(text)
+usage = result.usage
+FACTS = {
+    "the Docker commands": [data for what, data in seen if what == "argv"],
+    "the environment of the client, and the token": [[what, data] for what, data in seen if what in ("env", "token")],
+    "all that the agent is told": [data for what, data in seen if what == "told"],
+    "the settings file in the clone": settings,
+    "the tools that permission was asked for": asked,
+    "the live token counts": usages,
+    "the records of live messages": sum(what == "acp.received" and data.get("method") == "_claude/sdkMessage" for what, data in records),
+    "the result": [str(result.stop_reason), usage.input, usage.output, usage.cache_read, usage.cache_write, result.turns, result.complete],
+}
+
+PATHS = ["a", "/work/a", "/work", "/worka", "/etc/passwd", "../a", "a/../b", "~/a", "", " a", "a\nb", ".git/config", "x/.GIT/y", ".claude/settings.json",
+         "a/.Claude", ".mcp.json", "/work/.mcp.json", ".github/x", "/work/b/c.py", 3, None]
+GLOBS = ["*.py", "**/*", "/work/**", "/etc/*", "../*", ".*", ".g*", "{a,b}/*", "{.git,a}/*", "{git,a}", "{a,{b,c}}", "*.{py,md}", "a b", "a,b", "a\\b", ""]
+calls = [("Bash", {"command": "x"}), ("Bash", {"command": 1}), ("Bash", {}), ("mcp__botbattery__submit", {}), ("mcp__other__submit", {}), ("Agent", {}),
+         ("NotebookEdit", {"file_path": "a"}), ("bash", {"command": "x"}), ("Bash", None), ("Edit", {"file_path": "a"})]
+calls += [(tool, {"file_path": path, "content": "", "old_string": "", "new_string": ""}) for tool in ("Read", "Write", "Edit") for path in PATHS]
+calls += [(tool, {"pattern": "x", "path": path}) for tool in ("Glob", "Grep") for path in PATHS]
+calls += [("Glob", {"pattern": glob}) for glob in GLOBS] + [("Grep", {"pattern": "x", "glob": glob}) for glob in GLOBS]
+FACTS["the decisions on tool calls"] = "".join("+" if decide(name, data, workspace_root="/work", in_container=True) else "-" for name, data in calls)
+
+FILES = [".mcp.json", ".MCP.json", "a/.mcp.json", ".claude", ".Claude", ".claude/settings.json", ".claude/settings.local.json", ".claude/Settings.JSON", ".claude/settings",
+         ".claude/agents/a.md", ".claude/a/settings.json", ".claude/settings.json/x", ".CLAUDE/x", "a/.claude/settings.json", "settings.json", ".claude2/settings.json", ".claude/settingsX.json", ".claude/ſettings.json", ".mcp.jſon", ".clаude/settings.json"]
+FACTS["the files that count as settings"] = "".join("+" if workspace.is_settings_path(name) else "-" for name in FILES)
+
+def base(files, link=None):
+    """Make a repository with these files and say what a clone of it holds, or why there is none."""
+    with tempfile.TemporaryDirectory() as folder:
+        repo, data = Path(folder).resolve() / "repo", Path(folder).resolve() / "data"
+        for name in files:
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text("{}")
+        if link:
+            (repo / link).parent.mkdir(parents=True, exist_ok=True)
+            (repo / link).symlink_to("elsewhere")
+        def git(*args):
+            return subprocess.run(["git", "-C", str(repo), "-c", "user.name=u", "-c", "user.email=u@example.invalid", *args], capture_output=True, text=True, check=True).stdout.strip()
+        git("init", "--quiet"); git("add", "-A"); git("commit", "--quiet", "-m", "x")
+        try:
+            made = workspace.Workspace.create(repo, data, "r1", git("rev-parse", "HEAD"))
+        except workspace.WorkspaceError as error:
+            return str(error)
+        return sorted(str(path.relative_to(made.clone)) for path in made.clone.rglob("*") if path.is_file() and ".git/" not in str(path.relative_to(made.clone)) + "/")
+FACTS["what a clone holds of the base"] = [
+    base(["a", ".mcp.json", ".claude/settings.json", ".claude/settings.local.json", ".claude/agents/a.md", "b/.claude/settings.json"]),
+    base(["a", ".MCP.json"]), base(["a", ".Claude/x"]), base(["a", ".claude/Settings.json"]), base(["a", ".claude/settings.json/x"]),
+    base([".claude"]), base(["a"], ".claude/settings.json"), base(["a"], ".mcp.json"),
+    base(["a", ".claude/ſettings.json"]), base(["a", ".mcp.jſon"])]
+
+GOLD = json.loads(sys.argv[1]) if sys.argv[1] != "print" else None
+if GOLD is None:
+    print(json.dumps(FACTS, indent=1, sort_keys=True))
+    sys.exit(0)
+for name, value in FACTS.items():
+    value = json.loads(json.dumps(value))
+    expect("as before: " + name, value == GOLD[name], f"now:    {json.dumps(value)[:1500]}\nbefore: {json.dumps(GOLD[name])[:1500]}")
+files = sorted(Path("src/botbattery").glob("*.py"))
+lines = [(path, number, line.strip()) for path in [*files, *Path("src/botbattery/adapters").glob("*.py")] for number, line in enumerate(path.read_text().splitlines(), 1)]
+named = [f"{path}:{number}: {line}" for path, number, line in lines if path in files and re.search("claude|anthropic|opus|sonnet|haiku", line, re.IGNORECASE)]
+expect("no vendor is named outside the adapters", not named and len(files) > 20, "\n".join(named))
+tools = [f"{path}:{number}: {line}" for path, number, line in lines if re.match(r"(from|import) +tools\b", line)]
+expect("botbattery does not depend on the tools", not tools, "\n".join(tools))
+sys.exit(f"{len(wrong)} wrong: {wrong}" if wrong else 0)
+''', '''{"all that the agent is told": [{"id": 0, "jsonrpc": "2.0", "method": "initialize", "params": {"clientCapabilities": {"auth": {}, "fs": {}}, "protocolVersion": 1}}, {"id": 0, "jsonrpc": "2.0", "method": "session/new", "params": {"_meta": {"claudeCode": {"emitRawSDKMessages": [{"type": "stream_event"}], "options": {"model": "made-up-model", "settingSources": [], "settings": {"permissions": {"ask": ["Bash", "Write", "Edit", "NotebookEdit", "Monitor", "WebFetch", "WebSearch", "mcp__botbattery__submit"], "deny": ["EnterPlanMode", "EnterWorktree", "ExitWorktree"], "disableAutoMode": "disable", "disableBypassPermissionsMode": "disable"}}, "tools": ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]}}}, "cwd": "/work", "mcpServers": [{"name": "botbattery", "serverId": "<id>", "type": "acp"}]}}, {"id": 0, "jsonrpc": "2.0", "method": "session/set_mode", "params": {"modeId": "default", "sessionId": "s"}}, {"id": 0, "jsonrpc": "2.0", "method": "session/prompt", "params": {"prompt": [{"text": "Do it.", "type": "text"}], "sessionId": "s"}}, {"id": 101, "jsonrpc": "2.0", "result": {"outcome": {"optionId": "yes", "outcome": "selected"}}}, {"id": 102, "jsonrpc": "2.0", "result": {"outcome": {"optionId": "yes", "outcome": "selected"}}}, {"id": 103, "jsonrpc": "2.0", "result": {"outcome": {"optionId": "no", "outcome": "selected"}}}, {"id": 104, "jsonrpc": "2.0", "result": {"outcome": {"optionId": "no", "outcome": "selected"}}}, {"id": 105, "jsonrpc": "2.0", "result": {"outcome": {"optionId": "no", "outcome": "selected"}}}], "the Docker commands": [["image", "inspect", "--format", "{{.Id}}", "botbattery-worker"], ["run", "--rm", "--init", "--interactive", "--name", "botbattery-worker-r1", "--label", "botbattery.run=1", "--label", "botbattery.run-id=r1", "--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "2g", "--memory-swap", "2g", "--pids-limit", "512", "--cpus", "2", "--read-only", "--log-driver", "none", "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m", "--tmpfs", "/home/worker:rw,nosuid,nodev,size=256m,mode=0700,uid=1000,gid=1000", "--mount", "type=volume,src=botbattery,dst=/work,volume-subpath=.botbattery/clones/r1", "--workdir", "/work", "--env", "CLAUDE_CONFIG_DIR=/work/.git/botbattery-claude", "--env", "CLAUDE_CODE_OAUTH_TOKEN", "botbattery-worker", "timeout", "--signal=KILL", "360", "claude-agent-acp"], ["ps", "--all", "--quiet", "--filter", "label=botbattery.run=1", "--filter", "label=botbattery.run-id=r1"]], "the decisions on tool calls": "+--+------++---------------++--++---------------++--++---------------++--+++--------------++--+++--------------++--+++----+---+++--+++----+---+----", "the environment of the client, and the token": [["env", ["CLAUDE_CODE_OAUTH_TOKEN", "DOCKER_CONFIG", "PATH"]], ["token", true]], "the files that count as settings": "++-+++++---++---+++-", "the live token counts": [[3, 1, 100, 20], [3, 40, 100, 20], [8, 41, 300, 20], [8, 49, 300, 20], [8, 59, 300, 20]], "the records of live messages": 6, "the result": ["finished", 8, 59, 300, 20, 2, true], "the settings file in the clone": [[".git/botbattery-claude/settings.json", {"permissions": {"disableAutoMode": "disable", "disableBypassPermissionsMode": "disable"}}]], "the tools that permission was asked for": ["Bash", "Bash", "WebFetch"], "what a clone holds of the base": [[".claude/agents/a.md", "a", "b/.claude/settings.json"], "the base commit holds an MCP configuration: '.MCP.json'", "the base commit holds a .claude entry that is not a plain folder of that name: '.Claude'", "the base commit holds Claude settings: '.claude/Settings.json'", "the base commit holds Claude settings: '.claude/settings.json'", "the base commit holds a .claude entry that is not a plain folder of that name: '.claude'", "the base commit holds Claude settings: '.claude/settings.json'", "the base commit holds an MCP configuration: '.mcp.json'", "the base commit holds Claude settings: '.claude/\u017fettings.json'", "the base commit holds an MCP configuration: '.mcp.j\u017fon'"]}''']
+timeout_seconds = 300
+
+# The import of a made-up session and run, from the phase `flight-1`.
+[[checks]]
+name = "ledger"
+command = ["python3", "-P", "-c", '''
+import contextlib, json, os, re, sqlite3, subprocess, sys, tempfile
+from pathlib import Path
+
+START = "import sys; sys.path.append(" + repr(os.getcwd() + "/src") + ")\n"
+MAIN = START + "from botbattery.cli import main; sys.exit(main(sys.argv[1:]))"
+SECRET = "made-up-secret-4711"
+wrong = []
+
+def expect(name, good, output=""):
+    print("right:" if good else "WRONG:", name)
+    if not good:
+        wrong.append(name)
+        print(output)
+
+def near(one, two):
+    return isinstance(one, (int, float)) and abs(one - two) < 1e-6
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"git {args} failed: {done.stderr}")
+    return done.stdout.strip()
+
+def python(repo, code, *args):
+    logs = {"CLAUDE_CONFIG_DIR": str(repo.parent / "claude")}
+    return subprocess.run([sys.executable, "-P", "-c", code, *args], cwd=repo, text=True, timeout=60,
+                          capture_output=True, env=os.environ | logs)
+
+def repository(folder):
+    repo = Path(folder).resolve() / "repo"
+    for name in (".harness/project.toml", "src/a.py", "src/b.py", "src/c.py"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text('[models]\ncoder = "c"\nreviewer = "r"\n' if "toml" in name else "")
+    (repo / ".gitignore").write_text(".botbattery/\n")
+    git(repo, "init", "--quiet", "--initial-branch=main")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=u", "-c", "user.email=u@example.invalid", "commit", "--quiet", "-m", "x")
+    return repo
+
+def rows(repo, query):
+    with contextlib.closing(sqlite3.connect(repo / ".botbattery/harness.db")) as db:
+        return db.execute(query).fetchall()
+
+def dump(repo):
+    return {name: rows(repo, f"SELECT * FROM {name} ORDER BY 1, 2")
+            for name, in rows(repo, "SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+OPUS, SONNET, HAIKU = "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"
+
+def usage(new, read, five, hour, out):
+    return {"input_tokens": new, "cache_read_input_tokens": read, "output_tokens": out,
+            "cache_creation_input_tokens": five + hour,
+            "cache_creation": {"ephemeral_5m_input_tokens": five, "ephemeral_1h_input_tokens": hour}}
+
+def answer(time, name, model, used, *blocks):
+    return {"type": "assistant", "timestamp": f"2026-12-20T{time}Z", "message": {
+        "id": name, "model": model, "usage": used,
+        "content": [{"type": "text", "text": SECRET}, *blocks]}}
+
+def call(name, command):
+    return {"type": "tool_use", "id": name, "name": "Bash", "input": {"command": command}}
+
+def result(name, text):
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": name, "content": text}]}}
+
+def write(path, lines, end=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines) + end)
+
+SEED = START + """
+from pathlib import Path
+from botbattery.store import State, Store
+Path(".botbattery").mkdir()
+with Store.open(Path(".botbattery/harness.db")) as store:
+    store.add_task("one", title="t", base_commit="b", contract="c", prompt="p", branch="b", limits={})
+    run = store.start_run("one", model="claude-sonnet-5-6")
+    store.add_usage(run, turn=1, input_tokens=4010, output_tokens=320, cache_read=1000, cache_write=2000,
+                    model="claude-sonnet-5-6")
+    store.transition("one", State.PREPARING, State.REJECTED, "it failed")
+print(run)
+"""
+
+def event(number, data):
+    return {"seq": number, "time": f"2026-12-21T09:00:0{number}.5+00:00", "kind": "acp.received", "data": data}
+
+def stream(name, kind, **more):
+    return {"method": "_claude/sdkMessage", "params": {"message": {
+        "type": "stream_event", "api_message_id": name, "event": {"type": kind, **more}}}}
+
+with tempfile.TemporaryDirectory() as folder:
+    repo = repository(folder)
+    logs = repo.parent / "claude/projects" / re.sub("[^A-Za-z0-9]", "-", str(repo))
+    main = [
+        answer("10:00:00", "m1", OPUS, usage(1000, 0, 0, 100000, 500),
+               call("t1", f"cat src/a.py; echo {SECRET}")),
+        result("t1", "x" * 90 + SECRET),
+        answer("10:01:00", "m2", OPUS, usage(0, 100000, 0, 0, 7), call("t2", f"cat {repo}/src/a.py src/b.py")),
+        result("t2", "y" * 101),
+        answer("10:01:01", "m2", OPUS, usage(0, 100000, 0, 0, 1000), call("t3", f"cat /home/{SECRET}")),
+        result("t3", "z" * 30),
+        answer("11:00:00", "m3", OPUS, usage(0, 0, 0, 0, 100000)),
+        answer("11:30:00", "m4", f"new {SECRET}", usage(5, 5, 5, 5, 5)),
+        answer("23:00:00", "m5", OPUS, usage(0, 0, 0, 0, 50000)),
+    ]
+    write(logs / "s-1.jsonl", main, '{"type": "assistant", "message": {"id": "' + SECRET)
+    write(logs / "s-1/subagents/agent-r.jsonl", [answer("10:02:00", "m9", SONNET, usage(0, 0, 100000, 0, 0))])
+    (logs / "s-1/subagents/agent-r.meta.json").write_text(json.dumps({"agentType": "reviewer"}))
+    outputs = []
+
+    def command(*args):
+        done = python(repo, MAIN, "import", *args)
+        outputs.append(done.stdout + done.stderr)
+        return done
+
+    first = ("--since", "2026-12-20T10:00:00", "--until", "2026-12-20T11:00:00Z")
+    done = command("s-1", *first, "--package", "WP-1")
+    lines = done.stdout.splitlines()
+    expect("a session is imported", done.returncode == 0 and
+           "imported session s-1: 2 logs, 6 requests, $4.10; in the period 3 requests, $1.10" in lines
+           and "unreadable lines: 1" in lines and "no price for unknown: 1 requests" in lines, outputs[-1])
+    expect("sources", rows(repo, "SELECT * FROM sources ORDER BY id") == [
+        ("s-1", "session", "lead", None), ("s-1/agent-r", "subagent", "reviewer", "s-1")], dump(repo))
+    costs = [cost for cost, in rows(repo, "SELECT cost FROM requests ORDER BY source_id, number")]
+    expect("costs", len(costs) == 6 and costs[3] is None and all(
+        near(one, two) for one, two in zip(costs, (0.814, 0.04, 2.0, None, 1.0, 0.25)) if two), costs)
+    expect("times", rows(repo, "SELECT time FROM requests WHERE number = 1 AND source_id = 's-1'") == [
+        ("2026-12-20T10:00:00.000000Z",)], dump(repo))
+    found = rows(repo, "SELECT number, part, request, tool, characters, path, files FROM outputs"
+                       " WHERE source_id = 's-1' ORDER BY number, part")
+    expect("results of tools", found == [
+        (1, 1, 2, "Bash", 90 + len(SECRET), "src/a.py", 1), (2, 1, 3, "Bash", 51, "src/a.py", 2),
+        (2, 2, 3, "Bash", 50, "src/b.py", 2), (3, 1, 3, "Bash", 30, None, 0)], found)
+
+    before = dump(repo)
+    expect("again", command("s-1", *first, "--package", "WP-1").returncode == 0 and dump(repo) == before)
+    done = command("s-1", "--since", "2026-12-20T10:59:59", "--package", "WP-2")
+    expect("an overlap is refused", done.returncode == 2 and dump(repo) == before
+           and "overlaps" in done.stderr, outputs[-1])
+    for name, args in {
+        "no package": ("s-1",), "no session": ("--package", "A"), "both": ("s-1", "--runs"),
+        "an unknown session": ("s-2", "--package", "A"), "a path": ("../s-1", "--package", "A"),
+        "an empty period": ("s-1", "--since", "2027-01-01", "--package", "A"),
+    }.items():
+        done = command(*args)
+        expect(f"refused: {name}", done.returncode == 2 and dump(repo) == before, outputs[-1])
+    done = command("s-1", "--since", "2026-12-20T11:00:00", "--package", "WP-2", "WP-3")
+    shares = rows(repo, "SELECT * FROM shares ORDER BY since, package")
+    ten, eleven = "2026-12-20T10:00:00.000000Z", "2026-12-20T11:00:00.000000Z"
+    end = "9999-12-31T23:59:59.999999Z"
+    expect("the next period, shared by two", done.returncode == 0 and shares == [
+        ("s-1", ten, eleven, "WP-1"), ("s-1", eleven, end, "WP-2"), ("s-1", eleven, end, "WP-3")], shares)
+    (logs / "s-1.jsonl").unlink()
+    kept = [rows(repo, f"SELECT * FROM {name}") for name in ("requests", "outputs")]
+    done = command("s-1", *first, "--package", "WP-1")
+    expect("a main log that is gone", done.returncode == 0 and kept == [
+        rows(repo, f"SELECT * FROM {name}") for name in ("requests", "outputs")], outputs[-1])
+
+with tempfile.TemporaryDirectory() as folder:
+    repo = repository(folder)
+    done = python(repo, MAIN, "import", "--runs")
+    expect("no database", done.returncode == 0 and not (repo / ".botbattery").exists(), done.stderr)
+    run = python(repo, SEED).stdout.strip()
+    counts = {HAIKU: (4000, 0, 0, 20), SONNET: (10, 1000, 2000, 300)}
+    ends = [{"model": model, "token_count": dict(zip(
+        ("inputTokens", "cachedInputTokens", "cachedWriteTokens", "outputTokens"), count))}
+        for model, count in counts.items()]
+    write(repo / f".botbattery/runs/{run}/transcript.jsonl", [
+        event(1, stream("a", "message_start", message={
+            "id": "a", "model": SONNET, "usage": usage(10, 1000, 0, 2000, 3)})),
+        event(2, stream("a", "message_delta", usage={"output_tokens": 300})),
+        event(3, {"id": 1, "result": {"stopReason": "end_turn", "_meta": {"quota": {"model_usage": ends}}}}),
+    ])
+    write(repo / f".botbattery/runs/{run}/logs/x.jsonl", [answer("10:00:00", "w", OPUS, usage(9, 9, 9, 9, 9))])
+    for _ in range(2):
+        done = python(repo, MAIN, "import", "--runs")
+        found = rows(repo, "SELECT model, input, cache_read, write_5m, write_1h, output FROM requests"
+                           " ORDER BY number")
+        expect("a failed run", done.returncode == 0 and found == [
+            (SONNET, 10, 1000, 0, 2000, 300), (HAIKU, 4000, 0, 0, 0, 20)]
+            and "imported 1 runs: 2 requests, $0.01" in done.stdout.splitlines()
+            and "in the usage table" not in done.stdout, f"{found}\n{done.stdout}{done.stderr}")
+    expect("its share", [row[0::3] for row in rows(repo, "SELECT * FROM shares")] == [(run, "one")], dump(repo))
+    outputs.append(done.stdout + done.stderr)
+
+expect("the secret is nowhere", SECRET not in repr(before) + repr(kept) + "".join(outputs))
+sys.exit(f"wrong: {', '.join(wrong)}" if wrong else 0)
+''']
+timeout_seconds = 300
+
+# `explain` and `compare` on a made-up ledger, from the phase `flight-2`.
+[[checks]]
+name = "explain"
+command = ["python3", "-P", "-c", '''
+import contextlib, json, os, re, sqlite3, subprocess, sys, tempfile
+from pathlib import Path
+
+START = "import sys; sys.path.append(" + repr(os.getcwd() + "/src") + ")\n"
+MAIN = START + "from botbattery.cli import main; sys.exit(main(sys.argv[1:]))"
+SECRET = "made-up-secret-4711"
+wrong = []
+
+def expect(name, good, output=""):
+    print("right:" if good else "WRONG:", name)
+    if not good:
+        wrong.append(name)
+        print(output)
+
+def near(one, two):
+    return isinstance(one, (int, float)) and abs(one - two) < 1e-6
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"git {args} failed: {done.stderr}")
+    return done.stdout.strip()
+
+def python(repo, code, *args):
+    logs = {"CLAUDE_CONFIG_DIR": str(repo.parent / "claude")}
+    return subprocess.run([sys.executable, "-P", "-c", code, *args], cwd=repo, text=True, timeout=60,
+                          capture_output=True, env=os.environ | logs)
+
+def repository(folder):
+    repo = Path(folder).resolve() / "repo"
+    for name in (".harness/project.toml", "src/a.py", "src/b.py", "src/c.py"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text('[models]\ncoder = "c"\nreviewer = "r"\n' if "toml" in name else "")
+    (repo / ".gitignore").write_text(".botbattery/\n")
+    git(repo, "init", "--quiet", "--initial-branch=main")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=u", "-c", "user.email=u@example.invalid", "commit", "--quiet", "-m", "x")
+    return repo
+
+def rows(repo, query):
+    with contextlib.closing(sqlite3.connect(repo / ".botbattery/harness.db")) as db:
+        return db.execute(query).fetchall()
+
+def dump(repo):
+    return {name: rows(repo, f"SELECT * FROM {name} ORDER BY 1, 2")
+            for name, in rows(repo, "SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+SEED = START + """
+from pathlib import Path
+from botbattery.store import LedgerRequest as R, Source, State, Store, ToolOutput as O, Verdict
+base, = sys.argv[1:]
+OPUS, SONNET = "claude-opus-5-6", "claude-sonnet-5-6"
+Path(".botbattery").mkdir()
+def at(clock):
+    return f"2026-12-20T{clock}.000000Z"
+with Store.open(Path(".botbattery/harness.db")) as store:
+    runs = {}
+    for task, verdict in (("one", Verdict.ACCEPTED), ("two", Verdict.REJECTED)):
+        store.add_task(task, title="t", base_commit=base, contract="c", prompt=f"made-up-secret-4711 {task}",
+                       branch=f"botbattery/{task}", limits={})
+        run = runs[task] = store.start_run(task, model=SONNET)
+        store.add_usage(run, turn=1, input_tokens=0, output_tokens=100000, cache_read=0, cache_write=0,
+                        model=SONNET, cost=1.0)
+        if verdict == Verdict.REJECTED:
+            store.end_run(run, verdict, "it failed")
+            continue
+        steps = [State.PREPARING, State.WORKING, State.CHECKING, State.REVIEWING, State.COMMITTING, State.ACCEPTED]
+        for one, two in zip(steps, steps[1:]):
+            store.transition(task, one, two, "on")
+    lead = [
+        R(1, at("10:00:00"), OPUS, 0, 0, 0, 100000, 0, 0.8),
+        R(2, at("10:05:00"), OPUS, 0, 100000, 0, 0, 0, 0.02),    # exactly five minutes
+        R(3, at("10:10:01"), OPUS, 0, 100000, 0, 0, 0, 0.02),    # one second more
+        R(4, at("12:00:00"), OPUS, 0, 0, 0, 100000, 0, 0.8),     # the cache is gone
+        R(5, at("12:01:00"), OPUS, 0, 0, 0, 0, 50000, 1.0),
+    ]
+    read = [O(1, 1, 2, "Bash", 30, "src/a.py", 1), O(2, 1, 3, "Bash", 50, "src/a.py", 2),
+            O(2, 2, 3, "Bash", 49, "src/b.py", 2), O(3, 1, 4, "Read", 7, None, 0)]
+    helper = [R(1, at("10:01:00"), SONNET, 0, 0, 100000, 0, 0, 0.25)]
+    period = (at("10:00:00"), at("12:00:30"), ["WP-1", "WP-2"])
+    store.import_session([(Source("s", "session", "lead", None), lead, read),
+                          (Source("s/agent-r", "subagent", "reviewer", "s"), helper, [])], *period)
+    for task, run in runs.items():
+        work = [R(1, at("13:00:00"), SONNET, 0, 0, 0, 0, 100000, 1.0)]
+        store.import_session([(Source(run, "run", "coder", None), work, [])],
+                             "0001-01-01T00:00:00.000000Z", "9999-12-31T23:59:59.999999Z", [task])
+"""
+
+with tempfile.TemporaryDirectory() as folder:
+    repo = repository(folder)
+    done = python(repo, MAIN, "explain")
+    expect("nothing to explain", done.returncode == 0 and "nothing to explain" in done.stdout
+           and not (repo / ".botbattery").exists(), done.stdout + done.stderr)
+    done = python(repo, SEED, git(repo, "rev-parse", "HEAD"))
+    if done.returncode:
+        sys.exit(f"the store could not be filled: {done.stderr}")
+    before = dump(repo)
+
+    def document(*args):
+        done = python(repo, MAIN, *args, "--json")
+        try:
+            return json.loads(done.stdout)
+        except ValueError:
+            expect(f"{args} prints JSON", False, done.stdout + done.stderr)
+            sys.exit(1)
+
+    told = document("explain")
+    parts = {one["package"]: one for one in told["packages"]}
+    expect("all packages", list(parts) == ["WP-1", "WP-2", "one", "two", None], told)
+    expect("shared cost", near(parts["WP-1"]["cost"]["total"], 0.945) and parts["WP-1"]["cost"] ==
+           parts["WP-2"]["cost"] and [one["role"] for one in parts["WP-1"]["roles"]] == ["lead", "reviewer"]
+           and near(parts["WP-1"]["roles"][1]["cost"]["cache_write"], 0.125), told["packages"])
+    expect("without a package", near(parts[None]["cost"]["total"], 1.0), told["packages"])
+    expect("the total", near(told["total"]["cost"]["total"], 4.89), told["total"])
+    expect("a failed run", near(parts["two"]["failed"], 1.0) and near(parts["one"]["failed"], 0)
+           and near(told["total"]["failed"], 1.0), told)
+    context = told["context"]
+    files = [(one["path"], one["characters"], one["outputs"], one["sources"], one["again"])
+             for one in context["files"]]
+    expect("files", files == [("src/a.py", 80, 2, 1, 1), ("src/b.py", 49, 1, 1, 0)]
+           and context["divided"] == 99 and context["without_file"] == 7, context)
+    expect("tools", context["tools"] == [{"tool": "Bash", "outputs": 2, "characters": 129},
+                                         {"tool": "Read", "outputs": 1, "characters": 7}], context["tools"])
+    cache = {one["role"]: one for one in told["cache"]}
+    lead, reviewer = cache["lead"], cache["reviewer"]
+    expect("waits", (lead["waits"], lead["waits_rewritten"], lead["other_rewritten"]) == (1, 100000, 0)
+           and near(lead["waits_cost"], 0.78) and near(lead["write_cost"], 1.6)
+           and near(lead["read_cost"], 0.04), lead)
+    expect("the other lifetime", near(lead["other_lifetime"]["write_cost"], 1.5)
+           and near(lead["other_lifetime"]["read_cost"], 0.02)
+           and near(reviewer["other_lifetime"]["write_cost"], 0.4), told["cache"])
+    late = document("explain", "WP-2", "--since", "2026-12-20T12:00:00")
+    expect("one package since a time", near(late["packages"][0]["cost"]["total"], 0.4)
+           and near(late["total"]["cost"]["total"], 0.8), late)
+    text = python(repo, MAIN, "explain", "WP-1")
+    expect("the text", text.returncode == 0 and all(
+        word in text.stdout for word in ("Cost", "Context", "Cache", "WP-1", "src/a.py")), text.stdout + text.stderr)
+    expect("an unknown package", python(repo, MAIN, "explain", "WP-9").returncode == 2)
+
+    both = document("compare", "one", "two")
+    expect("compare", [one["task"] for one in both["tasks"]] == ["one", "two"]
+           and [one["failed_runs"] for one in both["tasks"]] == [0, 1]
+           and [one["outcome"] for one in both["tasks"]] == ["accepted", "rejected"]
+           and [one["requests"] for one in both["tasks"]] == [1, 1]
+           and near(both["tasks"][0]["cost"], 1.0), both)
+    expect("only the prompt differs", [one["input"] for one in both["differences"]] == ["prompt"]
+           and len(both["not_recorded"]) == 1 and SECRET not in json.dumps(both), both)
+    refs = git(repo, "for-each-ref")
+    for name, args in {
+        "one task": ("compare", "one"), "an unknown task": ("compare", "one", "nine"),
+        "a re-run of nothing": ("rerun", "nine", "--coder", "claude-haiku-5-5"),
+        "a re-run without a model": ("rerun", "one"), "approve of a task": ("approve", "one"),
+        "show of a task": ("show", "one"),
+    }.items():
+        done = python(repo, MAIN, *args)
+        expect(f"refused: {name}", done.returncode == 2 and "Traceback" not in done.stderr, done.stderr)
+    expect("nothing has changed", dump(repo) == before and git(repo, "for-each-ref") == refs)
+sys.exit(f"wrong: {', '.join(wrong)}" if wrong else 0)
+''']
+timeout_seconds = 300

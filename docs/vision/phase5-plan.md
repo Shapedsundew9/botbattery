@@ -117,8 +117,8 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 
 ### WP-5.3: Claude Behind Its Adapter
 
-**Split into three briefs:** `claude-adapter` (session, container, permissions) and `claude-settings` (quota, settings files, known kinds) in the phase `adapter`, then
-`claude-records` (logs, prices, versions, the test for vendor names). A check compares the behaviour with a reference taken before the move.
+**Split into four briefs:** `claude-adapter` (session, container, permissions) and `claude-settings` (quota, settings files, known kinds) in the phase `adapter`, then
+`run-versions` and `claude-records` (logs, prices, the test for vendor names) in the phase `records`. `adapter` was accepted on 26 December 2026 for $2.20. A check compares the behaviour with a reference taken before the move.
 
 - **Goal & Scope:** no vendor is named outside an adapter. Behaviour does not change.
 - **Governing Directives & References:** DR-7, D-8, INV-6, TB-24, TB-25.
