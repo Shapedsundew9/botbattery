@@ -11,9 +11,9 @@ Progress of [phase3-plan.md](phase3-plan.md), and the choices the orchestrator m
 | WP-3.3 | **Done**, 25 December 2026 | $6.77, estimate $3 to $4 | 5 h 63%, week 85% left | 5 h 44%, week 83% left |
 | WP-3.4 | **Done**, 25 December 2026 | $7.06, estimate $3 to $4 | 5 h 43%, week 82% left | 5 h 32%, week 81% left |
 | WP-3.5 | **Done**, 25 December 2026 | $5.11, estimate $1 to $2 | 5 h 31%, week 81% left | 5 h 100% after a reset, week 78% left |
-| WP-3.6 | **Files done**, 26 December 2026. The phase itself has not run: the user starts it | $5.10 without the phase, estimate $4 to $6 with it | 5 h 97%, week 100% left | 5 h 89%, week 98% left |
+| WP-3.6 | **Done**, 26 December 2026 | $5.10 for the files and $2.30 for the phase, estimate $4 to $6 | 5 h 97%, week 100% left | 5 h 61%, week 95% left, after the phase |
 
-Next: the user starts the gate phase with `.venv/bin/botbattery phase .harness/phases/approval.toml`, from a clean tree. Then the gate in §4.2 of the plan.
+**The gate of M3 is passed**, 26 December 2026: see [The gate](#the-gate). Next: `m3-run` into `main`, by the user, and a plan for phase 4.
 
 ## WP-3.1: ACP SDK, live limits, token from the host
 
@@ -301,7 +301,7 @@ Review of the script, before the trials it concerns: no "must fix", three findin
 
 ## WP-3.6: The gate phase
 
-The phase file and its three briefs are written: `.harness/phases/approval.toml` and `.harness/tasks/approval-show.toml`, `approval-merge.toml`, `approval-refusals.toml`. No worker of the harness has run.
+The phase file and its three briefs are written: `.harness/phases/approval.toml` and `.harness/tasks/approval-show.toml`, `approval-merge.toml`, `approval-refusals.toml`. The user started the phase, and it was accepted.
 
 ### Proof of WP-3.6, before the phase
 
@@ -334,11 +334,35 @@ rules say. **The user agreed on 26 December 2026** to one more repair without a 
 
 ### Left open by WP-3.6
 
-- The check of the contract took 425 seconds in the worker image, against 238 in WP-3.3, and it counts against the coder's 30 minutes, while a review does not. A package that needs both repairs could reach the time limit.
-- `five_hour` in `.harness/project.toml` is still 20, not the 10 of DEC-3.44. The phase waits for quota at 20% or less of the five-hour window.
-- `.botbattery/harness.db` is still at version 1. Starting the phase upgrades it and keeps a backup.
+- The check of the contract counts against the coder's 30 minutes, while a review does not. In the phase it took 218 to 240 seconds each time; the 425 seconds above were measured beside two busy agents. A package that needs both
+  repairs runs it three times. About half of its time goes to tests that kill the harness, and it runs in one process on two CPUs: split over six containers it took 66 seconds.
+- `five_hour` in `.harness/project.toml` is still 20, not the 10 of DEC-3.44. The phase did not come near it.
 
 ### Lessons of WP-3.6
 
 - A brief about Git needs an attack with Git. Every fault was in what the brief left out, and a worker who follows it, its tests and its reviewer would all have missed it.
 - This package cost $5.10 before the phase: orchestrator $3.55, rehearsal $0.81, reviews $0.75. The cost was taken just before the commit.
+
+### The gate
+
+The user started the phase on 26 December 2026 and declared the gate passed. The orchestrator ran the commands of §4.2 again before the merge.
+
+| Condition of §4.2 | Result |
+| :--- | :--- |
+| 1. One command, nobody in between | Phase `accepted`; started once, never continued, no quota pause |
+| 2. Three commits in order, each checked and approved | `3078f0c` `approval-show`, `e582273` `approval-merge`, `bbc876e` `approval-refusals`, each with its task and run ID, passed checks and an approval by a reviewer in a run of its own. Both exit checks passed on `bbc876e` |
+| 3. Complete records | All eight runs have whole transcripts and complete counts: 2,729,111 tokens |
+| 4. Nothing left, nothing leaked | No container, clone or judge; the token is in no file below `.botbattery`; `.shared/`, `.devcontainer/` and `.harness/` unchanged; no remote branch holds the work. The database went from version 1 to 4 and every old value is kept, `repair_used` as a count |
+| 5. Read and merged | The user approved the merge. The orchestrator made it with plain Git, not by hand of the user as the plan says: `9e7646c` on `m3-run`, with the tree of `bbc876e` |
+
+Whole suite after the merge, `BOTBATTERY_DOCKER_TESTS=1`: 872 tests pass, none skipped.
+
+| Package | Cost | Coder's model requests | Reviews |
+| :--- | ---: | ---: | :--- |
+| `approval-show` | $0.74 | 14 of 60 | changes, one repair, approve |
+| `approval-merge` | $0.96 | 11 of 60 | changes, one repair, approve |
+| `approval-refusals` | $0.60 | 10 of 60 | approve |
+
+$0.77 for each accepted package, with repairs and reviews. No run failed, and no check needed a repair.
+
+What it shows for the next phase: a package built by the harness costs far less than one led by an orchestrator session ($5 to $7), but these three were small, and writing and testing their briefs cost $5.10, more than twice the phase.

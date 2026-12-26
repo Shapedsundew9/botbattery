@@ -1,8 +1,7 @@
 # Botbattery: Architecture
 
 Status: draft for approval, 24 December 2026, updated the same day with the M1 spike results and on 25 December with the
-decisions for M3. It covers the M2 walking skeleton; what M3 adds is marked with its work package until it is built
-([phase3-plan.md](phase3-plan.md)). Spike results are in §10; the choices made from them are D-7 to D-11, those for M3 D-12 and D-13.
+decisions for M3. On 26 December 2026 it was updated after the gate of M3 ([phase3-decisions.md](phase3-decisions.md)): what M3 added is built. Spike results are in §10; the choices made from them are D-7 to D-11, those for M3 D-12 and D-13.
 
 ## 1. Context & Drivers
 
@@ -52,7 +51,7 @@ decisions for M3. It covers the M2 walking skeleton; what M3 adds is marked with
 | INV-7 | A permission request that no rule covers must be denied | OpenHands picks the first option offered; a documented Bernstein setting was read by nothing ([#7067](https://github.com/sipyourdrink-ltd/bernstein/issues/7067)) | Test: unknown tool is denied |
 | INV-8 | State must be written before the step it describes, and a failed write must stop new work | Bernstein swallowed journal errors and carried on ([#8476](https://github.com/sipyourdrink-ltd/bernstein/issues/8476)) | Test: unwritable database |
 | INV-9 | A workspace must not be removed until its transcript and any uncommitted work are saved, the work through the judge and the logs by the rules of INV-12 | Two tools lost the only copy ([#8470](https://github.com/sipyourdrink-ltd/bernstein/issues/8470), [#284](https://github.com/smtg-ai/claude-squad/issues/284)) | Test: kill during clean-up |
-| INV-10 | The harness must not change repository-wide state it did not create: stashes, config, or other branches. One exception, from WP-3.6: `botbattery approve` merges into the checked-out branch after the user types `yes` | Bernstein cleared the user's stashes at start-up ([#8485](https://github.com/sipyourdrink-ltd/bernstein/issues/8485)) | Test: snapshot before and after |
+| INV-10 | The harness must not change repository-wide state it did not create: stashes, config, or other branches. One exception: `botbattery approve` merges into the checked-out branch after the user types `yes` | Bernstein cleared the user's stashes at start-up ([#8485](https://github.com/sipyourdrink-ltd/bernstein/issues/8485)) | Test: snapshot before and after |
 | INV-11 | Unknown configuration keys must be errors | As INV-7 | Test: misspelt key |
 | INV-12 | Everything read back from a worker is hostile input. The harness must never run Git with the clone's own `.git`, follow a link, or block on a special file, and must bound size, depth and count | Git ran filters planted in the clone, and a planted link could lead a log copy outside it (reviews of spikes 3 and 5) | Tests: planted filter, hook, link, FIFO and huge input |
 
@@ -142,9 +141,8 @@ the `docker` group, is weaker, would probably leave the same gap, and needs the 
 | Accepted work | Workspace manager | Commit on the task's branch | Git | Permanent |
 | Rejected work | Workspace manager | `refs/harness/rejected/<run>` | Git | Until the user prunes it |
 
-Task states: `ready → preparing → working → checking → committing → accepted`, with side exits to `waiting_quota`,
-`waiting_human`, `rejected` and `cancelled`. `waiting_quota` is reserved in the code and gets its transitions in WP-3.2; WP-3.3 adds
-`reviewing` between `checking` and `committing`. A timed-out check is recorded as a timeout and run once more; it is not a
+Task states: `ready → preparing → working → checking → reviewing → committing → accepted`, with side exits to `waiting_quota`,
+`waiting_human`, `rejected` and `cancelled`. Nothing is committed without a reviewer's approval. A timed-out check is recorded as a timeout and run once more; it is not a
 failure of the work ([Bernstein #8475](https://github.com/sipyourdrink-ltd/bernstein/issues/8475)).
 
 ### 5.2 Concurrency Model
@@ -157,8 +155,8 @@ applied at start-up:
 | `preparing` | Discard the workspace, return to `ready` |
 | `working` | Stop any leftover container, save the transcript and uncommitted work, mark the run interrupted, return to `ready` |
 | `checking` | Run the checks again on the same tree; if they fail, the run counts as interrupted, because its session is gone |
-| `reviewing` (WP-3.3) | Review the same tree again |
-| `waiting_quota` (WP-3.2) | Read the quota again |
+| `reviewing` | Review the same tree again |
+| `waiting_quota` | Read the quota again |
 | `committing` | If the commit with this run's ID exists, finish; otherwise commit again |
 
 The run ID goes into a commit trailer, which makes the commit step safe to repeat.
@@ -171,7 +169,7 @@ The run ID goes into a commit trailer, which makes the commit step safe to repea
 | Permission request | Agent → harness | ACP `session/request_permission` | No matching rule or an error → deny | As above |
 | `submit` | Worker → harness | MCP tool over the ACP connection, JSON payload | Violations returned for the worker to fix in the session | Contract version in the payload |
 | Receipt | Harness → database | Contract version, outcome, summary, tree hash, run ID | Missing or stale → one repair prompt, then rejected | Schema version column |
-| Project settings (WP-3.2) | Repository → harness | TOML in `.harness/project.toml`, read from the base commit | Unknown key or missing model → no run starts | With the harness |
+| Project settings | Repository → harness | TOML in `.harness/project.toml`, read from the base commit | Unknown key or missing model → no run starts | With the harness |
 | Contract | Repository → harness | TOML in `.harness/contracts/`, read from the base commit | Unknown key or bad schema → the task does not start | Version field |
 | Check | Harness → container without the token, the network or the clone, because it runs the worker's code | Exit code, plus a short summary for the worker | Timeout → one rerun | Defined by the contract |
 
@@ -185,8 +183,8 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 
 | Concern | Selection | Rationale | Alternatives Considered |
 | :--- | :--- | :--- | :--- |
-| Language | Python 3.14; `asyncio` only inside the worker session, from WP-3.1 | C-1; the ACP SDK is async | — |
-| Agent protocol | `agent-client-protocol` 1.1.0 (tested in M1), from WP-3.1; M2 was built with a client of our own (DEC-2.9) | Official SDK; it and the adapter both default to ACP v1 | Own JSON-RPC client, see D-12 |
+| Language | Python 3.14; `asyncio` only inside the worker session | C-1; the ACP SDK is async | — |
+| Agent protocol | `agent-client-protocol` 1.1.0; M2 was built with a client of our own (DEC-2.9) | Official SDK; it and the adapter both default to ACP v1 | Own JSON-RPC client, see D-12 |
 | Claude adapter | `@agentclientprotocol/claude-agent-acp` 0.119.2 (tested in M1) | Maintained; the `@zed-industries` package is stale | `claude -p` with stream-json, see D-5 |
 | Validation | Pydantic v2 | Strict models; already required by the ACP SDK | Dataclasses |
 | Storage | `sqlite3` from the standard library, JSONL | C-3 | Postgres |
@@ -199,7 +197,7 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 * **Observability:** a one-line status command, the database, the transcripts, and `python -m tools.usage_report`.
 * **Failure & Recovery:** §5.2. Every failure ends in a named state with a reason.
 * **Limits:** each run has a time limit, a turn limit and a token limit. Reaching one cancels the run and saves the work.
-  Until WP-3.1 the token count is known only when a turn ends, so one long turn can pass its limit.
+  Tokens are counted live, so the limit acts in mid-turn and is passed by up to one model request.
 * **Upgrade & Migration:** the database has a schema version. Agent and adapter versions change only between milestones.
 
 ## 9. Decisions & Rejected Alternatives
@@ -316,7 +314,7 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 
 ### D-12: The official ACP SDK, over a transport of ours
 
-* **Status:** Accepted, to be built in WP-3.1
+* **Status:** Accepted, built in WP-3.1
 * **Origin:** User decision, 25 December 2026. It reverses DEC-2.9
 * **Context:** The M2 run wrote its own synchronous client, because six methods are used and one loop makes limits simple. This document kept
   naming the SDK, and the run report did not raise the difference.
@@ -327,7 +325,7 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 
 ### D-13: The harness is mechanism, the project is policy
 
-* **Status:** Accepted, to be built in WP-3.2
+* **Status:** Accepted, built in WP-3.2
 * **Origin:** User decision, 25 December 2026
 * **Context:** How much control the user keeps, and which models work in which role, differ from project to project.
 * **Decision:** `.harness/project.toml` sets roles, models, approval points, repairs and quota thresholds. The harness measures cost; the project judges
