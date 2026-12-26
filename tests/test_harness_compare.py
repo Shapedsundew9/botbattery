@@ -147,7 +147,7 @@ class RerunTests(RerunCase):
         self.refused("not a model name", coder="a b")
 
     def test_without_the_accepted_risk(self):
-        with mock.patch("botbattery.cli.ClaudeContainerWorker") as built:
+        with mock.patch("botbattery.adapters.claude.ClaudeContainerWorker") as built:
             self.refused("Q-5", kinds=cli.KINDS)
         built.assert_not_called()
 

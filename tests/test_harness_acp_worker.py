@@ -16,8 +16,8 @@ from unittest import mock
 
 from botbattery import acp_worker as module
 from botbattery.acp_worker import AcpSession, Timings
+from botbattery.adapters.claude import DIALECT, worker_options
 from botbattery.contract import Limits
-from botbattery.permissions import worker_options
 from botbattery.store import Role
 from botbattery.worker import (
     Handlers,
@@ -82,6 +82,7 @@ class SessionCase(unittest.TestCase):
         spec = WorkerSpec("run-1", self.root, str(self.root), "some-model",
                           Limits(minutes=1, turns=1, tokens=1), role=role)
         kwargs.setdefault("timings", QUICK)
+        kwargs.setdefault("dialect", DIALECT)
         session = AcpSession([sys.executable, AGENT], ENV, spec, handlers, **kwargs)
         self.addCleanup(session.close)
         return session
@@ -482,6 +483,7 @@ class LiveCase(SessionCase):
         spec = WorkerSpec("run-1", self.root, str(self.root), "some-model",
                           Limits(minutes=1, turns=1, tokens=1))
         kwargs.setdefault("timings", QUICK)
+        kwargs.setdefault("dialect", DIALECT)
         session = AcpSession([sys.executable, AGENT], env, spec, handlers, **kwargs)
         self.addCleanup(session.close)
         return session

@@ -19,7 +19,7 @@ from unittest import mock
 from botbattery import containers as module
 from botbattery.acp_worker import Timings
 from botbattery.containers import (
-    ClaudeContainerWorker,
+    ConfigFolder,
     ContainerWorker,
     DockerError,
     stop,
@@ -27,7 +27,6 @@ from botbattery.containers import (
     worker_command,
 )
 from botbattery.contract import Limits
-from botbattery.permissions import worker_settings_file
 from botbattery.worker import Handlers, StopReason, WorkerError, WorkerSpec
 from botbattery.workspace import Workspace, git
 
@@ -110,7 +109,8 @@ class CommandTests(Base):
         return worker_command(seconds=60, mountinfo=self.mountinfo, **kwargs)
 
     def test_the_exact_docker_run_arguments(self):
-        self.assertEqual(self.command(with_token=True), [
+        given = self.command(variables={"SOME_DIR": "/work/.git/own"}, secret_names=["SOME_KEY"])
+        self.assertEqual(given, [
             "docker", "run", "--rm", "--init", "--interactive",
             "--name", "botbattery-worker-run-1",
             "--label", "botbattery.run=1", "--label", "botbattery.run-id=run-1",
@@ -123,11 +123,11 @@ class CommandTests(Base):
             "--mount",
             "type=volume,src=botbattery,dst=/work,volume-subpath=repo/.botbattery/clones/run-1",
             "--workdir", "/work",
-            "--env", "CLAUDE_CONFIG_DIR=/work/.git/botbattery-claude",
-            "--env", "CLAUDE_CODE_OAUTH_TOKEN",
+            "--env", "SOME_DIR=/work/.git/own",
+            "--env", "SOME_KEY",
             "img", "timeout", "--signal=KILL", "60", "agent", "--x",
         ])
-        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", self.command())
+        self.assertNotIn("--env", self.command())
 
     def test_bad_names_are_refused(self):
         for bad in ({"run_id": "a b"}, {"run_id": ""}, {"image": "--privileged"},
@@ -211,11 +211,12 @@ class StopTests(FakeCase):
 
 class ContainerWorkerTests(FakeCase):
     def worker(self, **kwargs):
+        kwargs.setdefault("config", ConfigFolder("own", "SOME_DIR", {"settings.json": "{}"}))
         return ContainerWorker("img", ["agent"], log_folder=self.root / "logs",
                                **self.options(), **kwargs)
 
     def settings(self):
-        return self.clone / ".git" / "botbattery-claude" / "settings.json"
+        return self.clone / ".git" / "own" / "settings.json"
 
     def test_a_turn_and_the_removal_of_the_container(self):
         session = self.worker().start(spec(self.clone), handlers())
@@ -228,7 +229,7 @@ class ContainerWorkerTests(FakeCase):
         self.assertEqual(self.commands(), ["image", "run", "ps", "rm"])
         for entry in self.log():
             self.assertEqual(set(entry["env"]) - {"LC_CTYPE"}, {"PATH", "DOCKER_CONFIG"})
-        self.assertEqual(json.loads(self.settings().read_text()), worker_settings_file())
+        self.assertEqual(self.settings().read_text(), "{}")
         self.assertTrue((self.root / "logs" / "run-1.stderr.log").exists())
 
     def test_the_lifetime_follows_the_idle_seconds(self):
@@ -269,66 +270,6 @@ class ContainerWorkerTests(FakeCase):
         with self.assertRaisesRegex(WorkerError, "settings"):
             self.worker().start(spec(self.clone), handlers())
         self.assertEqual(list(target.iterdir()), [])
-
-
-class ClaudeWorkerTests(FakeCase):
-    def setUp(self):
-        super().setUp()
-        patch = mock.patch.dict(os.environ, {"BOTBATTERY_WORKER_TOKEN": " made-up-value\n"})
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def worker(self, risk=module.TOKEN_RISK):
-        return ClaudeContainerWorker("img", accept_token_risk=risk, **self.options())
-
-    def test_refused_before_the_token_is_read(self):
-        for risk in (None, "yes", module.TOKEN_RISK + " "):
-            with self.subTest(risk), mock.patch.object(module.os, "environ") as environ:
-                with self.assertRaisesRegex(WorkerError, "accepted risk"):
-                    self.worker(risk).start(spec(self.clone), handlers())
-                environ.get.assert_not_called()
-        self.assertFalse((self.root / "log").exists())
-
-    def test_the_token_is_in_the_environment_of_docker_run_only(self):
-        records = []
-        given = handlers()
-        given = Handlers(given.permission, given.submit,
-                         lambda kind, data: records.append((kind, data)), given.cancelled)
-        session = self.worker().start(spec(self.clone), given)
-        self.addCleanup(session.close)
-        result = session.prompt('[{"env": true}]', seconds=10, turns=5)
-        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", json.loads(result.text)[0])
-        self.assertNotIn("BOTBATTERY_WORKER_TOKEN", json.loads(result.text)[0])
-        self.mode("found")
-        session.close()
-        self.assertNotIn("made-up-value", json.dumps(records))
-        for entry in self.log():
-            command = entry["args"][0]
-            self.assertEqual("CLAUDE_CODE_OAUTH_TOKEN" in entry["env"], command == "run")
-            self.assertNotIn("BOTBATTERY_WORKER_TOKEN", entry["env"])
-            self.assertNotIn("made-up-value", " ".join(entry["args"]))
-        [run] = [entry["args"] for entry in self.log() if entry["args"][0] == "run"]
-        self.assertEqual(run[run.index("CLAUDE_CODE_OAUTH_TOKEN") - 1], "--env")
-        self.assertEqual(run[-1], "claude-agent-acp")
-
-    def test_an_echoed_token_is_redacted(self):
-        session = self.worker().start(spec(self.clone), handlers())
-        self.addCleanup(session.close)
-        result = session.prompt('[{"text": "is made-up-value"}]', seconds=10, turns=5)
-        self.assertEqual(result.text, "is [redacted]")
-        self.assertEqual(self.worker().secrets(), ["made-up-value"])
-
-    def test_unusable_tokens(self):
-        for value in (None, "", "  \n", "made-up value", "made-up\tvalue", "made-up-valu\u00e9",
-                      "made-up\x01value", "made-up\x7fvalue"):
-            with self.subTest(repr(value)), mock.patch.dict(os.environ):
-                os.environ.pop("BOTBATTERY_WORKER_TOKEN")
-                if value is not None:
-                    os.environ["BOTBATTERY_WORKER_TOKEN"] = value
-                with self.assertRaisesRegex(WorkerError, "BOTBATTERY_WORKER_TOKEN") as caught:
-                    self.worker().start(spec(self.clone), handlers())
-                self.assertNotIn("made-up", str(caught.exception))
-        self.assertFalse((self.root / "log").exists())
 
 
 def docker_ready():
@@ -373,7 +314,7 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(result.stop_reason, StopReason.FINISHED)
         self.assertEqual(submitted, [{"n": 1}])
         names = json.loads(result.text)[-1]
-        self.assertIn("CLAUDE_CONFIG_DIR", names)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", names)
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", names)
         self.assertEqual(work.changed_files(work.tree()), ["new.txt"])
         session.close()

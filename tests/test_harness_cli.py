@@ -182,7 +182,7 @@ class RefusalTests(CliCase):
                 arguments = ["run", str(self.task_file)]
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err), mock.patch(
-                    "botbattery.cli.ClaudeContainerWorker"
+                    "botbattery.adapters.claude.ClaudeContainerWorker"
                 ) as built:
                     code = main(arguments, config_path=self.config)
                 self.assertEqual(code, 2)
@@ -486,7 +486,7 @@ class KindsTests(CliCase):
     def test_a_claude_worker_in_a_role_is_refused_without_the_accepted_risk(self):
         self.commit_project(engine_tests.TWO_KINDS.replace('"alpha"', '"claude"'))
         kinds = dict(cli.KINDS) | {"beta": self.two_kinds()["beta"]}
-        with mock.patch("botbattery.cli.ClaudeContainerWorker") as built:
+        with mock.patch("botbattery.adapters.claude.ClaudeContainerWorker") as built:
             code, _, err = self.run_command(kinds=kinds)
         self.assertEqual(code, 2)
         self.assertIn("Q-5", err)

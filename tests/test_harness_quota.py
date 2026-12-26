@@ -9,7 +9,8 @@ from unittest import mock
 
 from tests import test_harness_cli as cli_tests
 from tests import test_harness_engine as engine_tests
-from botbattery import cli, quota
+from botbattery import cli
+from botbattery.adapters import claude_quota
 from botbattery.store import State, Store, StoreError, Usage, Verdict, request_cancel
 from botbattery.worker import StopReason, TurnResult, WorkerError
 from botbattery.worker import Usage as Counts
@@ -45,8 +46,8 @@ class CommandTests(unittest.TestCase):
     def test_the_worker_token_is_not_passed_on(self):
         made_up = {"BOTBATTERY_WORKER_TOKEN": "made-up", "OTHER": "1"}
         with mock.patch.dict(os.environ, made_up), \
-                mock.patch.object(quota.subprocess, "run") as run:
-            quota.run_command(["claude"], 1)
+                mock.patch.object(claude_quota.subprocess, "run") as run:
+            claude_quota.run_command(["claude"], 1)
         env = run.call_args.kwargs["env"]
         self.assertTrue("BOTBATTERY_WORKER_TOKEN" not in env)
         self.assertTrue("OTHER" in env)
@@ -54,7 +55,7 @@ class CommandTests(unittest.TestCase):
 
 class ParkTests(engine_tests.Case):
     def read_with(self, session_used, week_used):
-        self.quota = partial(quota.take_reading, runner=runner(session_used, week_used))
+        self.quota = partial(claude_quota.take_reading, runner=runner(session_used, week_used))
 
     def cancel_in_sleep(self, after=1):
         real = self.sleep

@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from botbattery.adapters import known
 from botbattery.contract import (
     ContractError,
     Line,
@@ -74,7 +75,7 @@ class Quota(_Strict):
 
 
 class Project(_Strict):
-    """What a project decides. ``accept_token_risk`` allows a Claude worker.
+    """What a project decides. A worker may ask for ``accept_token_risk``.
 
     It has either ``models``, the old form, or ``workers`` and ``roles``. Ask `worker`.
     """
@@ -117,7 +118,7 @@ class Project(_Strict):
         """Return the settings of the worker that fills ``role``."""
         if self.models:
             return WorkerSettings(
-                kind="claude",
+                kind=known.OLD_FORM_KIND,
                 model=getattr(self.models, role),
                 five_hour=self.quota.five_hour,
                 week=self.quota.week,

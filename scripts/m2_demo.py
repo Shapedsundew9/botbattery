@@ -25,6 +25,7 @@ from functools import partial
 from pathlib import Path
 
 from botbattery import containers
+from botbattery.adapters import claude
 from botbattery.checks import CheckStatus, ContainerCheckRunner
 from botbattery.containers import ContainerWorker, DockerError, run_docker
 from botbattery.contract import Check
@@ -136,8 +137,11 @@ def run_harness(plan: dict, worker: ScriptedWorker | None = None) -> State:
     with Store.open(Path(plan["database"])) as store:
         engine = Engine(
             store, Path(plan["repo"]), Path(plan["data"]),
-            {"claude": Built(worker, lambda five_hour, week: Reading("ok", 100, 100))},
+            {"claude": Built(
+                worker, lambda five_hour, week: Reading("ok", 100, 100), claude.decide
+            )},
             partial(ContainerCheckRunner, IMAGE), stop_containers=containers.stop,
+            log_parts={"claude": claude.LOG_PARTS},
         )
         engine.recover()
         return engine.run_task(plan["task"])

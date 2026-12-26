@@ -26,7 +26,6 @@ from botbattery.contract import (
     load_contract,
     run_limits,
 )
-from botbattery.permissions import decide
 from botbattery.project import Project, ProjectError, load_project
 from botbattery.quota import Reading, format_reading
 from botbattery.recorder import Recorder, RecorderError, redact
@@ -64,7 +63,6 @@ from botbattery.workspace import (
 MAX_INTERRUPTED = 3  # interrupted runs in a row after which a human must look
 MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024  # above this, session updates are dropped
 WORK_DIR = "/work"  # the clone as the worker sees it
-_LOG_PARTS = (".git", "botbattery-claude", "projects")
 _MAX_REASON = 2000
 _WAIT_SLICE = 2.0  # seconds of one sleep while parked, so that a cancel is seen soon
 _IDLE_SECONDS = 3600  # a coder's session between turns, beyond checks and reviews
@@ -96,12 +94,18 @@ class _End(Exception):
         self.state, self.reason, self.interrupted = state, reason, interrupted
 
 
+def refuse_all(tool_name: str, tool_input: Any, **context: Any) -> bool:
+    """Allow no tool call: what a kind of worker gets that says nothing of its own."""
+    return False
+
+
 @dataclass(frozen=True)
 class Built:
     """What the engine has of one kind of worker."""
 
     worker: Worker
     read_quota: Callable[[float, float], Reading]
+    decide: Callable[..., bool] = refuse_all  # if its tool calls are allowed
 
 
 @dataclass
@@ -146,18 +150,21 @@ class Engine:
         secrets: Sequence[str] = (),
         report: Callable[[str], None] = lambda line: None,
         clock: Callable[[], float] = time.monotonic,
+        log_parts: Mapping[str, Sequence[str]] = {},
     ) -> None:
         """``workers`` are by kind. ``check_runner`` and ``stop_containers`` are given a run ID.
 
         ``secrets`` are removed from all that is recorded or stored. ``report`` gets one
         line for each change of state and each reading of the quota that is not ok.
         A ``read_quota`` is given the five-hour and the week threshold. ``clock`` counts the
-        seconds of a run and of a wait, which is made of calls of ``sleep``.
+        seconds of a run and of a wait, which is made of calls of ``sleep``. ``log_parts`` names
+        by kind, also of kinds that were not built, the folder of the clone that holds the logs.
         """
         self.store, self.repo, self.data = store, Path(repo), Path(data)
         self.workers, self.check_runner = dict(workers), check_runner
         self.stop_containers, self.sleep = stop_containers, sleep
         self.secrets, self.report, self.clock = list(secrets), report, clock
+        self.log_parts = dict(log_parts)
         self.unrecovered: dict[str, str] = {}  # task ID: why `recover` left its run open
 
     def run_task(self, task_id: str) -> State:
@@ -672,9 +679,21 @@ class Engine:
             self.report(f"{run.task.id}: see the saved work with: git show {ref}")
 
     def _save_logs(self, run: _Run, workspace: Workspace) -> None:
+        project = run.project
+        if project is None:  # in recovery: read only to learn the kind
+            try:
+                project = load_project(self.repo, run.task.base_commit)
+            except ProjectError as error:
+                self._record(run, "logs", {"skipped": str(error)})
+                return
+        kind = project.worker(run.role).kind
+        parts = self.log_parts.get(kind)
+        if not parts:
+            self._record(run, "logs", {"skipped": f"no folder of logs is known of kind {kind!r}"})
+            return
         logs = self.data / "runs" / run.id / "logs"
         _remove_copy(logs)  # an earlier, killed run of this step may have left one
-        report = workspace.copy_logs(_LOG_PARTS, logs, self.secrets)
+        report = workspace.copy_logs(parts, logs, self.secrets)
         self._record(run, "logs", asdict(report))
 
     def _remove(self, run: _Run, workspace: Workspace) -> None:
@@ -902,6 +921,7 @@ class Engine:
 
         def permission(name: str, tool_input: dict) -> bool:
             run.answered |= run.prompting
+            decide = self.workers[run.project.worker(run.role).kind].decide
             allowed = decide(name, tool_input, workspace_root=WORK_DIR, in_container=True)
             self._record(
                 run, "permission", {"tool": name, "input": tool_input, "allowed": allowed}
@@ -1001,7 +1021,9 @@ class Engine:
         if (
             kind == "acp.received"
             and isinstance(data, dict)
-            and data.get("method") in ("session/update", "_claude/sdkMessage")
+            # ACP keeps the names that start with `_` for extensions.
+            and isinstance(method := data.get("method"), str)
+            and (method == "session/update" or method.startswith("_"))
             and run.recorder.path.stat().st_size > MAX_TRANSCRIPT_BYTES
         ):
             if not run.dropped:

@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from botbattery import quota
+from botbattery.adapters import claude_quota
 from tools import quota_guard
 
 SAMPLE = """You are currently using your subscription to power your Claude Code usage
@@ -102,7 +102,7 @@ class ParseTests(unittest.TestCase):
 
 class RunCommandTests(unittest.TestCase):
     def test_passes_timeout_and_closes_stdin(self):
-        with mock.patch.object(quota.subprocess, "run") as run:
+        with mock.patch.object(claude_quota.subprocess, "run") as run:
             quota_guard.run_command(["claude"], 12.5)
         self.assertEqual(run.call_args.kwargs["timeout"], 12.5)
         self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
