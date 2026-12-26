@@ -1,4 +1,4 @@
-"""The `botbattery` command: run a task or a phase, show the tasks, cancel one."""
+"""The `botbattery` command: run a task or a phase, show the tasks or a phase, cancel a task."""
 
 import argparse
 import contextlib
@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from botbattery import containers
+from botbattery.approve import describe, finished_phase
 from botbattery.checks import CheckRunner, ContainerCheckRunner
 from botbattery.config import (
     CONFIG_PATH,
@@ -393,6 +394,21 @@ def _status() -> int:
     return EXIT_ACCEPTED
 
 
+def _show(phase_id: str, secrets: list[str]) -> int:
+    """Print what a finished phase would bring into the user's branch; change nothing."""
+    if token := os.environ.get("BOTBATTERY_WORKER_TOKEN"):
+        secrets.append(token)
+    repo = _repository()
+    database = data_folder(repo) / DATABASE
+    if not database.exists():
+        raise UnknownPhase(f"no phase {phase_id!r}")
+    with Store.open_readonly(database) as store:
+        phase = finished_phase(store, phase_id)
+    # Not `_say`, which folds white space.
+    print(redact(describe(repo, phase), secrets), end="", flush=True)
+    return EXIT_ACCEPTED
+
+
 def _cancel(task_id: str) -> int:
     database = data_folder(_repository()) / DATABASE
     if not database.exists():
@@ -438,6 +454,8 @@ def _parser() -> argparse.ArgumentParser:
         "--continue", action="store_true", dest="continue_", help="go on with a phase that waits"
     )
     commands.add_parser("status", help="show all tasks of this repository")
+    show = commands.add_parser("show", help="show the commits and the diff of a finished phase")
+    show.add_argument("phase_id")
     cancel = commands.add_parser("cancel", help="cancel a task")
     cancel.add_argument("task_id")
     return parser
@@ -466,6 +484,8 @@ def main(
     try:
         if args.command == "status":
             return _status()
+        if args.command == "show":
+            return _show(args.phase_id, secrets)
         if args.command == "cancel":
             return _cancel(args.task_id)
         command = _phase if args.command == "phase" else _run
