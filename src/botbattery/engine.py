@@ -16,7 +16,7 @@ from typing import Any
 
 from botbattery import gate, review
 from botbattery.checks import CheckResult, CheckRunner, CheckStatus, run_checks
-from botbattery.containers import DockerError
+from botbattery.containers import DockerError, clean_output
 from botbattery.contract import (
     Contract,
     ContractError,
@@ -595,7 +595,8 @@ class Engine:
             run.session = None
         self.stop_containers(run.id)
         workspace = Workspace(self.repo, self.data, run.id, run.task.base_commit)
-        reason = redact(end.reason, self.secrets)[:_MAX_REASON]  # no cut secret
+        # Cleaned first: a character that is removed later may split a secret.
+        reason = redact(clean_output(end.reason), self.secrets)[:_MAX_REASON]  # no cut secret
         saved, ref = True, None
         if workspace.judge.is_dir():
             try:
@@ -623,7 +624,8 @@ class Engine:
         if answer := self.store.last_answered_review(run.id):
             self.report(f"{run.task.id}: review {answer.run_id} asked for:")
             for finding in answer.findings:
-                self.report(redact(f"- {review.finding_line(finding)}", self.secrets))
+                line = clean_output(review.finding_line(finding))  # may split a secret
+                self.report(redact(f"- {line}", self.secrets))
         if ref:
             self.report(f"{run.task.id}: see the saved work with: git show {ref}")
 

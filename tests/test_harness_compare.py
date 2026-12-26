@@ -11,7 +11,7 @@ from tests import test_harness_cli as cli_tests
 from tests import test_harness_engine as engine_tests
 from botbattery import cli
 from botbattery.store import LedgerRequest, Source, State, Store, Verdict
-from botbattery.workspace import git
+from botbattery.workspace import Workspace, WorkspaceError, git
 
 BASE_KEYS = {
     "task", "rerun_of", "coder", "reviewer", "outcome", "reason", "coder_runs", "failed_runs",
@@ -161,6 +161,18 @@ class RerunTests(RerunCase):
     def test_a_rejected_first_task_can_be_run_again(self):
         self.edit("UPDATE tasks SET state = 'rejected'")
         self.assertEqual(self.rerun()[0], 0)
+
+    def test_a_first_task_that_waits_for_a_human_can_be_run_again(self):
+        self.edit("UPDATE tasks SET state = 'waiting_human'")
+        self.assertEqual(self.rerun()[0], 0)
+        self.assertEqual(self.stored("t")[0].state, State.WAITING_HUMAN)
+
+    def test_an_open_rerun_that_cannot_be_recovered_is_an_error(self):
+        with mock.patch.object(Workspace, "commit", side_effect=WorkspaceError("disk full")):
+            self.assertEqual(self.rerun()[0], 2)
+            code, _, err = self.rerun()
+        self.assertEqual(code, 2)
+        self.assertIn("the last run of t-rerun-1 could not be recovered: disk full", err)
 
     def test_a_rerun_that_is_refused_waits_and_a_new_one_is_offered(self):
         self.worker.turn = bad_turn

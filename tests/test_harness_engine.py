@@ -13,7 +13,7 @@ from unittest import mock
 
 from botbattery import engine as engine_module
 from botbattery.checks import CheckResult, CheckStatus
-from botbattery.containers import DockerError
+from botbattery.containers import DockerError, clean_output
 from botbattery.engine import Engine, EngineError
 from botbattery.project import ProjectError
 from botbattery.quota import Reading
@@ -1222,6 +1222,19 @@ class ReviewTests(Case):
         self.assertEqual(said[2], f"t: see the saved work with: git show {ref}")
         self.assertFalse([line for line in self.lines if "the first" in line])
         self.assertIn("work.txt", git(self.repo, "show", ref).decode())
+
+    def test_a_secret_split_by_an_invisible_character_is_not_printed(self):
+        self.reviewer(verdict("changes", finding(text="a s3c\x01ret, s3c\u200bret")))
+        self.assert_refused(self.run_task(), "after the repair")
+        self.assertIn("a [redacted], [redacted]", "\n".join(self.lines))
+        self.assertNotIn("s3cret", clean_output("\n".join(self.lines)))
+
+    def test_a_blocked_worker_cannot_print_a_split_secret(self):
+        def turn(number, session):
+            session.submit(submission([], "blocked", "no s3c\x01ret"))
+
+        self.assert_refused(self.run_task(turn), "blocked: no [redacted]")
+        self.assertNotIn("s3cret", clean_output("\n".join(self.lines)))
 
     def test_accepted_work_says_nothing_of_a_repaired_finding(self):
         self.reviewer(verdict("changes", finding()), verdict())
