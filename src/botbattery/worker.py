@@ -158,12 +158,16 @@ class Worker(Protocol):
         ...
 
 
+def refuse_all(tool_name: str, tool_input: Any, **context: Any) -> bool:
+    """Allow no tool call: what a kind of worker gets that says nothing of its own."""
+    return False
+
+
 @dataclass(frozen=True)
 class Kind:
     """A kind of worker that a project can name."""
 
     build: Callable[["Config", "Project", Path], Worker]
     read_quota: Callable[[float, float], Reading]
-    # If its tool calls are allowed; a kind that says nothing of its own gets none.
-    decide: Callable[..., bool] = lambda tool_name, tool_input, **context: False
+    decide: Callable[..., bool] = refuse_all  # if its tool calls are allowed
     log_parts: Sequence[str] = ()  # the folder of the clone that its logs are in

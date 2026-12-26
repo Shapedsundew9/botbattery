@@ -764,5 +764,19 @@ class KilledPhaseTests(gates.GateCase):
         self.assertEqual((self.phase().starts, self.phase().continues), (2, 3))
 
 
+class PhaseVersionTests(PhaseCase):
+    def test_phase_records_the_version_that_it_read_once_before_the_store(self):
+        def read():
+            self.assertFalse(self.database.exists())
+            return "9+test"
+
+        with mock.patch.object(cli, "code_version", side_effect=read) as version:
+            self.assertEqual(self.phase_command()[0], 0)
+        version.assert_called_once_with()
+        with Store.open_readonly(self.database) as store:
+            for name in NAMES:
+                self.assertEqual([run.botbattery for run in store.runs(name)], ["9+test"] * 2)
+
+
 if __name__ == "__main__":
     unittest.main()

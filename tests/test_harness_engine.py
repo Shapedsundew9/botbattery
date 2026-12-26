@@ -224,7 +224,7 @@ class Case(unittest.TestCase):
             self.store, self.repo, self.data, self.built(), lambda run_id: self.runner,
             stop_containers=self.stop, secrets=["s3cret"], report=self.lines.append,
             log_parts={kind: claude.LOG_PARTS for kind in ("claude", "alpha", "beta")},
-            sleep=self.sleep, clock=lambda: self.now,
+            sleep=self.sleep, clock=lambda: self.now, version="1+abc",
         )
         return self.engine
 
@@ -2007,6 +2007,60 @@ class CrashTests(unittest.TestCase):
             self.assertGreater(count, 0)
             items += [(good_turn, first, second) for second in range(1, count + 1)]
         self.try_all(items)
+
+
+def with_image(worker, image):
+    """Give each session of the scripted worker an image."""
+    start = worker.start
+
+    def started(spec, handlers):
+        session = start(spec, handlers)
+        session.image = image
+        return session
+
+    worker.start = started
+
+
+class RanOnTests(TwoKindsCase):
+    def ran_on(self):
+        return [(run.kind, run.image, run.botbattery) for run in self.store.runs("t")]
+
+    def test_both_runs_have_their_kind_image_and_version(self):
+        with_image(self.worker, "sha256:coder")
+        with_image(self.beta, "sha256:judge")
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual(self.ran_on(), [
+            ("alpha", "sha256:coder", "1+abc"), ("beta", "sha256:judge", "1+abc"),
+        ])
+
+    def test_a_session_without_an_image(self):
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual(self.ran_on(), [("alpha", None, "1+abc"), ("beta", None, "1+abc")])
+
+    def test_a_worker_that_does_not_start(self):
+        with mock.patch.object(self.worker, "start", side_effect=WorkerError("no")):
+            self.assertEqual(self.engine.run_task("t"), State.READY)
+        self.assertEqual(self.ran_on(), [("alpha", None, "1+abc")])
+
+    def failing_set_image(self, worker):
+        with_image(worker, "sha256:x")
+        with mock.patch.object(Store, "set_image", side_effect=StoreError("disk full")), \
+                self.assertRaisesRegex(StoreError, "disk full"):
+            self.engine.run_task("t")
+
+    def test_a_store_that_fails_at_the_coders_image(self):
+        self.failing_set_image(self.worker)
+        (session,) = self.worker.sessions
+        self.assertTrue(session.closed)
+        self.assertEqual(session.prompts, [])
+        self.assertIn(session.spec.run_id, self.stopped)
+
+    def test_a_store_that_fails_at_the_reviewers_image(self):
+        self.failing_set_image(self.beta)
+        (session,) = self.beta.reviews
+        self.assertTrue(session.closed)
+        self.assertEqual(session.prompts, [])
+        self.assertIn(session.spec.run_id, self.stopped)
 
 
 if __name__ == "__main__":

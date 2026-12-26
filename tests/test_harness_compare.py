@@ -308,10 +308,9 @@ class CompareTests(CompareCase):
         self.assertEqual(set(document), {"tasks", "differences", "not_recorded"})
         self.assertEqual(set(document["tasks"][0]), BASE_KEYS)
         self.assertEqual(set(document["tasks"][0]["findings"]), {"must_fix", "should_fix", "nit"})
-        self.assertEqual(document["not_recorded"], [
-            "the version of the worker image, with Claude Code and its adapter",
-            "the version of botbattery", "the image name in this machine's settings",
-        ])
+        self.assertEqual(
+            document["not_recorded"], ["which version of a model its vendor ran"]
+        )
 
     def test_a_rejected_and_an_accepted_run(self):
         first = self.start("a", "z")
@@ -418,7 +417,7 @@ class CompareTests(CompareCase):
         self.assertEqual(
             list(found),
             ["base commit", "contract", "contract file", "project file", "prompt", "limits",
-             "coder"],
+             "coder", "worker kind", "worker image", "botbattery"],
         )
         self.assertEqual(found["project file"]["c"], "(missing)")
         self.assertEqual(found["contract file"]["c"], "(missing)")
@@ -470,6 +469,79 @@ class CompareTests(CompareCase):
         before = dump()
         self.output("a", "b")
         self.assertEqual(dump(), before)
+
+
+ONE = "sha256:" + "1" * 64
+TWO = "sha256:" + "2" * 64
+ONE_AT_THE_END = "sha256:" + "1" * 63 + "f"
+
+
+class RanOnCompareTests(CompareCase):
+    def ran(self, task_id, image=ONE, kind="k", review=None):
+        """Make a run, and a review of it if ``review`` names its image."""
+        run_id = self.store.start_run(task_id, model="m", kind=kind, botbattery="1+a")
+        if image:
+            self.store.set_image(run_id, image)
+        if review:
+            self.move(task_id, State.WORKING, State.CHECKING, State.REVIEWING)
+            review_id = self.store.start_review(run_id, model="r", kind=kind, botbattery="1+a")
+            self.store.set_image(review_id, review)
+            self.store.end_review(review_id, Verdict.ACCEPTED, "done")
+        return run_id
+
+    def differences(self):
+        return {d["input"]: d["values"] for d in self.document()["differences"]}
+
+    def test_the_same_images(self):
+        self.ran("a")
+        self.ran("b")
+        self.assertEqual(self.differences(), {})
+
+    def test_different_images(self):
+        self.ran("a")
+        self.ran("b", TWO)
+        self.assertEqual(self.differences(), {
+            "worker image": {"a": "sha256:" + "1" * 12, "b": "sha256:" + "2" * 12},
+        })
+
+    def test_only_the_image_of_a_reviewer(self):
+        self.ran("a", review=ONE)
+        self.ran("b", review=TWO)
+        self.assertEqual(self.differences(), {"worker image": {
+            "a": "sha256:" + "1" * 12,
+            "b": "sha256:" + "1" * 12 + ", sha256:" + "2" * 12,
+        }})
+
+    def test_only_the_kind(self):
+        self.ran("a")
+        self.ran("b", kind="l")
+        self.assertEqual(self.differences(), {"worker kind": {"a": "k", "b": "l"}})
+
+    def test_images_that_differ_only_at_their_end(self):
+        self.ran("a")
+        self.ran("b", ONE_AT_THE_END)
+        self.assertEqual(
+            self.differences(), {"worker image": {"a": ONE, "b": ONE_AT_THE_END}}
+        )
+
+    def test_recorded_and_unrecorded_runs(self):
+        self.ran("a")
+        self.move("a", State.WORKING, State.CHECKING, State.WAITING_HUMAN, State.READY)
+        self.store.start_run("a", model="m")
+        self.ran("b")
+        self.assertEqual(self.differences(), {
+            "worker kind": {"a": "(not recorded), k", "b": "k"},
+            "worker image": {"a": "(not recorded), sha256:" + "1" * 12,
+                             "b": "sha256:" + "1" * 12},
+            "botbattery": {"a": "(not recorded), 1+a", "b": "1+a"},
+        })
+
+    def test_a_task_without_runs(self):
+        self.ran("a")
+        values = self.differences()
+        for name in ("worker kind", "worker image", "botbattery"):
+            self.assertEqual(values[name]["b"], "(none)", name)
+        self.assertEqual(list(values)[-4:], ["coder", "worker kind", "worker image", "botbattery"])
 
 
 if __name__ == "__main__":

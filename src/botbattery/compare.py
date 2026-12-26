@@ -2,21 +2,20 @@
 
 import hashlib
 import json
-from collections.abc import Sequence
+import re
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from botbattery.contract import ContractError, read_committed
 from botbattery.review import SEVERITIES, visible
-from botbattery.store import Role, State, Store, Task, Verdict
+from botbattery.store import Role, Run, State, Store, Task, Verdict
 
-NOT_RECORDED = (
-    "the version of the worker image, with Claude Code and its adapter",
-    "the version of botbattery",
-    "the image name in this machine's settings",
-)
+NOT_RECORDED = ("which version of a model its vendor ran",)
 _MAX_REASON_SHOWN = 200
+# An image ID with what is shown of it as the group.
+_IMAGE_ID = re.compile(r"(sha256:[0-9a-f]{12})[0-9a-f]{52}")
 
 
 def compare(store: Store, repo: Path, task_ids: Sequence[str]) -> dict[str, Any]:
@@ -27,7 +26,10 @@ def compare(store: Store, repo: Path, task_ids: Sequence[str]) -> dict[str, Any]
     tasks = [store.task(task_id) for task_id in task_ids]
     sources = {source.id for source in store.sources()}
     figures = [_figures(store, task, sources) for task in tasks]
-    inputs = [_inputs(repo, task, row) for task, row in zip(tasks, figures)]
+    inputs = [
+        _inputs(repo, task, row, store.runs(task.id)) for task, row in zip(tasks, figures)
+    ]
+    _shorten_images(inputs)
     differences = [
         {"input": name, "values": {task.id: values[name] for task, values in zip(tasks, inputs)}}
         for name in inputs[0]
@@ -84,7 +86,9 @@ def _figures(store: Store, task: Task, sources: set[str]) -> dict[str, Any]:
     }
 
 
-def _inputs(repo: Path, task: Task, figures: dict[str, Any]) -> dict[str, str]:
+def _inputs(
+    repo: Path, task: Task, figures: dict[str, Any], runs: Sequence[Run]
+) -> dict[str, str]:
     """Return every recorded input of a task as text, in the order they are named."""
     return {
         "base commit": task.base_commit,
@@ -95,7 +99,28 @@ def _inputs(repo: Path, task: Task, figures: dict[str, Any]) -> dict[str, str]:
         "limits": json.dumps(task.limits, sort_keys=True),
         "coder": ", ".join(figures["coder"]) or "(none)",
         "reviewer": ", ".join(figures["reviewer"]) or "(none)",
+        "worker kind": _ran_on(run.kind for run in runs),
+        "worker image": _ran_on(run.image for run in runs),
+        "botbattery": _ran_on(run.botbattery for run in runs),
     }
+
+
+def _ran_on(values: Iterable[str | None]) -> str:
+    """Return the distinct values of the runs of a task as one text."""
+    distinct = {"(not recorded)" if value is None else value for value in values}
+    return ", ".join(sorted(distinct)) or "(none)"
+
+
+def _shorten_images(inputs: list[dict[str, str]]) -> None:
+    """Shorten the image IDs, unless tasks would then seem to have the same images."""
+    whole = [values["worker image"] for values in inputs]
+    short = [_IMAGE_ID.sub(r"\1", value) for value in whole]
+    seen: dict[frozenset[str], str] = {}
+    for full, shown in zip(whole, short):
+        if seen.setdefault(frozenset(shown.split(", ")), full) != full:
+            return
+    for values, shown in zip(inputs, short):
+        values["worker image"] = shown
 
 
 def _hash(content: bytes) -> str:

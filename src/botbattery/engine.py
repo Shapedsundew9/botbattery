@@ -50,6 +50,7 @@ from botbattery.worker import (
     WorkerError,
     WorkerSession,
     WorkerSpec,
+    refuse_all,
 )
 from botbattery.workspace import (
     BranchTaken,
@@ -92,11 +93,6 @@ class _End(Exception):
     def __init__(self, state: State, reason: str, *, interrupted: bool = False) -> None:
         super().__init__(reason)
         self.state, self.reason, self.interrupted = state, reason, interrupted
-
-
-def refuse_all(tool_name: str, tool_input: Any, **context: Any) -> bool:
-    """Allow no tool call: what a kind of worker gets that says nothing of its own."""
-    return False
 
 
 @dataclass(frozen=True)
@@ -151,6 +147,7 @@ class Engine:
         report: Callable[[str], None] = lambda line: None,
         clock: Callable[[], float] = time.monotonic,
         log_parts: Mapping[str, Sequence[str]] = {},
+        version: str | None = None,
     ) -> None:
         """``workers`` are by kind. ``check_runner`` and ``stop_containers`` are given a run ID.
 
@@ -159,12 +156,14 @@ class Engine:
         A ``read_quota`` is given the five-hour and the week threshold. ``clock`` counts the
         seconds of a run and of a wait, which is made of calls of ``sleep``. ``log_parts`` names
         by kind, also of kinds that were not built, the folder of the clone that holds the logs.
+        ``version`` is that of the code that runs, and is recorded with each run.
         """
         self.store, self.repo, self.data = store, Path(repo), Path(data)
         self.workers, self.check_runner = dict(workers), check_runner
         self.stop_containers, self.sleep = stop_containers, sleep
         self.secrets, self.report, self.clock = list(secrets), report, clock
         self.log_parts = dict(log_parts)
+        self.version = version
         self.unrecovered: dict[str, str] = {}  # task ID: why `recover` left its run open
 
     def run_task(self, task_id: str) -> State:
@@ -204,7 +203,10 @@ class Engine:
     def _attempt(self, task: Task, project: Project) -> None:
         """Make one run of a ready task."""
         model = task.coder_model or project.worker(Role.CODER).model
-        run_id = self.store.start_run(task.id, model=model)
+        run_id = self.store.start_run(
+            task.id, model=model, kind=project.worker(Role.CODER).kind,
+            botbattery=self.version,
+        )
         with self._recorder(run_id) as recorder:
             run = _Run(task, run_id, State.PREPARING, recorder, model=model, project=project)
             with self._stopping_on_failure(run):
@@ -378,7 +380,13 @@ class Engine:
             self._stop_if_cancelled(run)
             raise _End(State.READY, f"the worker did not start: {error}") from error
         self._raise_fatal(run)
+        self._record_image(run)
         self._turn(run, self._first_prompt(run))
+
+    def _record_image(self, run: _Run) -> None:
+        """Store what the started worker of a run runs in, if its session says it."""
+        if image := getattr(run.session, "image", None):
+            self.store.set_image(run.id, image)
 
     def _idle_seconds(self, run: _Run) -> int:
         """Return how long the coder's session may wait for checks and reviews."""
@@ -479,7 +487,10 @@ class Engine:
     def _one_review(self, run: _Run) -> tuple[str, Verdict, str, StopReason | None]:
         """Make one reviewer's run, from its start to the removal of its folders."""
         model = run.project.worker(Role.REVIEWER).model
-        review_id = self.store.start_review(run.id, model=model)
+        review_id = self.store.start_review(
+            run.id, model=model, kind=run.project.worker(Role.REVIEWER).kind,
+            botbattery=self.version,
+        )
         with self._recorder(review_id) as recorder:
             judge = _Run(
                 run.task, review_id, State.REVIEWING, recorder, Role.REVIEWER, model,
@@ -514,6 +525,7 @@ class Engine:
             judge.session = worker.start(spec, self._handlers(judge))
         finally:
             self._raise_fatal(judge)
+        self._record_image(judge)
         text = self._review_prompt(run)
         if self.store.cancel_requested(run.task.id):
             return StopReason.CANCELLED

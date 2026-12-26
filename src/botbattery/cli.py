@@ -71,6 +71,7 @@ from botbattery.store import (
     UnknownTask,
     request_cancel,
 )
+from botbattery.version import DISTRIBUTION, code_version
 from botbattery.worker import Kind
 from botbattery.workspace import (
     BranchTaken,
@@ -90,7 +91,6 @@ EXIT_HUMAN = 3
 EXIT_RUNNING = 4
 EXIT_SIGNAL = 130
 LOCK_WAIT = 2.0  # seconds: the children of a killed harness hold its lock for a moment
-DISTRIBUTION = "botbattery"  # the name of the distribution in pyproject.toml
 
 
 class _VersionAction(argparse.Action):
@@ -232,6 +232,7 @@ def _harness(
     build_check_runner: Callable[[Config, str], CheckRunner],
     stop_containers: Callable[[str], None],
     sleep: Callable[[float], None],
+    version: str,
 ) -> Iterator[tuple[Store, Engine]]:
     """Build the workers, open the store and yield it with an engine that has recovered."""
     # Before anything is created: bad settings or a worker that may not be used stop here.
@@ -242,6 +243,7 @@ def _harness(
             store, repo, data, workers, partial(build_check_runner, config),
             stop_containers=stop_containers, sleep=sleep, secrets=secrets, report=_say,
             log_parts={name: kind.log_parts for name, kind in kinds.items()},
+            version=version,
         )
         for line in engine.recover():
             _say(f"recovery: {line}")
@@ -262,6 +264,7 @@ def _run(
     stop_containers: Callable[[str], None],
     sleep: Callable[[float], None],
 ) -> int:
+    version = code_version()  # now: later the files may be others than the code that runs
     config = load_config(config_path)
     asked = load_task(args.task_file)
     repo = _repository()
@@ -280,7 +283,7 @@ def _run(
     project = load_project(repo, resolve_base(repo, base))
     with _harness(
         config, project, repo, data, secrets, kinds, build_check_runner,
-        stop_containers, sleep,
+        stop_containers, sleep, version,
     ) as (store, engine):
         _require_recovered(engine, asked.id)
         task = _add_task(store, repo, asked)
@@ -357,6 +360,7 @@ def _rerun(
     stop_containers: Callable[[str], None],
     sleep: Callable[[float], None],
 ) -> int:
+    version = code_version()  # now: later the files may be others than the code that runs
     repo = _repository()
     data = data_folder(repo)
     if not (data / DATABASE).exists():
@@ -367,7 +371,7 @@ def _rerun(
     project = load_project(repo, task.base_commit)
     with _harness(
         config, project, repo, data, secrets, kinds, build_check_runner,
-        stop_containers, sleep,
+        stop_containers, sleep, version,
     ) as (store, engine):
         rerun = _open_rerun(store, task.id, args.coder)
         if rerun:
@@ -436,6 +440,7 @@ def _phase(
     stop_containers: Callable[[str], None],
     sleep: Callable[[float], None],
 ) -> int:
+    version = code_version()  # now: later the files may be others than the code that runs
     repo = _repository()
     data = data_folder(repo)
     file = args.phase_file.parent.resolve() / args.phase_file.name
@@ -477,6 +482,7 @@ def _phase(
             store, repo, data, workers, partial(build_check_runner, config),
             stop_containers=stop_containers, sleep=sleep, secrets=secrets, report=_say,
             log_parts={name: kind.log_parts for name, kind in kinds.items()},
+            version=version,
         )
         for line in engine.recover():
             _say(f"recovery: {line}")

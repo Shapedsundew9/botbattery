@@ -203,7 +203,9 @@ its runs and its branch stay as they are, and nothing is merged. After a kill, t
 goes on with the re-run that has not ended.
 
 `compare` sets the figures of tasks side by side, and names the recorded inputs that differ and
-those that are not recorded. It changes nothing and names no winner. For the number of requests,
+those that are not recorded. Compared are the base commit, the contract and its file, the project
+file, the prompt, the limits, the coder's and the reviewer's model, and, of all runs of a task, the
+worker kind, the worker image and botbattery (its version and a hash of its code). It changes nothing and names no winner. For the number of requests,
 run `botbattery import --runs` first.
 
 One re-run is an indication and no proof: a model does not do the same twice.
