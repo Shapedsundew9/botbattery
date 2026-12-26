@@ -171,3 +171,4 @@ class Kind:
     read_quota: Callable[[float, float], Reading]
     decide: Callable[..., bool] = refuse_all  # if its tool calls are allowed
     log_parts: Sequence[str] = ()  # the folder of the clone that its logs are in
+    read_run: Callable[..., tuple[list, list]] | None = None  # reads a run's transcript

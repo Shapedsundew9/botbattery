@@ -263,6 +263,16 @@ class PriceTests(Case):
         self.assertAlmostEqual(cost["input"], 0.0000005)
         self.assertAlmostEqual(cost["cache_read"], 0.005)
 
+    def test_long_haiku_beside_a_model_without_a_price(self):
+        # Above the limit: 0.5 input, 0.625 and 1 write, 0.05 read, 2.5 output, per million.
+        self.put("s", [req(1, at(10), 4.675, model=HAIKU, input=M, w5=M, w1=M, read=M, output=M),
+                       req(2, at(11), None, model=UNKNOWN, input=M)])
+        total = self.document()["total"]
+        self.assertEqual((total["requests"], total["unpriced"]), (2, 1))
+        for part, expected in (("input", 0.5), ("cache_write", 1.625), ("cache_read", 0.05),
+                               ("output", 2.5), ("total", 4.675)):
+            self.assertAlmostEqual(total["cost"][part], expected, msg=part)
+
     def test_changed_prices_are_said(self):
         self.put("s", [req(1, at(10), 3.0, input=M)])
         code, stdout, stderr = self.command("--json")

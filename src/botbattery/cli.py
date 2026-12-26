@@ -18,6 +18,7 @@ from functools import partial
 from pathlib import Path
 
 from botbattery import compare, containers, explain, ledger
+from botbattery.adapters import known, registry
 from botbattery.adapters.registry import KINDS
 from botbattery.approve import (
     ApproveError,
@@ -81,7 +82,6 @@ from botbattery.workspace import (
     merge_commit,
     resolve_base,
 )
-from tools.usage_report import parse_time, project_log_dir
 
 MAX_TASK_ID = 40  # as in a task file
 EXIT_ACCEPTED = 0
@@ -656,7 +656,7 @@ def _say_tally(tally: ledger.Tally) -> None:
 def _time_option(option: str, text: str | None, default: str | None) -> str | None:
     if text is None:
         return default
-    time_ = ledger.format_time(parse_time(text))
+    time_ = ledger.format_time(ledger.parse_time(text))
     if time_ is None:
         raise ValueError(f"{option} is not an ISO-8601 time: {text!r}")
     return time_
@@ -672,13 +672,13 @@ def _tracked(repo: Path) -> set[str]:
     return tracked
 
 
-def _import(args: argparse.Namespace) -> int:
+def _import(args: argparse.Namespace, kinds: Mapping[str, Kind]) -> int:
     if args.runs == (args.session is not None):
         raise ValueError("give either a session or --runs")
     if args.runs:
         if args.package is not None or args.since is not None or args.until is not None:
             raise ValueError("--runs takes no --package, --since or --until")
-        return _import_runs()
+        return _import_runs(kinds)
     if not re.fullmatch(r"[A-Za-z0-9-]{1,100}", args.session):
         raise ValueError(f"not a session ID: {args.session!r}")
     if not args.package:
@@ -695,8 +695,9 @@ def _import(args: argparse.Namespace) -> int:
 
 def _import_session(session: str, since: str, until: str, packages: list[str]) -> int:
     repo = _repository()
-    folder = project_log_dir(str(repo))
-    main_log, subagent_logs = ledger.session_logs(folder, session)
+    reader = registry.LEAD
+    folder = reader.folder(str(repo))
+    main_log, subagent_logs = reader.logs(folder, session)
     if main_log is None and not subagent_logs:
         raise ledger.LogError(f"no session {session} in {folder}")
     data = data_folder(repo)
@@ -705,7 +706,7 @@ def _import_session(session: str, since: str, until: str, packages: list[str]) -
     tracked = _tracked(repo)
 
     def read_logs(main_requests: Sequence = ()) -> list:
-        return ledger.read_session(
+        return reader.read(
             session, main_log, subagent_logs, str(repo), tracked, tally, main_requests
         )
 
@@ -745,7 +746,7 @@ def _import_session(session: str, since: str, until: str, packages: list[str]) -
     return EXIT_ACCEPTED
 
 
-def _import_runs() -> int:
+def _import_runs(kinds: Mapping[str, Kind]) -> int:
     repo = _repository()
     data = data_folder(repo)
     tally = ledger.Tally()
@@ -759,8 +760,16 @@ def _import_runs() -> int:
                     if run.ended_at is None:
                         continue
                     path = data / "runs" / run.id / "transcript.jsonl"
+                    name = known.OLD_FORM_KIND if run.kind is None else run.kind
+                    kind = kinds.get(name)
+                    if kind is None or kind.read_run is None:
+                        if os.path.lexists(path):
+                            _say(f"{run.id}: no log reader for the kind '{name}'")
+                        else:
+                            _say(f"{run.id}: no transcript")
+                        continue
                     try:
-                        requests, outputs = ledger.read_run(path, str(repo), tracked, tally)
+                        requests, outputs = kind.read_run(path, str(repo), tracked, tally)
                     except FileNotFoundError:
                         _say(f"{run.id}: no transcript")
                         continue
@@ -853,7 +862,7 @@ def _parser() -> argparse.ArgumentParser:
     cancel = commands.add_parser("cancel", help="cancel a task")
     cancel.add_argument("task_id")
     import_ = commands.add_parser("import", help="copy the token use of logs into the ledger")
-    import_.add_argument("session", nargs="?", help="ID of a Claude Code session")
+    import_.add_argument("session", nargs="?", help="ID of a session of the agent that leads the work")
     import_.add_argument("--runs", action="store_true", help="import all runs that have ended")
     import_.add_argument(
         "--package", nargs="+", action="extend", help="packages that share the session's cost"
@@ -907,7 +916,7 @@ def main(
         if args.command == "cancel":
             return _cancel(args.task_id)
         if args.command == "import":
-            return _import(args)
+            return _import(args, kinds)
         if args.command == "explain":
             return _explain(args)
         if args.command == "compare":

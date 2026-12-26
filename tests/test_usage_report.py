@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from botbattery.adapters.claude_logs import project_log_dir
 from tools import usage_report
 
 SECRET = "TOP-SECRET-CONTENT"
@@ -48,7 +49,7 @@ class UsageReportTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
-        self.log_dir = usage_report.project_log_dir(self.project)
+        self.log_dir = project_log_dir(self.project)
         self.subagents = self.log_dir / "s1" / "subagents"
         self.subagents.mkdir(parents=True)
         self.write_main()
