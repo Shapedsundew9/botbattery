@@ -1,7 +1,7 @@
 # Botbattery: Architecture
 
 Status: draft for approval, 24 December 2026, updated the same day with the M1 spike results and on 25 December with the
-decisions for M3. On 26 December 2026 it was updated after the gate of M3 ([phase3-decisions.md](phase3-decisions.md)): what M3 added is built. Spike results are in §10; the choices made from them are D-7 to D-11, those for M3 D-12 and D-13.
+decisions for M3. On 26 December 2026 it was updated after the gates of M3 ([phase3-decisions.md](phase3-decisions.md)) and M4 ([phase4-decisions.md](phase4-decisions.md)): what they added is built. Spike results are in §10; the choices made from them are D-7 to D-11, those for M3 D-12 and D-13.
 
 ## 1. Context & Drivers
 
@@ -13,6 +13,7 @@ decisions for M3. On 26 December 2026 it was updated after the gate of M3 ([phas
 | DR-4 | Every run leaves a complete record from the first one on | vision.md §2 |
 | DR-5 | Workers are replaceable: any agent that speaks ACP, or a plain Python function | vision.md §3 |
 | DR-6 | One developer can understand and maintain it | vision.md §3 |
+| DR-7 | The harness knows neither the vendor of a worker, outside its adapter, nor what the project builds. Not met yet: phases 5 and 6 | vision.md §2.1 |
 
 ## 2. Constraints
 
@@ -24,6 +25,10 @@ decisions for M3. On 26 December 2026 it was updated after the gate of M3 ([phas
 > Claude models only: do not run agy or Gemini.
 >
 > Never push, merge, publish, edit .shared, or touch my uncommitted devcontainer.json change.
+
+Changed by the user on 26 December 2026, for phase 5:
+
+> Yes you may run agy. Protect the credential.
 
 ### 2.2 Derived Constraints
 
@@ -42,7 +47,7 @@ decisions for M3. On 26 December 2026 it was updated after the gate of M3 ([phas
 
 | ID | Invariant | Rationale | Verification |
 | :--- | :--- | :--- | :--- |
-| INV-1 | A task must not be accepted unless the workspace's tree hash equals the receipt's, and that tree differs from the base | Bernstein accepted an agent that exited cleanly with no changes ([#8472](https://github.com/sipyourdrink-ltd/bernstein/issues/8472)) | Tests: drift after submit, empty change |
+| INV-1 | A task must not be accepted unless the workspace's tree hash equals the receipt's, and that tree differs from the base. *From phase 5:* it must differ only if the contract asks for files (D-14) | Bernstein accepted an agent that exited cleanly with no changes ([#8472](https://github.com/sipyourdrink-ltd/bernstein/issues/8472)) | Tests: drift after submit, empty change |
 | INV-2 | The harness must run the task's checks itself, in a fresh checkout of the exact tree it will commit | A valid receipt does not prove correct work, and a worker's folder can hold files and settings that are not in the tree (spike 3) | Test: receipt claims a pass, checks fail |
 | INV-3 | Contracts, check commands and protected paths must be read from the task's base commit | A worker must not edit the rules that judge it | Test: worker edits its contract |
 | INV-4 | A worker must start from an empty environment plus a named allowlist | About 20 credentials are in the harness's environment | Test: a worker lists its variable names |
@@ -335,6 +340,19 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 * **Rationale:** Choices made for botbattery's own development must not be built into the product.
 * **Reopen If:** A project needs rules that depend on the kind of task.
 
+### D-14: The harness requires a message, the project says what it holds
+
+* **Status:** Accepted, to be built from phase 5
+* **Origin:** User decision, 26 December 2026
+* **Context:** `submit` refuses finished work that changes no file (INV-1). A worker that researches, measures or simulates may have only a result to
+  hand on. The v0.3 draft had this split, a payload of the project in an envelope of the harness, and it was lost
+  ([review](../history/vision-drift-review.md)).
+* **Decision:** Every worker must hand in a message in the harness's envelope. The project's contract says what it holds, and whether files must change.
+  Changed files that the message does not name are still refused.
+* **Rationale:** What a task ends with is the project's knowledge (D-13, DR-7). The contract of a coding task asks for files, so an agent that did nothing
+  is still caught there.
+* **Reopen If:** Work without files cannot be verified well enough by a project's own checks.
+
 ## 10. Risks & Spikes
 
 The M1 plan holds the full test for each spike.
@@ -356,3 +374,4 @@ The M1 plan holds the full test for each spike.
 | Q-3 | Which states need human approval? | M3 | **Answered by the user, 25 December 2026:** the project decides (D-13). By default the user starts a phase, merges it at the end, and handles every exception in `waiting_human` |
 | Q-4 | What is quota use per accepted task? | M3 gate | **Answered by the user, 25 December 2026:** the harness records it for each task, failed runs included. The comparison with work by hand is dropped, and the user judges the figures at the gate |
 | Q-5 | How is the worker token kept from the worker, or is the risk accepted? | Unattended workers (M3) | **Answered by the user, 25 December 2026:** the risk is accepted, unattended workers included. The proxy is deferred (TB-19). The token comes from the host as `BOTBATTERY_WORKER_TOKEN` (WP-3.1) |
+| Q-6 | How does an `agy` worker run without being able to read the user's Google login? | The Antigravity adapter (M5) | Spike of phase 5. Recommended: `agy` and the work in two containers, see [agy-first-look.md](../research/agy-first-look.md). The risk accepted in Q-5 does not cover this login |

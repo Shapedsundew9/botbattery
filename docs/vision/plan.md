@@ -2,6 +2,13 @@
 
 Only the next milestone gets a detailed plan. Later ones hold a goal, an exit gate and open questions until we reach them.
 
+## Where we are, 26 December 2026
+
+- **M0 to M4 are done** and merged into `main`. The flight recorder is M4: `botbattery import`, `explain`, `rerun` and `compare`.
+- **Next: the plan of phase 5, "any worker in any role".** Its goal and gate, and the questions of phase 6, are in the [strategic backlog](strategic-planning-backlog.md).
+- **The vision was corrected first.** It had drifted from the original draft towards a coding pipeline for Claude ([review](../history/vision-drift-review.md)).
+- This file is the plan approved on 24 December 2026. Only this section, the milestones and the notes marked *done* or *Since then* are newer.
+
 ## What I would change in the draft
 
 - **Order the two products.** Build the orchestrator first and the analysis later, but save raw transcripts from the first run because they can't be recovered.
@@ -9,7 +16,7 @@ Only the next milestone gets a detailed plan. Later ones hold a goal, an exit ga
 - **Fix the receipt hash.** In my test, plain `git write-tree` missed unstaged and new files. Staging into a temporary index caught both.
 - **Treat a worktree as a workspace, not a security boundary.** Workers would inherit `GITHUB_TOKEN` and about 15 other secrets, and share `.git`. Add an environment allowlist and test container isolation.
 - **Load contracts from the base commit,** so a worker can't edit the rules that judge it. The harness also runs the tests itself, because a valid schema doesn't prove correct work.
-- **Use SQLite plus JSONL files (agreed).** Revisit Postgres and pgvector at M4, when we have real queries.
+- **Use SQLite plus JSONL files (agreed).** Revisit Postgres and pgvector at M4, when we have real queries. *Since then:* revisited at M4, and SQLite stays (D-6 in [architecture.md](architecture.md)).
 - **Add what is missing:** crash recovery, cancellation, spend limits, human approval points and success measures.
 - **Keep one fixed worktree path.** Claude Code's cached prefix includes the directory and git status, so a new path per task starts cold.
 - **Defer thrash and cache-cliff rules** until recorded runs can set the thresholds.
@@ -18,11 +25,16 @@ Only the next milestone gets a detailed plan. Later ones hold a goal, an exit ga
 
 ## Milestones
 
-- **M0, Research and reframe:** learn from existing tools, then correct the design. We build our own (agreed). Detailed below.
-- **M1, Spikes:** throwaway code against `claude-agent-acp` to test token capture, permission enforcement, MCP submit, same-session repair and worker isolation. *Gate: each has a recorded pass or fail.*
-- **M2, Walking skeleton:** one task, one agent, one worktree, a checked receipt, a commit and a saved transcript. *Gate: a real botbattery change lands, and killing the harness mid-run is recoverable.*
-- **M3, Use it on itself:** add quota parking and a coder-to-reviewer handoff, both on Claude. *Gate: it runs one phase now driven by the `.shared` phase-implementation prompt.*
-- **M4, Flight recorder:** storage decision, notebooks and cross-model comparison. The Antigravity adapter and its spikes wait until you allow Gemini use. Parallel workers stay in the backlog.
+- **M0, Research and reframe (done):** learn from existing tools, then correct the design. We build our own (agreed). Detailed below.
+- **M1, Spikes (done):** throwaway code against `claude-agent-acp` to test token capture, permission enforcement, MCP submit, same-session repair and worker isolation. *Gate: each has a recorded pass or fail.* Met: four passed, and isolation failed on the worker's token, a risk you accepted ([record](phase1-decisions.md)).
+- **M2, Walking skeleton (done):** one task, one agent, one worktree, a checked receipt, a commit and a saved transcript. *Gate: a real botbattery change lands, and killing the harness mid-run is recoverable.* Met ([report](run-report.md)).
+- **M3, Use it on itself (done):** add quota parking and a coder-to-reviewer handoff, both on Claude. *Gate: it runs one phase now driven by the `.shared` phase-implementation prompt.* Met with the phase that built the approval step ([record](phase3-decisions.md)).
+- **M4, Flight recorder (done):** storage decision, notebooks and cross-model comparison. The Antigravity adapter and its spikes wait until you allow Gemini use. Parallel workers stay in the backlog.
+  - **Built:** a ledger of token use, `explain` for cost, context and cache loss, and `rerun` with `compare` for models. The [plan](phase4-plan.md) narrowed the goal to these questions, and also made building cheaper (WP-4.0).
+  - **Gate:** its five conditions are met, and one item of the checklist holds only in part, which you accepted ([record](phase4-decisions.md)).
+  - **Not built:** notebooks (TB-18) and rules for thrashing and cache loss (TB-17).
+- **M5, Any worker in any role:** a spike of `agy`, a worker named for each role, a Python worker and the Antigravity adapter. *Gate: in one real phase Gemini reviews Claude's work and a Python worker completes a task, and the engine names no vendor.*
+- **M6 and later, The project defines the roles:** take the fixed coder and reviewer, and all that assumes code, out of the harness.
 
 ## The loop that creates each plan
 
@@ -32,7 +44,7 @@ Only the next milestone gets a detailed plan. Later ones hold a goal, an exit ga
 
 ## Who does the work
 
-Claude only for now; no Gemini or `agy` runs. Prices are [input/output per million tokens](https://platform.claude.com/docs/en/about-claude/pricing). On your Pro plan, treat them as a rough guide to quota use.
+Claude only for now; no Gemini or `agy` runs. *Since then:* `agy` is allowed for phase 5, if its credential is protected. Prices are [input/output per million tokens](https://platform.claude.com/docs/en/about-claude/pricing). On your Pro plan, treat them as a rough guide to quota use.
 
 - **Opus 5.6 High, the orchestrator ($4/$20):** design, work-package briefs, gates and reading diffs. It doesn't do bulk reading or routine coding.
 - **Haiku 5.5 ($0.10/$0.50):** source extraction, repo sweeps, log summaries and mechanical docs. Keep prompts under 100,000 tokens, because the price is five times higher above that.
@@ -56,7 +68,7 @@ Claude only for now; no Gemini or `agy` runs. Prices are [input/output per milli
 - **Sleep in a background script, not in the model.** It rechecks every 10 minutes, so it notices either the scheduled refresh or your manual reset, then wakes the session. The launch command also lengthens `/goal` check-ins, which would otherwise wake Opus during a long pause.
 - **Resume from the checkpoint.** The cache will usually have expired, so workers start fresh instead of reloading old sessions.
 
-## M0 work, in a new session with you nearby
+## M0 work, in a new session with you nearby (done)
 
 1. **Opus writes, Haiku checks links and formatting:** split the draft into `vision.md`, `architecture.md`, `strategic-planning-backlog.md` and `technical-backlog.md` in `docs/vision/`, which your shared prompts already expect. Keep the original as history.
 2. **Sonnet:** add pinned worker definitions in `.claude/agents/`, the quota guard and the usage script, with tests. Block `git push` in the project settings.
@@ -66,7 +78,7 @@ Claude only for now; no Gemini or `agy` runs. Prices are [input/output per milli
 
 **Installs:** established packages only, declared in `pyproject.toml` with versions pinned for ACP. Existing orchestrators are read as source, not installed.
 
-## Unattended run, in a second new session
+## Unattended run, in a second new session (done)
 
 - **Scope:** M1, then M2 only if the spikes it depends on pass. This replaces your M2 plan approval with the scope you approve at the end of M0. It stops before M3.
 - **Limits:** a local branch only, with no push, merge, publishing or changes to `.shared`. Your uncommitted `devcontainer.json` edit stays untouched.
