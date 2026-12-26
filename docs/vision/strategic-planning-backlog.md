@@ -62,17 +62,19 @@ Only the next milestone has a detailed plan; later ones hold a goal, a gate and 
 
 ## Phase 5 (M5): Any worker in any role
 
-- **State:** goal agreed by the user, 26 December 2026. Next: the plan.
+- **State:** started, 26 December 2026.
+- **Plan:** [phase5-plan.md](phase5-plan.md), approved 26 December 2026
 - **Primary objective:** the vendor of a worker is a setting, and a Python script is a worker like any other.
 - **Core deliverables, in this order:**
   1. A spike of Antigravity (`agy`) in a container: a credential that the worker cannot reach, permissions, `submit`, token counts
      and quota.
   2. Each role names its worker. What is Claude's own (quota windows, tool names, logs, settings files) moves behind its adapter.
   3. A Python worker, which has no model, quota or tokens. Its task may end in a message without a changed file, if the contract allows it (D-14).
-  4. The Antigravity adapter.
+  4. A message in the format of the project's contract, checked every time. The AI review becomes the project's choice.
+  5. The Antigravity adapter.
 - **Small, on the way:** TB-24 and TB-25 of the [technical backlog](technical-backlog.md).
 - **Gate:** in one real phase Gemini reviews Claude's work and a Python worker completes a task, and the engine names no vendor.
-- **If the spike fails:** deliverables 2 and 3 are still built, and the user decides on another vendor for the gate.
+- **If the spike fails:** deliverables 2 to 4 are still built, and the user decides on another vendor for the gate.
 - **Decided:** Sonnet stays the coder ([phase4-decisions.md](phase4-decisions.md)).
 - **Allowed by the user, 26 December 2026:** `agy` runs for this phase, if the Google credential is protected. A worker must not be able to
   read it. Unattended sessions still refuse `agy` (`tools.command_guard`).

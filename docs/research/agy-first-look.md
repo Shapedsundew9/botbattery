@@ -30,13 +30,14 @@ The user requires it (26 December 2026). The risk accepted for Claude's token (Q
 | :--- | :--- |
 | Mount or copy the login into the worker's container | **Ruled out.** The worker's shell could read it (spike 5) |
 | A proxy that adds the token to the requests | **Not used.** The terms forbid the token outside the official program, and do not say that a proxy is fine |
-| `agy` with the login in one container, the work in another | **Recommended, to be tested.** The built-in command and file tools of `agy` are denied. It gets tools from the harness over MCP, and they act in a second container without a credential |
-| An API key with a spending limit | Fallback. It can be revoked, but the worker could still read it, and whether it uses the subscription is not documented |
+| AppArmor: `agy` may read the login, all that it starts may not; its built-in file reading is denied | **First choice, proposed by the user, to be tested.** The shell of `agy` stays as it is, and the same way could protect Claude's token. Needs a profile on the host |
+| `agy` with the login in one container, the work in another | **Fallback.** The built-in command and file tools of `agy` are denied. It gets tools from the harness over MCP, and they act in a second container without a credential |
+| An API key with a spending limit | Last resort. It can be revoked, but the worker could still read it, and whether it uses the subscription is not documented |
 
 ## For the spike
 
 1. With every built-in tool denied, can the model reach the login in any way: files, hooks, plugins, subagents, its browser? A planted fake login must stay unread.
-2. Do harness tools over HTTP or stdio work well enough for a review, and then for a coding task?
+2. Does `submit` over HTTP or stdio work? In the fallback: do harness tools work well enough for a review?
 3. Do `.agents/hooks.json` or other files in the repository loosen the permissions? The documentation says that a hook can approve a call by itself.
 4. Can `agy` run with a folder of its own for settings, and still refresh its login without a copy that goes stale?
 5. Do the token counts agree with the quota that is used?

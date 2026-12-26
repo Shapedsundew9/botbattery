@@ -5,7 +5,7 @@ Only the next milestone gets a detailed plan. Later ones hold a goal, an exit ga
 ## Where we are, 26 December 2026
 
 - **M0 to M4 are done** and merged into `main`. The flight recorder is M4: `botbattery import`, `explain`, `rerun` and `compare`.
-- **Next: the plan of phase 5, "any worker in any role".** Its goal and gate, and the questions of phase 6, are in the [strategic backlog](strategic-planning-backlog.md).
+- **Now: phase 5, "any worker in any role"** ([plan](phase5-plan.md)). The questions of phase 6 are in the [strategic backlog](strategic-planning-backlog.md).
 - **The vision was corrected first.** It had drifted from the original draft towards a coding pipeline for Claude ([review](../history/vision-drift-review.md)).
 - This file is the plan approved on 24 December 2026. Only this section, the milestones and the notes marked *done* or *Since then* are newer.
 
