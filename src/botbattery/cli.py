@@ -296,7 +296,8 @@ def _phase_outcome(
         if phase.state == PhaseState.WAITING_APPROVAL:
             say("look at the work, then run the same command with --continue")
         else:
-            say("look at the reason, then run the same command with --continue to try again")
+            say("look at the reason, and at the findings and the saved work in the report")
+            say("then run the same command with --continue: a refused package starts anew")
         code = EXIT_HUMAN
     say(f"report: {report}")
     return code

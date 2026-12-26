@@ -596,7 +596,7 @@ class Engine:
         self.stop_containers(run.id)
         workspace = Workspace(self.repo, self.data, run.id, run.task.base_commit)
         reason = redact(end.reason, self.secrets)[:_MAX_REASON]  # no cut secret
-        saved = True
+        saved, ref = True, None
         if workspace.judge.is_dir():
             try:
                 if run.state != State.PREPARING:  # else no worker has run
@@ -613,8 +613,19 @@ class Engine:
         if end.state == State.ACCEPTED and self.store.cancel_requested(run.task.id):
             reason += "; the cancel request came too late and was ignored"
         self._move(run, end.state, reason, interrupted=end.interrupted)
+        if end.state in (State.REJECTED, State.WAITING_HUMAN):
+            self._say_what_was_refused(run, ref)
         if saved:
             self._remove(run, workspace)
+
+    def _say_what_was_refused(self, run: _Run, ref: str | None) -> None:
+        """Report what the last review asked for, and how to see the saved work."""
+        if answer := self.store.last_answered_review(run.id):
+            self.report(f"{run.task.id}: review {answer.run_id} asked for:")
+            for finding in answer.findings:
+                self.report(redact(f"- {review.finding_line(finding)}", self.secrets))
+        if ref:
+            self.report(f"{run.task.id}: see the saved work with: git show {ref}")
 
     def _save_logs(self, run: _Run, workspace: Workspace) -> None:
         logs = self.data / "runs" / run.id / "logs"

@@ -1170,6 +1170,24 @@ class ReviewTests(Case):
         self.assertIn(f"refs/harness/rejected/{self.runs()[0].id}", self.refs())
         self.assert_clean()
 
+    def test_refused_work_says_what_the_last_review_asked_for_and_how_to_see_it(self):
+        self.reviewer(
+            verdict("changes", finding(text="the first")),
+            verdict("changes", finding(text="s3cret is shown")),
+        )
+        self.assert_refused(self.run_task(), "after the repair")
+        ref = f"refs/harness/rejected/{self.runs()[0].id}"
+        said = self.lines[self.lines.index(f"t: review {self.reviews()[1].id} asked for:"):]
+        self.assertIn("work.txt:1: [redacted] is shown", said[1])
+        self.assertEqual(said[2], f"t: see the saved work with: git show {ref}")
+        self.assertFalse([line for line in self.lines if "the first" in line])
+        self.assertIn("work.txt", git(self.repo, "show", ref).decode())
+
+    def test_accepted_work_says_nothing_of_a_repaired_finding(self):
+        self.reviewer(verdict("changes", finding()), verdict())
+        self.assertEqual(self.run_task(changed_turn), State.ACCEPTED)
+        self.assertFalse([line for line in self.lines if "asked for:" in line])
+
     def test_as_many_review_repairs_as_the_project_allows(self):
         for repairs in (0, 2):
             with self.subTest(repairs):

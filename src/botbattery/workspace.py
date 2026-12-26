@@ -173,6 +173,11 @@ def create_branch(repo: Path, branch: str, commit: str) -> None:
     _create_ref(repo, commit, ref, _disabled_hooks(repo))
 
 
+def rejected_ref(run_id: str) -> str:
+    """Return the ref that holds the refused work of a run."""
+    return f"refs/harness/rejected/{run_id}"
+
+
 def current_branch(repo: Path) -> str | None:
     """Return the name of the branch that `HEAD` is on, or None if it is on none."""
     try:
@@ -634,7 +639,7 @@ class Workspace:
             "email": IDENTITY_EMAIL,
             "time": int(base_time),
         }
-        ref = f"refs/harness/rejected/{self.run_id}"
+        ref = rejected_ref(self.run_id)
         self._publish(self._commit_tree(plan), ref)
         return ref
 

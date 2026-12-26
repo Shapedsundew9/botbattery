@@ -63,6 +63,7 @@ in the state `waiting_human`. Look at the reason, then try again with `botbatter
 
 Accepted work is one commit on the branch `botbattery/<task>`, refused work is under
 `refs/harness/rejected/<run>`, and transcripts and check logs are in `.botbattery/runs/`.
+That is a Git ref, not a folder: see the work with `git show refs/harness/rejected/<run>`.
 Read the whole diff (`git log -p HEAD..botbattery/<task>`), tests included, before you merge
 with `git merge --no-ff botbattery/<task>`: the checks run tests the worker may have changed.
 
@@ -96,7 +97,9 @@ they were; `HEAD` may have moved. After Ctrl-C or a crash, run the same command 
 The phase stops and waits for you:
 
 - after every package, if `approval` is `package`: look at the work, then use `--continue`;
-- when a package waits for a human, or an exit check does not pass: `--continue` tries again;
+- when a package waits for a human, or an exit check does not pass: `--continue` tries again. A
+  package starts anew, without the refused work. What the last review asked for, and the
+  command that shows the work, are printed and are in the report;
 - when its branch cannot be created: remove what is in the way, then use `--continue`.
 
 A rejected or cancelled package rejects the phase. To cancel, use `botbattery cancel` with the

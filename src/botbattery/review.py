@@ -138,6 +138,14 @@ def _escape(char: str) -> str:
     return f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
 
 
+def finding_line(finding: dict[str, Any]) -> str:
+    """Return a finding as one text for a person: severity, place and what is wrong."""
+    place = finding["file"] or "no file"
+    if finding["file"] and finding["line"] is not None:
+        place += f":{finding['line']}"
+    return f"{finding['severity']}, {place}: {finding['text']}"
+
+
 def visible(text: str) -> str:
     """Show every control or invisible character but newline and tab as an escape."""
     return "".join(

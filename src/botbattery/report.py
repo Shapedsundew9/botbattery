@@ -18,12 +18,14 @@ from botbattery.containers import clean_output
 from botbattery.contract import matching
 from botbattery.phase import load_phase
 from botbattery.recorder import RecorderError, Transcript, redact
+from botbattery.review import MAX_FILE, MAX_TEXT, finding_line
 from botbattery.store import FINAL_STATES, Role, Run, State, Store, Task
-from botbattery.workspace import WorkspaceError, git
+from botbattery.workspace import WorkspaceError, git, rejected_ref
 
 _COUNTS = ("input_tokens", "output_tokens", "cache_read", "cache_write")
 _ENDS = (*FINAL_STATES, State.READY, State.WAITING_HUMAN, State.WAITING_QUOTA)
 _MAX_TEXT = 500  # characters of one text in the Markdown file
+_MAX_FINDING = MAX_TEXT + MAX_FILE + 100  # a finding is shown whole
 _STILL = "still waiting"
 
 
@@ -129,7 +131,8 @@ def _not_started(task_id: str, title: str) -> dict[str, Any]:
     return {
         "task": task_id, "title": title, "outcome": "not started", "reason": None,
         "base": None, "branch": None, "commit": None, "changed_tests": [], "decisions": [],
-        "check_repairs": 0, "review_repairs": 0, **_sums([]), "runs": [],
+        "check_repairs": 0, "review_repairs": 0, "open_findings": [], "saved_work": None,
+        **_sums([]), "runs": [],
     }
 
 
@@ -143,6 +146,11 @@ def _package(
     events = store.events(task.id)
     reason = events[-1].reason if events else ""
     runs = [_run(store, repo, data, run) for run in stored]
+    findings, saved = [], None
+    if coders and task.state != State.ACCEPTED:
+        asked = store.last_answered_review(coders[-1].id)
+        findings = asked.findings if asked else []
+        saved = _saved_work(repo, coders[-1].id)
     return {
         "task": task.id,
         "title": task.title,
@@ -155,9 +163,20 @@ def _package(
         "decisions": receipt.decisions if receipt else [],
         "check_repairs": sum(run.check_repairs for run in coders),
         "review_repairs": sum(run.review_repairs for run in coders),
+        "open_findings": findings,
+        "saved_work": saved,
         **_sums(runs),
         "runs": runs,
     }
+
+
+def _saved_work(repo: Path, run_id: str) -> str | None:
+    """Return the ref of a run's refused work if Git has it."""
+    ref = rejected_ref(run_id)
+    try:
+        return ref if git(repo, "for-each-ref", "--format=%(refname)", ref).strip() else None
+    except WorkspaceError:
+        return None
 
 
 def _changed_tests(repo: Path, task: Task, tests: Sequence[str]) -> list[str] | None:
@@ -261,8 +280,8 @@ def _pauses(store: Store, task_id: str) -> list[dict[str, str]]:
 
 
 def _markdown(report: dict[str, Any], secrets: Sequence[str]) -> str:
-    def text(value: Any) -> str:
-        return _escaped(value, secrets)
+    def text(value: Any, limit: int = _MAX_TEXT) -> str:
+        return _escaped(value, secrets, limit)
 
     lines = [
         f"# Phase {text(report['id'])}: {text(report['state'])}",
@@ -313,7 +332,7 @@ def _markdown(report: dict[str, Any], secrets: Sequence[str]) -> str:
 
 
 def _package_lines(
-    number: int, package: dict[str, Any], text: Callable[[Any], str]
+    number: int, package: dict[str, Any], text: Callable[..., str]
 ) -> list[str]:
     tests = package["changed_tests"]
     lines = [
@@ -325,6 +344,14 @@ def _package_lines(
     ]
     if package["reason"] is not None:
         lines.append(f"- Reason: {text(package['reason'])}")
+    if package["open_findings"]:
+        lines.append("- The last review asked for:")
+        lines += [
+            f"  - {text(finding_line(finding), _MAX_FINDING)}"
+            for finding in package["open_findings"]
+        ]
+    if package["saved_work"]:
+        lines.append(f"- See the saved work with `git show {package['saved_work']}`")
     if not package["runs"]:
         return lines
     lines += [
@@ -385,12 +412,12 @@ def _cost(sums: dict[str, Any]) -> str:
     return f"${sums['cost']:.4f}"
 
 
-def _escaped(value: Any, secrets: Sequence[str]) -> str:
+def _escaped(value: Any, secrets: Sequence[str], limit: int) -> str:
     """Return the value as one line of plain text that forms no Markdown or HTML."""
     line = " ".join(clean_output(str(value)).split())
     line = redact(line, secrets)  # again: what was removed may have split a secret
-    if len(line) > _MAX_TEXT:
-        line = f"{line[:_MAX_TEXT]}..."
+    if len(line) > limit:
+        line = f"{line[:limit]}..."
     line = re.sub(r"([\\`*_{}\[\]<>#|~&!])", r"\\\1", line)
     # What would start a list or a heading where the text begins a line or an item.
     line = re.sub(r"^([-+=])", r"\\\1", line)

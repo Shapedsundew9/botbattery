@@ -190,6 +190,7 @@ class ReportTests(phase_tests.PhaseCase):
                     "reason": None, "base": self.head, "branch": "botbattery/one",
                     "commit": self.commit, "changed_tests": ["tests/test_x.py"],
                     "decisions": [clean(HOSTILE)], "check_repairs": 1, "review_repairs": 1,
+                    "open_findings": [], "saved_work": None,
                     **sums(3, 1.0, 1.0),
                     "runs": [
                         self.run_entry("one", self.failed, usage=0, checks=[]),
@@ -215,7 +216,8 @@ class ReportTests(phase_tests.PhaseCase):
                     "task": "two", "title": "Package two", "outcome": "waiting_human",
                     "reason": clean(HOSTILE), "base": self.head, "branch": "botbattery/two",
                     "commit": None, "changed_tests": [], "decisions": [], "check_repairs": 0,
-                    "review_repairs": 0, **sums(2, None, 0.125, complete=False),
+                    "review_repairs": 0, "open_findings": [], "saved_work": None,
+                    **sums(2, None, 0.125, complete=False),
                     "runs": [self.run_entry(
                         "two", self.waiting, usage=2, cost=None, known=0.125,
                         complete=False, checks=[], problem="1 unreadable lines",
@@ -225,7 +227,8 @@ class ReportTests(phase_tests.PhaseCase):
                     "task": "three", "title": "Package three", "outcome": "not started",
                     "reason": None, "base": None, "branch": None, "commit": None,
                     "changed_tests": [], "decisions": [], "check_repairs": 0,
-                    "review_repairs": 0, **sums(0, 0.0, 0.0), "runs": [],
+                    "review_repairs": 0, "open_findings": [], "saved_work": None,
+                    **sums(0, 0.0, 0.0), "runs": [],
                 },
             ],
         })
@@ -248,6 +251,32 @@ class ReportTests(phase_tests.PhaseCase):
             self.assertEqual(len(cells), 1, block)
         self.assertIn("  - \\- x \\# Forged", markdown)
         self.assertIn("unknown (at least $1.1250)", markdown)
+
+    def test_refused_work_shows_what_the_last_review_asked_for_and_how_to_see_it(self):
+        self.move("two", State.READY, State.PREPARING, State.WORKING, State.CHECKING,
+                  State.REVIEWING)
+        self.waiting = self.last_run("two")
+        finding = {"severity": "should_fix", "file": "a_b.py", "line": 7, "text": "old"}
+        self.review(self.waiting, "changes", [finding])
+        long = finding | {"text": "s3cret <b>" + "x" * 900 + " end"}
+        self.review(self.waiting, "changes", [long, finding | {"line": None, "text": HOSTILE}])
+        self.move("two", State.WAITING_HUMAN, reason="refused")
+        ref = f"refs/harness/rejected/{self.waiting}"
+        git(self.repo, "update-ref", ref, self.commit)
+        text, markdown = self.write()
+        one, two, three = json.loads(text)["packages"]
+        self.assertEqual([len(p["open_findings"]) for p in (one, two, three)], [0, 2, 0])
+        self.assertEqual([p["saved_work"] for p in (one, two, three)], [None, ref, None])
+        self.assertIn(
+            "- The last review asked for:\n"
+            f"  - should\\_fix, a\\_b.py:7: [redacted] \\<b\\>{'x' * 900} end\n"
+            "  - should\\_fix, a\\_b.py: ".replace("[redacted]", "\\[redacted\\]"),
+            markdown,
+        )
+        self.assertIn(f"- See the saved work with `git show {ref}`\n", markdown)
+        self.assertNotIn("s3cret", text + markdown)
+        self.assertNotIn(": old", markdown)
+        self.assertEqual(sum(line.startswith("#") for line in markdown.splitlines()), 7)
 
     def test_an_exit_check_that_did_not_pass_shows_why_and_where(self):
         passed = {"name": "a", "status": "passed", "exit_code": 0, "seconds": 1.0,
