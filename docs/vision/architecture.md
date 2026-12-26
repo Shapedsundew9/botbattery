@@ -31,7 +31,7 @@ decisions for M3. On 26 December 2026 it was updated after the gate of M3 ([phas
 | :--- | :--- | :--- |
 | C-1 | Python 3.14 or later | `pyproject.toml` |
 | C-2 | One worker at a time | Quota (DR-3) |
-| C-3 | SQLite plus JSONL files; Postgres is reconsidered at M4 | Agreed plan |
+| C-3 | SQLite plus JSONL files; Postgres was reconsidered at M4 and not needed (D-6) | Agreed plan |
 | C-4 | The harness runs in a dev container that holds the host's Docker socket, so anything able to reach that socket controls the host | [worker-isolation.md](../research/worker-isolation.md) §1 |
 | C-5 | Unprivileged user namespaces are blocked here, so `bwrap` and Claude's own sandbox do not start | worker-isolation.md §1, §3 |
 | C-6 | By default the Claude adapter loads user, project and local settings, and allow rules or hooks there skip our permission checks. A session also starts in mode `auto`, which does not ask us | [acp-and-claude-adapter.md](../research/acp-and-claude-adapter.md) §3, §4; [spike 2](../research/spike-2-permissions.md) |
@@ -117,6 +117,7 @@ flowchart TD
 | Submit tool | Gives the worker one tool, `submit`, and returns the violations to fix. Runs in the harness, not in the container | None | Gate |
 | Gate | Checks the contract, the tree hash and the checks' results | None | Workspace manager |
 | Recorder | Saves events, transcripts, tokens and verdicts | Database, files | SQLite |
+| Usage ledger | Copies token use of runs and Claude Code sessions from their logs, and reports it (`import`, `explain`, `compare`) | Ledger tables | SQLite, Git |
 
 **Workspace: a clone, not a worktree.** A worktree shares `.git` with the main checkout, including its config, refs and
 objects. Each run gets a full local clone at a fixed path, and accepted work is committed from the harness's own copy, never fetched from the clone (D-7). The fixed path
@@ -138,6 +139,7 @@ the `docker` group, is weaker, would probably leave the same gap, and needs the 
 | Receipt | Gate | SQLite | Written once | Kept with the run |
 | Transcript | Recorder | JSONL, one file per run | Append, flushed per event | Kept; ignored by Git |
 | Token usage | Recorder | SQLite, from the ACP counts; Claude's log lies in the clone, so it is kept as a hostile record to compare | After each turn | Kept with the run |
+| Usage ledger | `import` | SQLite: figures and names, never message content | One transaction per session or run | Importing again replaces |
 | Accepted work | Workspace manager | Commit on the task's branch | Git | Permanent |
 | Rejected work | Workspace manager | `refs/harness/rejected/<run>` | Git | Until the user prunes it |
 
@@ -251,12 +253,12 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 
 ### D-6: SQLite and JSONL until M4
 
-* **Status:** Accepted
+* **Status:** Accepted. *After M4:* kept, as every query could be written and ran in under a second
 * **Origin:** Approved plan
 * **Context:** The draft put PostgreSQL 18 and pgvector at the centre.
 * **Decision:** SQLite for state, JSONL for transcripts.
 * **Rationale:** One user and one writer. Transcripts can be loaded into anything later.
-* **Reopen If:** Real queries at M4 need more.
+* **Reopen If:** A query cannot be written or is too slow, or a second writer appears.
 
 ### D-7: The harness judges work with its own Git folder
 
