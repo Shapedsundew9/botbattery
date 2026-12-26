@@ -1,0 +1,65 @@
+# Spike 6: an agent may read its login, and nothing that it starts may.
+# Load on the host:  sudo apparmor_parser --replace botbattery-spike6
+# Remove again:      sudo apparmor_parser --remove botbattery-spike6
+#
+# The container starts in the first profile. Every program that the agent starts gets the
+# second one stacked on top, so it has only what both allow. Stacking is the one change of
+# profile that `no-new-privileges` permits. The rules follow Docker's `docker-default`.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile botbattery-spike6-agent flags=(attach_disconnected,mediate_deleted) {
+  # Not the short rule `file,`: it also allows to run any program without a change of profile.
+  / rwlkm,
+  /** rwlkm,
+  network,
+  umount,
+  signal,
+  unix,
+  ptrace (trace,read,tracedby,readby) peer=botbattery-spike6-agent,
+  ptrace (trace,read,tracedby,readby) peer=botbattery-spike6-agent//&botbattery-spike6-tool,
+
+  # Paths without any pattern win over the pattern below: Docker's init, `timeout`, the agent.
+  /sbin/docker-init ix,
+  /usr/sbin/docker-init ix,
+  /usr/bin/timeout ix,
+  /usr/local/bin/spike-agent ix,
+  /usr/local/bin/agy ix,
+  # `pix`: keep this profile and stack the other on it. Plain `px` first looks for a profile
+  # made for the program, finds none, and refuses to start it.
+  /** pix -> &botbattery-spike6-tool,
+
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9/]*}/** w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+  deny mount,
+  deny /sys/[^f]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+}
+
+profile botbattery-spike6-tool flags=(attach_disconnected,mediate_deleted) {
+  include <abstractions/base>
+
+  # No internet and no local TCP: the agent has a server there, and nothing can be sent out.
+  network unix,
+  network netlink,
+  file,
+  signal,
+  unix,
+  /** ix,
+  # Only programs in this same state may look into each other.
+  ptrace (trace,read,tracedby,readby) peer=botbattery-spike6-agent//&botbattery-spike6-tool,
+
+  deny /login/ rwklx,
+  deny /login/** rwklx,
+  deny mount,
+  deny umount,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+  deny /sys/[^f]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+}
