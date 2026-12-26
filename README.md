@@ -140,6 +140,26 @@ It refuses, before the text and again after the `yes`:
 Exit codes: 0 merged, or merged already; 1 not merged, as the answer was not `yes`; 2 refused or
 an error.
 
+### Importing token use
+
+```bash
+botbattery import <session> --package WP-1 WP-2 [--since 2026-12-26T09:00Z] [--until ...]
+botbattery import --runs
+```
+
+`import` copies token use into tables of `.botbattery/harness.db`, the ledger.
+
+The first form takes a Claude Code session of this repository and its subagents. The whole session
+is stored. `--package` names the packages that share the cost of the requests from `--since` up to,
+not including, `--until`, in equal parts. A time without a zone is UTC. Importing again replaces
+what was stored; the same period replaces its packages, and another period must not overlap it.
+
+The second form takes the transcript of every run that has ended. Its cost counts for its task.
+
+Stored are the time, model, token counts and cost of each request (cost at API list price), and for
+each result of a tool the tool's name, the length of the result and the files named in the call that
+Git tracks. Not stored are message content, the text of a command or a result, and any other path.
+
 ### Waiting for quota
 
 Before each run, the harness reads the plan quota. If too little is left, or it cannot be read,
@@ -150,7 +170,8 @@ You can stop a waiting harness with Ctrl-C and run the same command later, or us
 
 ### Database upgrades
 
-A newer botbattery upgrades `.botbattery/harness.db` at the next `botbattery run`. It first
+A newer botbattery upgrades `.botbattery/harness.db` at the next `botbattery run`; `import`
+upgrades it too. It first
 writes a backup of the old database next to it, as `harness.db.v<old version>.bak`. `status` does not
 upgrade, and says so.
 

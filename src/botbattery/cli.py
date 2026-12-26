@@ -1,10 +1,11 @@
 """The `botbattery` command: run a task or a phase, show the tasks or a phase, approve a phase,
-cancel a task."""
+cancel a task, import token use into the ledger."""
 
 import argparse
 import contextlib
 import importlib.metadata
 import os
+import re
 import signal
 import sys
 import time
@@ -13,7 +14,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
-from botbattery import containers
+from botbattery import containers, ledger
 from botbattery.approve import (
     ApproveError,
     check_safe,
@@ -57,6 +58,7 @@ from botbattery.store import (
     HarnessRunning,
     Phase,
     PhaseState,
+    Source,
     State,
     Store,
     Task,
@@ -72,6 +74,7 @@ from botbattery.workspace import (
     merge_commit,
     resolve_base,
 )
+from tools.usage_report import parse_time, project_log_dir
 
 EXIT_ACCEPTED = 0
 EXIT_REFUSED = 1  # rejected, cancelled or interrupted
@@ -508,6 +511,153 @@ def _cancel(task_id: str) -> int:
     return EXIT_ACCEPTED
 
 
+def _figures(requests: Sequence) -> str:
+    cost = sum(request.cost or 0.0 for request in requests)
+    return f"{len(requests)} requests, ${cost:.2f}"
+
+
+def _say_tally(tally: ledger.Tally) -> None:
+    if tally.unreadable:
+        _say(f"unreadable lines: {tally.unreadable}")
+    if tally.left_out:
+        _say(f"requests left out: {tally.left_out}")
+    for model, count in sorted(tally.unpriced.items()):
+        _say(f"no price for {model}: {count} requests")
+
+
+def _time_option(option: str, text: str | None, default: str) -> str:
+    if text is None:
+        return default
+    time_ = ledger.format_time(parse_time(text))
+    if time_ is None:
+        raise ValueError(f"{option} is not an ISO-8601 time: {text!r}")
+    return time_
+
+
+def _tracked(repo: Path) -> set[str]:
+    """Return the paths that Git tracks; a name that is not UTF-8 cannot be stored."""
+    tracked = set()
+    for name in git(repo, "ls-files", "-z").split(b"\0"):
+        with contextlib.suppress(UnicodeDecodeError):
+            tracked.add(name.decode())
+    tracked.discard("")
+    return tracked
+
+
+def _import(args: argparse.Namespace) -> int:
+    if args.runs == (args.session is not None):
+        raise ValueError("give either a session or --runs")
+    if args.runs:
+        if args.package is not None or args.since is not None or args.until is not None:
+            raise ValueError("--runs takes no --package, --since or --until")
+        return _import_runs()
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,100}", args.session):
+        raise ValueError(f"not a session ID: {args.session!r}")
+    if not args.package:
+        raise ValueError("a session needs --package")
+    for name in args.package:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", name):
+            raise ValueError(f"not a package name: {name!r}")
+    since = _time_option("--since", args.since, ledger.OPEN_START)
+    until = _time_option("--until", args.until, ledger.OPEN_END)
+    if since >= until:
+        raise ValueError("--since must be before --until")
+    return _import_session(args.session, since, until, list(dict.fromkeys(args.package)))
+
+
+def _import_session(session: str, since: str, until: str, packages: list[str]) -> int:
+    repo = _repository()
+    folder = project_log_dir(str(repo))
+    main_log, subagent_logs = ledger.session_logs(folder, session)
+    if main_log is None and not subagent_logs:
+        raise ledger.LogError(f"no session {session} in {folder}")
+    data = data_folder(repo)
+    database = data / DATABASE
+    tally = ledger.Tally()
+    tracked = _tracked(repo)
+
+    def read_logs(main_requests: Sequence = ()) -> list:
+        return ledger.read_session(
+            session, main_log, subagent_logs, str(repo), tracked, tally, main_requests
+        )
+
+    def check_period(requests: Sequence) -> list:
+        chosen = [request for request in requests if since <= request.time < until]
+        if not chosen:
+            raise ledger.LogError(
+                f"no request of session {session} is in the period from {since} to {until};"
+                " nothing is stored"
+            )
+        return chosen
+
+    read = None
+    if not database.exists():  # nothing is created for an import that stores nothing
+        read = read_logs()
+        check_period([request for _, requests, _ in read for request in requests])
+        data.mkdir(exist_ok=True)
+    with _open_store(database) as store:
+        kept = store.requests(session) if main_log is None else []
+        sources = list(read_logs(kept) if read is None else read)
+        if main_log is None:  # what the ledger has of the main log stays
+            source = Source(session, "session", "lead", None)
+            sources.insert(0, (source, kept, store.outputs(session)))
+        requests = [request for _, part, _ in sources for request in part]
+        imported = {source.id for source, _, _ in sources}
+        for source in store.sources():
+            if source.parent == session and source.id not in imported:  # its log is gone
+                requests += store.requests(source.id)
+        chosen = check_period(requests)
+        store.import_session(sources, since, until, packages)
+    _say_tally(tally)
+    logs = len(subagent_logs) + (main_log is not None)
+    _say(
+        f"imported session {session}: {logs} logs, {_figures(requests)};"
+        f" in the period {_figures(chosen)}"
+    )
+    return EXIT_ACCEPTED
+
+
+def _import_runs() -> int:
+    repo = _repository()
+    data = data_folder(repo)
+    tally = ledger.Tally()
+    imported: list = []
+    runs = 0
+    if (data / DATABASE).exists():
+        tracked = _tracked(repo)
+        with _open_store(data / DATABASE) as store:
+            for task in store.tasks():
+                for run in store.runs(task.id):
+                    if run.ended_at is None:
+                        continue
+                    path = data / "runs" / run.id / "transcript.jsonl"
+                    try:
+                        requests, outputs = ledger.read_run(path, str(repo), tracked, tally)
+                    except FileNotFoundError:
+                        _say(f"{run.id}: no transcript")
+                        continue
+                    except ledger.LogError as error:
+                        _say(str(error))
+                        continue
+                    source = Source(run.id, "run", str(run.role), None)
+                    store.import_session(
+                        [(source, requests, outputs)],
+                        ledger.OPEN_START, ledger.OPEN_END, [task.id],
+                    )
+                    runs += 1
+                    imported += requests
+                    tokens = sum(
+                        r.input + r.cache_read + r.write_5m + r.write_1h + r.output
+                        for r in requests
+                    )
+                    used = store.usage_totals(run.id).total
+                    if tokens != used:
+                        _say(f"{run.id}: {tokens} tokens in the ledger, {used} in the usage table")
+    _say_tally(tally)
+    _say(f"imported {runs} runs: {_figures(imported)}")
+    return EXIT_ACCEPTED
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="botbattery", description="Give one coding task to one AI worker."
@@ -529,6 +679,14 @@ def _parser() -> argparse.ArgumentParser:
     approve.add_argument("phase_id")
     cancel = commands.add_parser("cancel", help="cancel a task")
     cancel.add_argument("task_id")
+    import_ = commands.add_parser("import", help="copy the token use of logs into the ledger")
+    import_.add_argument("session", nargs="?", help="ID of a Claude Code session")
+    import_.add_argument("--runs", action="store_true", help="import all runs that have ended")
+    import_.add_argument(
+        "--package", nargs="+", action="extend", help="packages that share the session's cost"
+    )
+    import_.add_argument("--since", help="start of the period, ISO-8601")
+    import_.add_argument("--until", help="end of the period, ISO-8601")
     return parser
 
 
@@ -563,6 +721,8 @@ def main(
             return _approve(args.phase_id, secrets, ask, is_terminal)
         if args.command == "cancel":
             return _cancel(args.task_id)
+        if args.command == "import":
+            return _import(args)
         command = _phase if args.command == "phase" else _run
         return command(
             args, secrets, config_path, build_worker, build_check_runner, stop_containers,

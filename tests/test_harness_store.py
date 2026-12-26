@@ -459,7 +459,7 @@ class FailureTests(StoreTestCase):
 
         def newer() -> None:
             Store.open(self.path).close()
-            database("PRAGMA user_version = 5")
+            database("PRAGMA user_version = 6")
 
         def older() -> None:
             Store.open(self.path).close()
@@ -651,7 +651,7 @@ class UpgradeTests(StoreTestCase):
                     [sys.executable, "-c", code, str(self.path), text or ""], timeout=30
                 )
                 self.assertEqual(done.returncode, -signal.SIGKILL)
-                self.assertEqual(schema(self.path)[2], (4,) if name == "after" else (1,))
+                self.assertEqual(schema(self.path)[2], (5,) if name == "after" else (1,))
                 if name != "after":
                     self.assertEqual(contents(self.path), self.old)
                 self.assert_old(self.backup)
@@ -732,6 +732,62 @@ class ThirdUpgradeTests(StoreTestCase):
         self.assertEqual(new.pop("receipts"), [(*row, "[]") for row in old.pop("receipts")])
         self.assertEqual(new, old)
         self.assertEqual(schema(self.folder / "state.db.v3.bak")[2], (3,))
+        Store.open(self.folder / "new.db").close()
+        self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+def make_version_4(path: Path) -> None:
+    """A database of version 4: version 3 and the third step, written out."""
+    make_version_3(path)
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("""
+            ALTER TABLE tasks ADD COLUMN commit_id TEXT;
+            ALTER TABLE receipts ADD COLUMN decisions TEXT NOT NULL DEFAULT '[]';
+            CREATE TABLE phases (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, path TEXT NOT NULL,
+                base_commit TEXT NOT NULL, approval TEXT NOT NULL, branch TEXT NOT NULL,
+                state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                approved INTEGER NOT NULL DEFAULT 0, starts INTEGER NOT NULL DEFAULT 1,
+                continues INTEGER NOT NULL DEFAULT 0, commit_id TEXT,
+                created_at TEXT NOT NULL);
+            CREATE TABLE phase_tasks (
+                phase_id TEXT NOT NULL REFERENCES phases (id), position INTEGER NOT NULL,
+                task_id TEXT NOT NULL UNIQUE, PRIMARY KEY (phase_id, position));
+            CREATE TABLE phase_events (
+                id INTEGER PRIMARY KEY, phase_id TEXT NOT NULL REFERENCES phases (id),
+                time TEXT NOT NULL, from_state TEXT NOT NULL, to_state TEXT NOT NULL,
+                reason TEXT NOT NULL);
+            CREATE TABLE phase_checks (
+                id INTEGER PRIMARY KEY, phase_id TEXT NOT NULL REFERENCES phases (id),
+                round INTEGER NOT NULL, commit_id TEXT NOT NULL, name TEXT NOT NULL,
+                status TEXT NOT NULL, exit_code INTEGER, seconds REAL NOT NULL,
+                summary TEXT NOT NULL, time TEXT NOT NULL);
+            INSERT INTO phases VALUES ('p', 't', 'p.toml', 'abc', 'auto', 'b', 'running', '',
+                0, 1, 0, NULL, 't0');
+            INSERT INTO phase_tasks VALUES ('p', 0, 'a');
+            INSERT INTO phase_events VALUES (1, 'p', 't0', 'running', 'running', 'r');
+            INSERT INTO phase_checks VALUES (1, 'p', 1, 'c', 'unit', 'passed', 0, 1.5, 's', 't0');
+            PRAGMA user_version = 4;
+        """)
+
+
+class FourthUpgradeTests(StoreTestCase):
+    def test_version_4_keeps_every_value_and_gets_the_schema_of_a_new_file(self):
+        make_version_4(self.path)
+        tables = (*TABLES, "reviews", "phases", "phase_tasks", "phase_events", "phase_checks")
+
+        def values(path):
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                return {name: db.execute(f"SELECT * FROM {name}").fetchall() for name in tables}
+
+        old = values(self.path)
+        store = self.open_store()
+        self.assertEqual(store.sources(), [])
+        store.close()
+        self.assertEqual(values(self.path), old)
+        backup = self.folder / "state.db.v4.bak"
+        self.assertEqual(schema(backup)[2], (4,))
+        self.assertEqual(values(backup), old)
         Store.open(self.folder / "new.db").close()
         self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
 
