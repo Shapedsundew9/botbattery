@@ -31,6 +31,8 @@ Checklist (§4.1): 1023 tests with Docker, none skipped or failed; `.shared/` an
 in no file below `.botbattery`. **One item holds only in part:** WP-4.3 has no approval by a reviewer in a harness run, nor has the unplanned work
 (`66a0688`). A reviewer in the lead session asked for changes to them; the reviewer of WP-4.4 approved the fixes.
 
+**Decided by the user, 26 December 2026:** the partial item is acceptable, and Sonnet stays the coder for phase 5.
+
 ## The questions, for phase 4
 
 From `botbattery explain --since 2026-12-26T09:45:00Z`, re-runs included, planning not:
