@@ -102,6 +102,8 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 
 ### WP-5.2: Each Role Names Its Worker
 
+**Done, 26 December 2026,** by the phase `roles`: accepted at the first try, $1.17.
+
 - **Goal & Scope:** the project says which worker fills a role. Out of scope: new kinds of worker, new roles.
 - **Governing Directives & References:** D-13, INV-3, INV-11, DR-5.
 - **Inputs & Preconditions:** this plan merged into `main`.
@@ -114,6 +116,9 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 - **Verification & Proof Criteria:** a test runs a coder and a reviewer of two different fake kinds; a re-run of a task from before this phase starts; an unknown kind or role is an error.
 
 ### WP-5.3: Claude Behind Its Adapter
+
+**Split into three briefs:** `claude-adapter` (session, container, permissions) and `claude-settings` (quota, settings files, known kinds) in the phase `adapter`, then
+`claude-records` (logs, prices, versions, the test for vendor names). A check compares the behaviour with a reference taken before the move.
 
 - **Goal & Scope:** no vendor is named outside an adapter. Behaviour does not change.
 - **Governing Directives & References:** DR-7, D-8, INV-6, TB-24, TB-25.

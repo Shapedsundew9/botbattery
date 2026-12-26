@@ -1,0 +1,120 @@
+id = "claude-adapter"
+title = "Move how Claude is run behind an adapter"
+contract = "coding"
+prompt = '''
+The modules that run a worker (session, container, permissions, engine) no longer know Claude. All that is particular to it is in one new module,
+`src/botbattery/adapters/claude.py`, so that another vendor's agent can be added beside it. **Behaviour does not change:** the same Docker command, the same messages to the agent, the
+same decisions, the same records. A check outside the tests compares all of them with what the code does now.
+
+# Not in this package
+
+The quota, the files that are withheld from a clone, the old form of the project file, a list of the known kinds (all in the next package), logs and prices (`ledger.py`, `explain.py`,
+`compare.py`), a second vendor. For a reviewer: their absence, and Claude's name in `quota.py`, `workspace.py`, `project.py`, `cli.py`, `ledger.py`, `explain.py` and `compare.py`, is not a
+defect of this package.
+
+Files you may change: `src/botbattery/adapters/__init__.py` (new, only a docstring: a module here is imported by name, so that no import runs in a circle),
+`src/botbattery/adapters/claude.py` (new), `src/botbattery/worker.py`, `acp_worker.py`, `containers.py`, `permissions.py`, `engine.py`, `cli.py`; in `tests/` what imports or calls
+a thing that moves, and `tests/test_harness_claude.py` (new); `scripts/m2_demo.py`, `scripts/m3_trials.py`.
+This package is larger than most, because half a move would be worse. Most of it is moving code: do that first, then the new parts.
+
+# What exists (read only what you need)
+
+- `permissions.py`: `SUBMIT_SERVER`, `SUBMIT_NAME` (both neutral, `gate.py` and `review.py` use the name), `SUBMIT_TOOL`, `decide(tool_name, tool_input, *, workspace_root, in_container)`,
+  `worker_settings_file()`, `worker_options()`. The last four are Claude's.
+- `acp_worker.py`: `AcpSession(command, env, spec, handlers, *, timings, stderr_path, secrets)`. Claude's are: `claudeCode` in `_start_up`, the tool's name in `_allowed`,
+  `_SDK_MESSAGE`, `_LIVE_COUNTS` and the reading of a streamed message in `_sdk_message`. `_final_usage`, `_windows` and the plan limit's code name no vendor and stay as they are.
+- `containers.py`: `worker_command(..., with_token)`, `_write_settings`, `ContainerWorker`, `ClaudeContainerWorker`, `TOKEN_RISK`, `_CONFIG_FOLDER`, `_TOKEN_NAME`, `_TOKEN_SOURCE`.
+  The plain `ContainerWorker` also gets Claude's folder and variable now, though it runs any agent.
+- `engine.py`: `decide` in `_handlers`; `_LOG_PARTS` in `_save_logs`, the folder of the clone that Claude writes its logs to; the name of the streamed message in `_record`; `Built(worker, read_quota)`.
+- `cli.py`: `Kind(build, read_quota)`, `KINDS`, `claude_worker`, `_build_workers`.
+- `tests/fake_acp_agent.py` speaks to `AcpSession` as Claude's agent does, live counts included.
+
+# Interfaces
+
+In `worker.py`:
+
+    @dataclass(frozen=True)
+    class LiveCounts:
+        """What one streamed message says of the tokens of one model message."""
+        agent: str | None             # which agent of the session; None: the main one
+        starts: bool                  # a new model message begins
+        message_id: str | None        # of the message that begins
+        counts: tuple[int | None, int | None, int | None, int | None]   # in the order of Usage; None: not said
+
+    @dataclass(frozen=True)
+    class Dialect:
+        """How one agent departs from plain ACP."""
+        session_fields: Callable[[str], dict[str, Any]] = lambda model: {}           # model -> more fields of session/new
+        tool_name: Callable[[dict[str, Any]], str | None] = _plain_tool_name         # of the `toolCall` of a permission request; None: refuse
+        live_method: str | None = None                                               # the notification that carries live counts
+        live_counts: Callable[[dict[str, Any]], LiveCounts | None] = lambda params: None
+
+`_plain_tool_name` returns `name` of the call if it is a string, else None. All that these functions get is untrusted, and each returns None for odd input in place of raising.
+
+In `acp_worker.py`: `AcpSession(..., *, dialect: Dialect = Dialect(), ...)`. In `containers.py`:
+
+    @dataclass(frozen=True)
+    class ConfigFolder:
+        """The agent's own folder below the clone's `.git`, where it also writes its logs."""
+        name: str                        # one path component
+        variable: str                    # the environment variable that tells the agent
+        files: Mapping[str, str]         # name: content; written before each start
+
+    worker_command(run_id, clone, image, agent_command, *, seconds, volume, variables: Mapping[str, str] = {}, secret_names: Sequence[str] = (), mountinfo, docker)
+    ContainerWorker(image, agent_command, *, dialect: Dialect = Dialect(), config: ConfigFolder | None = None, volume, docker, mountinfo, log_folder, timings)
+    ContainerWorker._start(spec, handlers, secrets: Mapping[str, str])      # variable: value
+
+`variables` become `--env NAME=value`, then `secret_names` become `--env NAME`, in the place where the two are now, in the given order. The value of a secret is only in the environment of the one `docker run`
+client, never in an argument, and goes to the session as a secret to remove from stderr.
+
+In `adapters/claude.py`: `SUBMIT_TOOL`, `decide`, `worker_settings_file`, `worker_options`, `DIALECT`, `LOG_PARTS`, `TOKEN_RISK`, `ClaudeContainerWorker` with its signature of today, and
+`claude_worker(config, project, data)` with its texts of today. Move the code, do not write it anew. `DIALECT.session_fields` looks up `worker_options` when it is called, since `scripts/m3_trials.py` replaces that function in its module.
+
+In `engine.py`:
+
+    Built(worker, read_quota, decide: Callable[..., bool] = <refuses all>)
+    Engine(..., log_parts: Mapping[str, Sequence[str]] = {})      # keyword; by kind, also of kinds that were not built
+
+In `cli.py`: `Kind(build, read_quota, decide=<refuses all>, log_parts=())`, `KINDS = {"claude": Kind(claude_worker, take_reading, decide, LOG_PARTS)}`. A kind without `decide` refuses every tool call: a new
+adapter that forgets it is safe. `_build_workers` hands `decide` on, and the engine gets `log_parts` of all `kinds`.
+
+# Behaviour
+
+1. In the session, a notification whose method is `dialect.live_method` and that has no `id` goes to `live_counts`. None: it is neither recorded nor counted, as today. Else it is recorded as `acp.received`, and then
+   counted, unless there is no turn or its `sessionId` is another one. The limits stay in the session, as an adapter could forget them: `_MAX_ID` characters of an ID, `turn.limit`
+   messages and agents, `_is_count` for each number.
+2. Claude's `tool_name`: the main agent gives the name in `name`, subagents in `_meta.claudeCode.toolName`. If both are there and differ, or one is not a string, or none is there: None.
+   The session refuses for None, for another session's ID and for an input that is not an object, all without asking the engine.
+3. The engine asks `decide` of the kind of the run's role, with the arguments of today.
+4. `_save_logs` copies from the `log_parts` of the kind of the run's role. In recovery `run.project` is None, and the kind may not be built: then read the project of the task's base commit from `self.repo`, only to
+   learn the kind. If it cannot be read, or the kind has no log parts, no log is copied, the record `logs` holds `{"skipped": "<why>"}`, and the run ends as usual: a lost log must not stop a recovery.
+5. `_record` drops, above the size limit, `session/update` and every method that starts with `_`: ACP keeps such names for extensions.
+6. The settings file is written only for a worker with a `ConfigFolder`, with the same care for links as now, and with the error text of today. A plain `ContainerWorker` gets no folder, no
+   variable and no file. `name` and the names in `files` with a `/`, `.` or `..`, or empty, raise WorkerError.
+7. No module imports a moved name from its old place, and none is kept there under its old name.
+8. Afterwards the words claude, anthropic, opus, sonnet and haiku are, in any letter case, nowhere in `worker.py`, `acp_worker.py`, `containers.py`, `permissions.py` and `engine.py`, comments and docstrings
+   included. Say it in neutral words and keep what they explain. The next package may not change most of these files, so what is left here stays.
+
+# Tests
+
+Move the tests of moved code with it, to `tests/test_harness_claude.py`; none is lost. A test method for each new case:
+
+- `Dialect()`: `session/new` has only `cwd` and the server; a tool name only in `_meta` is refused; a streamed Claude message is an unknown notification, recorded like any other and not counted.
+- Claude's `tool_name` for each case of 2, and `live_counts` for a start, a delta, a subagent, another type and hostile input (a list, numbers in place of texts, no `event`): None and no exception.
+- A dialect whose `live_counts` gives an ID of 10,000 characters, a negative number, True, and more messages than the limit: the session keeps its limits.
+- `worker_command` with two variables and two secret names; the value of a secret is in no argument; a plain worker has no `--env` and writes no file.
+- `ConfigFolder` with a link in place of the folder and of the file, two files, and each bad name.
+- Engine, with two kinds: each role is judged by its own `decide`; without `decide` all is refused; the logs come from the folder of the run's kind; recovery of a run whose kind was not built copies its logs; the same with an
+  unreadable project file, and with a kind without log parts, ends the run and records `skipped`.
+- `_record` above the limit drops `_other/thing` too.
+- Through `cli.main`, once for `run` and once for `phase`, with a made-up kind that has its own `decide` and `log_parts`: a permission request is judged by that `decide`, and its log is copied. Without this a
+  forgotten argument in `cli.py` would refuse every tool call of the real worker, and all other tests would pass.
+- The words of 8, as a test over these files with the file and line in the message.
+
+Never print the environment: it holds a real token. Tests about secrets use made-up values and compare to booleans. Run tests with `env -i` and only the variables they need.
+You have about 50 tool calls and 35 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_claude tests.test_harness_containers`, and single classes of `tests.test_harness_acp_worker` and
+`tests.test_harness_engine`, which are slow as a whole. Nothing tests the scripts: check with `python3 -m py_compile`, and read the
+calls again. In `m3_trials.py` the `Kind` needs the `decide` and `LOG_PARTS` of `adapters/claude.py`, or it refuses every tool call, and `worker_options` is replaced in that module.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''

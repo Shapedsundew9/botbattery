@@ -1,0 +1,76 @@
+id = "claude-settings"
+title = "Move Claude's quota and settings files behind the adapter"
+contract = "coding"
+prompt = '''
+The second half of moving Claude behind its adapter: how its quota is read, which files of a repository are its settings, and the list of the kinds of worker that botbattery knows. Afterwards a new
+vendor is added in `src/botbattery/adapters/`, and the modules outside it stay as they are. **Behaviour does not change**, and a check outside the tests compares it with what the code does now.
+
+# Not in this package
+
+A second vendor, logs and prices (`ledger.py`, `explain.py`, `compare.py`), the text about a Claude Code session in the help of `import`, the variable `BOTBATTERY_WORKER_TOKEN` in `cli.py`. For a reviewer: their absence
+is not a defect of this package.
+
+Files you may change: `src/botbattery/adapters/known.py` (new), `adapters/registry.py` (new), `adapters/claude_quota.py` (new), `adapters/claude.py`, `src/botbattery/quota.py`, `workspace.py`, `project.py`, `worker.py`,
+`cli.py`, `src/tools/quota_guard.py`; in `tests/` what imports or calls a thing that moves, and `tests/test_harness_known.py` (new); `scripts/m3_trials.py`.
+
+# What exists (read only what you need)
+
+- `adapters/claude.py` has what runs Claude, with `claude_worker`, `decide` and `LOG_PARTS`. `adapters/__init__.py` holds only a docstring and stays so.
+- `quota.py`: `Reading` and `format_reading` are neutral. `USAGE_COMMAND`, `USAGE_TIMEOUT`, `Runner`, `Limit`, `run_command`, `parse_usage`, `_fetch_usage_text`, `take_reading` and `_WORKER_TOKEN` are Claude's.
+  `tools/quota_guard.py` imports most of them, `tests/test_quota_guard.py` and `tests/test_harness_quota.py` too.
+- `workspace.py`: `_settings_reason(path, *, folder)`, `is_settings_path(path)`, `_is_withheld(path)`. `gate.py` uses `is_settings_path` to refuse a worker's change to such a file; `_check_base` refuses a base commit with
+  an odd one; a regular one is withheld from the clone.
+- `project.py`: the old form of the project file means the kind `claude`, written in `Project.worker`.
+- `cli.py`: `Kind`, `KINDS`. `config.py` imports `workspace.py`, and `adapters/claude.py` imports `config.py`: so `workspace.py` and `project.py` may import from `adapters/known.py` and from no other module there.
+
+# Interfaces
+
+`adapters/known.py` imports nothing of botbattery:
+
+    @dataclass(frozen=True)
+    class SettingsPath:
+        """Files of a repository that an agent would take as its settings."""
+        path: str                  # at the top of the repository, one component
+        reason: str                # as in "the base commit holds <reason>"
+        files: str | None = None   # None: `path` is a file. Else a folder, and this pattern names the files directly in it, case-folded
+
+    SETTINGS_PATHS = (
+        SettingsPath(".mcp.json", "an MCP configuration"),
+        SettingsPath(".claude", "Claude settings", files="settings*.json"),
+    )
+    OLD_FORM_KIND = "claude"       # of the workers in a project file with [models]
+
+`adapters/registry.py`: `KINDS: Mapping[str, Kind]`, with `claude` as its only entry. `Kind` moves from `cli.py` to `worker.py`; to avoid a circle, name `Config` and `Project` there only for type checking.
+`cli.py` imports both, so `cli.Kind` and `cli.KINDS` still exist. `adapters/claude_quota.py` gets the names of `quota.py` that are Claude's, unchanged; move the code, do not write it anew.
+
+# Behaviour
+
+1. The settings of all vendors in `SETTINGS_PATHS` are withheld, and a change to them refused, whichever worker runs: a coder of one vendor could otherwise plant settings for a reviewer of another.
+2. For an entry that is a file: a path whose first component equals `path` has the `reason`; both are compared after `str.casefold()`. It is withheld if it is a regular file with exactly that path.
+3. For an entry that is a folder: a path whose first component equals `path` after `casefold()`, but is spelled otherwise, or that is a file or link of that name, has the reason
+   `a <path> entry that is not a plain folder of that name`. Else the second component, after `casefold()`, is compared with `files` (`fnmatch.fnmatchcase`) and gives `reason`, also if more components follow.
+   It is withheld if it is a regular file directly in the folder, and `files` matches its name as it is written.
+   Use `casefold()` and never `lower()`: some file systems take `.claude/ſettings.json`, with the long s U+017F, for the settings file, and only `casefold()` sees that. `.mcp.jſon` is the same case.
+4. Put together this gives for the two entries exactly what the code gives today, for `.Claude/x`, `.claude/Settings.json`, `.claude/settings.json/x` and a link too. Compare it with the code of today before you replace that.
+5. `quota.py` keeps `Reading` and `format_reading`. No module imports a moved name from its old place, and none is kept there under its old name.
+6. The words claude, anthropic, opus, sonnet and haiku, in any letter case, are then in none of these: `acp_worker.py`, `approve.py`, `checks.py`, `config.py`, `containers.py`, `contract.py`, `engine.py`, `gate.py`, `hostile.py`,
+   `permissions.py`, `phase.py`, `project.py`, `quota.py`, `recorder.py`, `report.py`, `review.py`, `store.py`, `worker.py`, `workspace.py`. Comments and docstrings count too: say it in neutral words, and keep what they
+   explain. For `accept_token_risk` say that a worker may ask for it. The files among these that you may not change are clean already.
+7. `decide` in `adapters/claude.py` keeps its own list of protected names. A new entry in `SETTINGS_PATHS` does not change it: do not join the two.
+
+# Tests
+
+Move the tests of moved code with it; none is lost. A test method for each new case:
+
+- `SETTINGS_PATHS` replaced by a list with a third entry, a folder `.other` with the pattern `*`: its files are withheld from the clone, a change to one is refused by the gate, `.OTHER/x` in the base is refused, and `.mcp.json` works as before.
+- Each case of 2 and 3 for a file, a folder, another letter case, a deeper path, a link, and a similar name (`.claude2/settings.json`, `a/.mcp.json`) which is no settings file; `.claude/ſettings.json` and `.mcp.jſon` in a base commit are refused.
+- The old form of the project file still gives the kind `claude`; `KINDS` has exactly the keys that it should, and each of its entries has a `decide` and `log_parts`.
+- The words of 6, as a test over these files with the file and line in the message.
+- `import botbattery.adapters.registry`, `botbattery.workspace` and `botbattery.worker`, each alone in a new process, finds no circle.
+
+Never print the environment: it holds a real token. Tests about secrets use made-up values and compare to booleans. Run tests with `env -i` and only the variables they need.
+You have about 50 tool calls and 35 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_known tests.test_harness_project tests.test_quota_guard`, and single classes of `tests.test_harness_workspace`,
+`tests.test_harness_gate` and `tests.test_harness_quota`, which are slow as a whole.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''
