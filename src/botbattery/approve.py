@@ -11,12 +11,22 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from botbattery.contract import matching
+from botbattery.phase import check_clean
 from botbattery.project import load_project
 from botbattery.review import visible
 from botbattery.store import Phase, PhaseState, Store
-from botbattery.workspace import GIT_TIMEOUT, current_branch, git
+from botbattery.workspace import (
+    GIT_TIMEOUT,
+    GitFailed,
+    current_branch,
+    git,
+    merge_unfinished,
+    resolve_base,
+)
 
 MAX_PATHS = 500  # in one call of Git
+MAX_CONFLICTS_NAMED = 5
+_NO_MONITOR = ("-c", "core.fsmonitor=false")  # it would run a command of the configuration
 
 # For the list of names and for the diff: both must see the same changes.
 _COMPARE = ("--no-renames", "--ignore-submodules=none")
@@ -76,6 +86,117 @@ def checked_out_branch(repo: Path) -> str:
 def is_merged(repo: Path, commit: str) -> bool:
     """Say if ``commit`` is in the history of `HEAD`."""
     return not git(repo, "rev-list", "--max-count=1", commit, "^HEAD", "--")
+
+
+def check_safe(repo: Path, phase: Phase, branch: str, head: str) -> None:
+    """Refuse a merge of the phase that is not safe; change neither refs, files nor index.
+
+    ``branch`` and ``head`` are the checked-out branch and its commit as the user saw them.
+    Raises ApproveError, or PhaseError for a tree that is not clean.
+    """
+    if (now := checked_out_branch(repo)) != branch:
+        raise ApproveError(f"{_one_line(now)} is checked out, not {_one_line(branch)}: run again")
+    if (now := resolve_base(repo)) != head:
+        raise ApproveError(f"HEAD moved from {head} to {now}: run again")
+    _check_phase_branch(repo, phase)
+    if git(repo, "rev-list", "--max-count=1", phase.base_commit, "^HEAD", "--"):
+        raise ApproveError(
+            f"HEAD does not have the base {phase.base_commit} of the phase: check out the "
+            "branch that the phase started from"
+        )
+    if merge_unfinished(repo):
+        raise ApproveError("a merge is not finished: commit it or run git merge --abort")
+    check_clean(repo)
+    _check_hidden_files(repo, phase)
+    if files := _conflicts(repo, phase.commit_id):
+        named = ", ".join(_one_line(name) for name in files[:MAX_CONFLICTS_NAMED])
+        more = len(files) - MAX_CONFLICTS_NAMED
+        raise ApproveError(
+            f"the merge has conflicts in {named}{f' and {more} more' if more > 0 else ''}: "
+            f"merge {phase.branch} by hand and resolve them"
+        )
+
+
+def _check_phase_branch(repo: Path, phase: Phase) -> None:
+    ref = f"refs/heads/{phase.branch}"
+    out = git(repo, "for-each-ref", "--format=%(objectname) %(refname)", ref)
+    # The pattern also matches the refs below it.
+    found = [oid for oid, name in (line.split(" ", 1) for line in _decode(out).splitlines())
+             if name == ref]
+    if not found:
+        raise ApproveError(
+            f"the branch {phase.branch} is gone: to approve, create it again at {phase.commit_id}"
+        )
+    if found[0] != phase.commit_id:
+        raise ApproveError(
+            f"the branch {phase.branch} is at {found[0]}, not at the accepted commit "
+            f"{phase.commit_id}: set it back to approve"
+        )
+
+
+def _check_hidden_files(repo: Path, phase: Phase) -> None:
+    """Refuse a file that the merge could overwrite and that `check_clean` does not see."""
+    out = git(repo, *_NO_MONITOR, "ls-files", "-v", "-z")
+    letters = {os.fsdecode(entry[2:]): chr(entry[0]) for entry in out.split(b"\0")[:-1]}
+    for path, letter in letters.items():
+        if letter.islower():
+            raise ApproveError(
+                f"{_one_line(path)} is marked as assume-unchanged: run "
+                "git update-index --no-assume-unchanged on it"
+            )
+    for _, path in _changes(repo, phase.base_commit, phase.commit_id):
+        if path in letters:
+            if letters[path] == "S":
+                raise ApproveError(
+                    f"{_one_line(path)} is marked as skip-worktree: run "
+                    "git update-index --no-skip-worktree on it"
+                )
+        elif _in_the_way(repo, path, letters):
+            raise ApproveError(
+                f"{_one_line(path)}: the merge could overwrite what is there or in its "
+                "parent folders and is not in the index: move it away"
+            )
+
+
+def _in_the_way(repo: Path, path: str, index: dict[str, str]) -> bool:
+    """Say if something on disk that the index does not have is where ``path`` goes."""
+    parts = path.split("/")
+    for end in range(1, len(parts)):
+        parent = "/".join(parts[:end])
+        full = repo / parent
+        if not os.path.lexists(full):
+            return False
+        if full.is_symlink() or not full.is_dir():
+            return parent not in index  # nothing below it is on disk
+    full = repo / path
+    if not os.path.lexists(full):
+        return False
+    if full.is_symlink() or not full.is_dir():
+        return True
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    # A folder that becomes a file: all that is in it must be in the index.
+    for folder, folders, files in os.walk(full, onerror=unreadable):
+        links = [name for name in folders if os.path.islink(os.path.join(folder, name))]
+        for name in [*files, *links]:
+            if Path(folder, name).relative_to(repo).as_posix() not in index:
+                return True
+    return False
+
+
+def _conflicts(repo: Path, commit: str) -> list[str]:
+    """Return the files with conflicts in a merge of ``commit``, without doing it."""
+    try:
+        git(repo, *_NO_MONITOR, "-c", "merge.directoryRenames=conflict", "merge-tree",
+            "--write-tree", "--name-only", "--no-messages", "-z", "HEAD", commit)
+    except GitFailed as error:
+        if error.returncode != 1:
+            raise
+        # The ID of the tree comes first.
+        return [os.fsdecode(name) for name in error.output.split(b"\0")[1:-1]]
+    return []
 
 
 def user_identity(repo: Path) -> dict[str, str]:

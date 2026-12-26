@@ -1,13 +1,17 @@
 """Tests for botbattery.approve, `botbattery show` and `approve`: real Git, a scripted worker."""
 
+import io
 import os
 import re
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from tests import test_harness_engine as engine_tests
 from tests import test_harness_phase as phase_tests
-from botbattery import approve
+from botbattery import approve, cli
 from botbattery.workspace import WorkspaceError, git, merge_commit
 
 TOKEN = "made-up-token-0123456789"
@@ -205,7 +209,7 @@ class ApproveTests(FinishedCase):
                 raise answer
             return answer
 
-        return self.command("approve", "p", ask=ask)
+        return self.command("approve", "p", ask=ask, is_terminal=lambda: True)
 
     def merged(self):
         code, out, err = self.approve()
@@ -306,8 +310,9 @@ class ApproveTests(FinishedCase):
 
     def test_no_identity(self):
         self.finish()
-        empty = self.data.parent / "empty-home"
-        empty.mkdir(exist_ok=True)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        empty = Path(folder.name)
         with mock.patch.dict(os.environ, {"HOME": str(empty), "XDG_CONFIG_HOME": str(empty)}):
             git(self.repo, "config", "--unset", "user.email")
             err = self.refused()
@@ -394,6 +399,183 @@ class ApproveTests(FinishedCase):
             merge_commit(self.repo, self.rev("botbattery/p"), "message", identity)
         self.assertEqual(self.state(), before)
         self.assertEqual(git(self.repo, "stash", "list"), b"")
+
+    def test_no_terminal_comes_first(self):
+        before_any_phase = self.command("approve", "q", is_terminal=lambda: False)
+        self.assertIn("not a terminal", before_any_phase[2])
+        self.finish()
+        before = self.state()
+        code, out, err = self.command(
+            "approve", "p", ask=self.questions.append, is_terminal=lambda: False
+        )
+        self.assertEqual((code, out, self.questions), (2, "", []))
+        self.assertEqual(err.count("\n"), 1, err)
+        self.assertIn("not a terminal", err)
+        self.assertEqual(self.state(), before)
+
+    def test_the_default_of_is_terminal(self):
+        read, write = os.pipe()
+        os.close(write)
+        with os.fdopen(read) as pipe:
+            for stdin in (None, pipe, io.StringIO("yes\n")):
+                with self.subTest(stdin=stdin), mock.patch.object(sys, "stdin", stdin):
+                    code, _, err = self.command("approve", "p")
+                    self.assertEqual(code, 2)
+                    self.assertIn("not a terminal", err)
+        with mock.patch.object(sys, "stdin", mock.Mock(isatty=lambda: True)):
+            self.assertTrue(cli._stdin_is_terminal())
+
+    def test_a_moved_and_a_deleted_branch(self):
+        self.finish()
+        commit = self.rev("botbattery/p")
+        git(self.repo, "update-ref", "refs/heads/botbattery/p", self.head)
+        err = self.refused()
+        self.assertIn(commit, err)
+        self.assertIn(self.head, err)
+        git(self.repo, "update-ref", "-d", "refs/heads/botbattery/p")
+        self.assertIn("is gone", self.refused())
+
+    def test_a_head_without_the_base(self):
+        (self.repo / "later.txt").write_text("later\n")
+        phase_tests.commit_all(self.repo)
+        self.finish()
+        git(self.repo, "reset", "--quiet", "--hard", "HEAD~1")
+        self.assertIn("does not have the base", self.refused())
+
+    def test_a_tree_that_is_not_clean(self):
+        shared = self.repo / "shared.txt"
+        shared.write_text("base\n")
+        phase_tests.commit_all(self.repo)
+        self.finish()
+        shared.write_text("changed\n")
+        self.assertIn("shared.txt", self.refused())
+        shared.write_text("base\n")
+        (self.repo / "new.txt").write_text("untracked\n")
+        self.assertIn("new.txt", self.refused())
+        (self.repo / "new.txt").unlink()
+        (self.repo / ".git" / "MERGE_HEAD").write_text(self.rev("HEAD") + "\n")
+        self.assertIn("merge is not finished", self.refused())
+        with self.assertRaisesRegex(WorkspaceError, "MERGE_HEAD"):
+            merge_commit(self.repo, self.rev("botbattery/p"), "m",
+                         approve.user_identity(self.repo))
+        self.assertTrue((self.repo / ".git" / "MERGE_HEAD").exists())
+
+    def exclude(self, pattern):
+        (self.repo / ".git" / "info").mkdir(exist_ok=True)
+        (self.repo / ".git" / "info" / "exclude").write_text(f"{pattern}\n")
+
+    def test_an_ignored_file_where_the_phase_adds_one(self):
+        self.finish(files_turn(ORDER | {"one": {"dir/c.txt": "see\n"}}))
+        for name, path in (("a_new.txt", "a_new.txt"), ("dir", "dir/c.txt"),
+                           ("dir/c.txt", "dir/c.txt")):
+            with self.subTest(name=name):
+                self.exclude(name.split("/")[0])
+                (self.repo / name).parent.mkdir(exist_ok=True)
+                (self.repo / name).write_text("mine\n")
+                self.assertIn(f"{path}: the merge could overwrite", self.refused())
+                (self.repo / name).unlink()
+
+    def test_a_folder_that_becomes_a_file(self):
+        (self.repo / "d").mkdir()
+        (self.repo / "d" / "x").write_text("x\n")
+        phase_tests.commit_all(self.repo)
+
+        def turn(number, session):
+            name = re.search(r"package-(\w+)", session.prompts[0])[1]
+            if name == "one":
+                (session.clone / "d" / "x").unlink()
+                (session.clone / "d").rmdir()
+            path = "d" if name == "one" else f"{name}.txt"
+            session.write(path, "file\n")
+            deleted = ["d/x"] if name == "one" else []
+            session.submit(engine_tests.submission([path, *deleted]))
+
+        self.finish(turn)
+        self.exclude("d/mine")
+        (self.repo / "d" / "mine").write_text("mine\n")
+        self.assertIn("d: the merge could overwrite", self.refused())
+        (self.repo / "d" / "mine").unlink()
+        self.merged()
+        self.assertEqual((self.repo / "d").read_text(), "file\n")
+
+    def test_marked_files(self):
+        shared = self.repo / "shared.txt"
+        shared.write_text("base\n")
+        phase_tests.commit_all(self.repo)
+        self.finish(files_turn(ORDER | {"one": {"c.txt": "see\n"}}))
+        git(self.repo, "update-index", "--assume-unchanged", "shared.txt")
+        shared.write_text("hidden edit\n")
+        self.assertIn("shared.txt is marked as assume-unchanged", self.refused())
+
+    def test_skip_worktree(self):
+        shared = self.repo / "shared.txt"
+        shared.write_text("base\n")
+        phase_tests.commit_all(self.repo)
+        self.finish(files_turn(ORDER | {"one": {"shared.txt": "phase\n"}}))
+        git(self.repo, "update-index", "--skip-worktree", "shared.txt")
+        self.assertIn("shared.txt is marked as skip-worktree", self.refused())
+
+    def conflict(self, count=1):
+        names = [f"f{number}.txt" for number in range(count)]
+        self.finish(files_turn(ORDER | {"one": dict.fromkeys(names, "phase\n")}))
+        for name in names:
+            (self.repo / name).write_text("mine\n")
+        phase_tests.commit_all(self.repo)
+
+    def test_a_conflict(self):
+        self.conflict()
+        self.assertIn("conflicts in f0.txt: ", self.refused())
+        self.assertFalse((self.repo / ".git" / "MERGE_HEAD").exists())
+
+    def test_many_conflicts(self):
+        self.conflict(7)
+        self.assertIn("f4.txt and 2 more", self.refused())
+
+    def test_a_merge_that_fails(self):
+        self.conflict()
+        before = self.state()
+        with mock.patch.object(approve, "_conflicts", lambda repo, commit: []):
+            code, _, err = self.approve()
+        self.assertEqual(code, 2)
+        self.assertIn("merge", err)
+        self.assertFalse((self.repo / ".git" / "MERGE_HEAD").exists())
+        self.assertEqual(self.state(), before)
+
+    def test_a_change_while_the_user_reads(self):
+        shared = self.repo / "shared.txt"
+        shared.write_text("base\n")
+        phase_tests.commit_all(self.repo)
+        self.finish()
+        old = self.rev("HEAD")
+
+        def new_commit():
+            shared.write_text("new\n")
+            phase_tests.commit_all(self.repo)
+
+        changes = {
+            "HEAD moved": new_commit,
+            "other is checked out": lambda: git(self.repo, "checkout", "--quiet", "-b", "other"),
+            "is at": lambda: git(self.repo, "update-ref", "refs/heads/botbattery/p", old),
+            "not clean": lambda: shared.write_text("edited\n"),
+        }
+        commit = self.rev("botbattery/p")
+        for message, change in changes.items():
+            with self.subTest(message=message):
+                after = []
+
+                def ask(question, change=change, after=after):
+                    change()
+                    after.append(self.state())
+                    return "yes"
+
+                code, _, err = self.command("approve", "p", ask=ask, is_terminal=lambda: True)
+                self.assertEqual(code, 2)
+                self.assertIn("nothing is merged", err)
+                self.assertIn(message, err)
+                self.assertEqual([self.state()], after)
+                git(self.repo, "checkout", "--quiet", "--force", "main")
+                git(self.repo, "reset", "--quiet", "--hard", old)
+                git(self.repo, "update-ref", "refs/heads/botbattery/p", commit)
 
 
 if __name__ == "__main__":

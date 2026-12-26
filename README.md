@@ -117,6 +117,29 @@ Each time the phase stops or ends, `report.md` and `report.json` are written to
 decisions, runs, checks, tokens and cost, and whether the transcripts are whole. A cost or count
 that is not known is shown as unknown or incomplete.
 
+### Approving a phase
+
+```bash
+botbattery show approval     # read what the finished phase would bring
+botbattery approve approval  # read it, type yes, and it is merged
+```
+
+`show` prints the phase's commits, the changed files and the whole diff. Changed tests come first:
+the checks of the phase ran with them, so a weakened test can make wrong work pass.
+
+`approve` prints the same and merges with `--no-ff` into the checked-out branch, only after a typed
+`yes`. The merge commit has your own name. No hook of the repository runs and nothing is pushed.
+It refuses, before the text and again after the `yes`:
+
+- input that is not a terminal, a detached `HEAD`, or no `user.name` or `user.email`;
+- a phase branch that is gone or not at the accepted commit, or a `HEAD` without the phase's base;
+- a tree that is not clean, or an unfinished merge;
+- files marked `assume-unchanged`, changed paths marked `skip-worktree`, or ignored files in the way;
+- a merge with conflicts.
+
+Exit codes: 0 merged, or merged already; 1 not merged, as the answer was not `yes`; 2 refused or
+an error.
+
 ### Waiting for quota
 
 Before each run, the harness reads the plan quota. If too little is left, or it cannot be read,

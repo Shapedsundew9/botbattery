@@ -15,6 +15,8 @@ from pathlib import Path
 
 from botbattery import containers
 from botbattery.approve import (
+    ApproveError,
+    check_safe,
     checked_out_branch,
     describe,
     finished_phase,
@@ -63,7 +65,13 @@ from botbattery.store import (
     request_cancel,
 )
 from botbattery.worker import Worker
-from botbattery.workspace import check_branch_free, git, merge_commit, resolve_base
+from botbattery.workspace import (
+    WorkspaceError,
+    check_branch_free,
+    git,
+    merge_commit,
+    resolve_base,
+)
 
 EXIT_ACCEPTED = 0
 EXIT_REFUSED = 1  # rejected, cancelled or interrupted
@@ -427,8 +435,17 @@ def _show(phase_id: str, secrets: list[str]) -> int:
     return EXIT_ACCEPTED
 
 
-def _approve(phase_id: str, secrets: list[str], ask: Callable[[str], str]) -> int:
+def _stdin_is_terminal() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def _approve(
+    phase_id: str, secrets: list[str], ask: Callable[[str], str],
+    is_terminal: Callable[[], bool],
+) -> int:
     """Show a finished phase and merge it into the checked-out branch if the user says yes."""
+    if not is_terminal():  # so that nobody approves by a pipe
+        raise ApproveError("the input is not a terminal: run approve yourself in a terminal")
     repo, phase = _finished(phase_id, secrets)
     branch = checked_out_branch(repo)
 
@@ -439,6 +456,8 @@ def _approve(phase_id: str, secrets: list[str], ask: Callable[[str], str]) -> in
         print(line(f"phase {phase.id} is merged into {branch} already"), flush=True)
         return EXIT_ACCEPTED
     identity = user_identity(repo)  # before the user is asked for nothing
+    head = resolve_base(repo)
+    check_safe(repo, phase, branch, head)
     _print_phase(repo, phase, secrets)
     try:
         answer = ask(line(f"merge phase {phase.id} into {branch}? Only yes merges: "))
@@ -448,6 +467,12 @@ def _approve(phase_id: str, secrets: list[str], ask: Callable[[str], str]) -> in
     if answer.strip() != "yes":
         print("not merged", flush=True)
         return EXIT_REFUSED
+    try:  # the user may have read for an hour
+        check_safe(repo, phase, branch, head)
+    except (ApproveError, PhaseError, WorkspaceError) as error:
+        raise ApproveError(
+            f"nothing is merged, as things changed after the text was made: {error}"
+        ) from error
     commit = merge_commit(repo, phase.commit_id, merge_message(phase), identity)
     print(line(f"merged into {branch}: commit {commit}"), flush=True)
     return EXIT_ACCEPTED
@@ -517,6 +542,7 @@ def main(
     read_quota: Callable[[float, float], Reading] = take_reading,
     sleep: Callable[[float], None] = time.sleep,
     ask: Callable[[str], str] = input,
+    is_terminal: Callable[[], bool] = _stdin_is_terminal,
 ) -> int:
     """Run the command and return its exit code.
 
@@ -534,7 +560,7 @@ def main(
         if args.command == "show":
             return _show(args.phase_id, secrets)
         if args.command == "approve":
-            return _approve(args.phase_id, secrets, ask)
+            return _approve(args.phase_id, secrets, ask, is_terminal)
         if args.command == "cancel":
             return _cancel(args.task_id)
         command = _phase if args.command == "phase" else _run
