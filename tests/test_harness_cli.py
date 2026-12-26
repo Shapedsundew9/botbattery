@@ -50,8 +50,7 @@ class CliCase(engine_tests.Case):
     def command(self, *argv, **replaced):
         """Run the command and return its exit code, output and errors."""
         arguments = {
-            "build_worker": lambda config, project, data: self.worker,
-            "read_quota": self.quota,
+            "kinds": {"claude": cli.Kind(lambda *_: self.worker, self.quota)},
             "sleep": self.sleep,
             "build_check_runner": lambda config, run_id: self.runner,
             "stop_containers": self.stopped.append,
@@ -162,12 +161,13 @@ class FinalTaskTests(CliCase):
             )
             store.transition("t", State.READY, State.CANCELLED, "by hand")
         build_worker = mock.Mock()
-        code, out, err = self.run_command(build_worker=build_worker)
+        kinds = {"claude": cli.Kind(build_worker, self.quota)}
+        code, out, err = self.run_command(kinds=kinds)
         self.assertEqual((code, err), (1, ""))
         self.assertIn("cancelled: by hand", out)
         self.assertIn("is not run again", out)
         self.task_file.write_text(TASK.replace("Do it.", "Do else."))
-        code, _, err = self.run_command(build_worker=build_worker)
+        code, _, err = self.run_command(kinds=kinds)
         self.assertEqual(code, 2)
         self.assertIn("other content", err)
         build_worker.assert_not_called()
@@ -184,7 +184,7 @@ class RefusalTests(CliCase):
                 with contextlib.redirect_stderr(err), mock.patch(
                     "botbattery.cli.ClaudeContainerWorker"
                 ) as built:
-                    code = main(arguments, config_path=self.config, read_quota=self.quota)
+                    code = main(arguments, config_path=self.config)
                 self.assertEqual(code, 2)
                 built.assert_not_called()
                 for text in ("Q-5", "docs/vision/phase1-decisions.md", "read its own token"):
@@ -201,7 +201,7 @@ class RefusalTests(CliCase):
         for value in ("", "made-up value"):
             with self.subTest(value), mock.patch("botbattery.containers.run_docker") as docker, \
                     mock.patch.dict(os.environ, {"BOTBATTERY_WORKER_TOKEN": value}):
-                code, out, err = self.run_command(build_worker=cli.claude_worker)
+                code, out, err = self.run_command(kinds=cli.KINDS)
                 self.assertEqual(code, 2)
                 self.assertIn("BOTBATTERY_WORKER_TOKEN", err)
                 self.assertNotIn("made-up", out + err)
@@ -400,6 +400,98 @@ class ConfigTests(CliCase):
                 self.config.write_text(content)
                 with self.assertRaisesRegex(ConfigError, "moved to .harness/project.toml"):
                     load_config(self.config)
+
+
+class KindsTests(CliCase):
+    """The coder's worker is of the kind `alpha`, the reviewer's of `beta`."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit_project(engine_tests.TWO_KINDS)
+        self.beta = engine_tests.Worker()
+        self.built = []  # the kinds, in the order they were built
+
+    def two_kinds(self):
+        def kind(name, worker):
+            def build(config, project, data):
+                self.built.append(name)
+                return worker
+
+            return cli.Kind(build, self.quota)
+
+        return {"alpha": kind("alpha", self.worker), "beta": kind("beta", self.beta)}
+
+    def test_two_kinds_from_the_task_file_to_the_commit(self):
+        code, out, err = self.run_command(kinds=self.two_kinds())
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("accepted: branch botbattery/t", out)
+        self.assertEqual(git(self.repo, "show", "botbattery/t:work.txt"), b"good")
+        self.assertEqual(self.built, ["alpha", "beta"])
+        self.assertEqual((len(self.worker.sessions), len(self.beta.reviews)), (1, 1))
+
+    def unknown(self, content, name):
+        self.commit_project(content)
+        code, _, err = self.run_command(kinds=self.two_kinds())
+        self.assertEqual(code, 2)
+        self.assertIn(f"workers.{name}: unknown kind 'gamma', known are: alpha, beta", err)
+        self.assertEqual(self.built, [])
+        self.assertFalse(self.data.exists())
+
+    def test_an_unknown_kind_of_a_role(self):
+        self.unknown(engine_tests.TWO_KINDS.replace('"beta"', '"gamma"'), "judge")
+
+    def test_an_unknown_kind_of_a_worker_without_a_role(self):
+        extra = '[workers.extra]\nkind = "gamma"\nmodel = "x"\n'
+        self.unknown(engine_tests.TWO_KINDS + extra, "extra")
+
+    def test_a_kind_without_a_role_is_not_built(self):
+        self.commit_project(
+            engine_tests.TWO_KINDS.replace('reviewer = "judge"', 'reviewer = "writer"')
+        )
+        self.assertEqual(self.run_command(kinds=self.two_kinds())[0], 0)
+        self.assertEqual(self.built, ["alpha"])
+
+    def test_both_roles_of_one_kind_build_it_once(self):
+        self.commit_project(engine_tests.TWO_KINDS.replace('"beta"', '"alpha"'))
+        self.assertEqual(self.run_command(kinds=self.two_kinds())[0], 0)
+        self.assertEqual(self.built, ["alpha"])
+
+    def test_the_secrets_of_all_workers_are_removed_from_everything(self):
+        self.worker.secrets = lambda: ["alpha-secret"]
+        self.beta.secrets = lambda: ["beta-secret"]
+
+        def turn(number, session):
+            session.write("work.txt", "good")
+            session.submit(engine_tests.submission(summary="alpha-secret and beta-secret"))
+
+        self.worker.turn = turn
+        code, out, err = self.run_command(kinds=self.two_kinds())
+        self.assertEqual(code, 0, err)
+        kept = [p.read_bytes() for p in self.data.rglob("*") if p.is_file()]
+        kept += [(out + err).encode(), git(self.repo, "log", "--all", "--format=%B")]
+        self.assertIn(b"[redacted] and [redacted]", kept[-1])
+        for content in kept:
+            self.assertNotIn(b"alpha-secret", content)
+            self.assertNotIn(b"beta-secret", content)
+
+    def test_a_worker_without_secrets(self):
+        self.assertFalse(hasattr(self.beta, "secrets"))
+        self.worker.secrets = lambda: ["alpha-secret"]
+        self.assertEqual(self.run_command(kinds=self.two_kinds())[0], 0)
+
+    def test_other_kinds_need_no_accepted_risk(self):
+        self.assertNotIn("accept_token_risk", engine_tests.TWO_KINDS)
+        self.assertEqual(self.run_command(kinds=self.two_kinds())[0], 0)
+
+    def test_a_claude_worker_in_a_role_is_refused_without_the_accepted_risk(self):
+        self.commit_project(engine_tests.TWO_KINDS.replace('"alpha"', '"claude"'))
+        kinds = dict(cli.KINDS) | {"beta": self.two_kinds()["beta"]}
+        with mock.patch("botbattery.cli.ClaudeContainerWorker") as built:
+            code, _, err = self.run_command(kinds=kinds)
+        self.assertEqual(code, 2)
+        self.assertIn("Q-5", err)
+        built.assert_not_called()
+        self.assertFalse(self.data.exists())
 
 
 if __name__ == "__main__":

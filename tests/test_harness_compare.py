@@ -148,7 +148,7 @@ class RerunTests(RerunCase):
 
     def test_without_the_accepted_risk(self):
         with mock.patch("botbattery.cli.ClaudeContainerWorker") as built:
-            self.refused("Q-5", build_worker=cli.claude_worker)
+            self.refused("Q-5", kinds=cli.KINDS)
         built.assert_not_called()
 
     def test_show_and_approve_refuse_the_rerun(self):

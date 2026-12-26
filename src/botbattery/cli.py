@@ -12,7 +12,8 @@ import re
 import signal
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -39,7 +40,7 @@ from botbattery.config import (
 )
 from botbattery.containers import TOKEN_RISK, ClaudeContainerWorker, clean_output
 from botbattery.contract import TaskFile, load_task, parse_toml
-from botbattery.engine import Engine, EngineError
+from botbattery.engine import Built, Engine, EngineError
 from botbattery.phase import (
     FINAL,
     WAITING,
@@ -61,6 +62,7 @@ from botbattery.store import (
     HarnessRunning,
     Phase,
     PhaseState,
+    Role,
     Source,
     State,
     Store,
@@ -111,7 +113,7 @@ class _VersionAction(argparse.Action):
 
 
 def claude_worker(config: Config, project: Project, data: Path) -> Worker:
-    """Return the only worker the command builds, if the project accepts its risk."""
+    """Return the worker of the kind `claude`, if the project accepts its risk."""
     if project.accept_token_risk != TOKEN_RISK:
         raise ConfigError(
             "no Claude worker without the accepted risk (question Q-5 in "
@@ -123,6 +125,39 @@ def claude_worker(config: Config, project: Project, data: Path) -> Worker:
         config.image, accept_token_risk=project.accept_token_risk,
         log_folder=data / "runs",
     )
+
+
+@dataclass(frozen=True)
+class Kind:
+    """A kind of worker that a project can name."""
+
+    build: Callable[[Config, Project, Path], Worker]
+    read_quota: Callable[[float, float], Reading]
+
+
+KINDS: Mapping[str, Kind] = {"claude": Kind(claude_worker, take_reading)}
+
+
+def _build_workers(
+    config: Config,
+    project: Project,
+    data: Path,
+    kinds: Mapping[str, Kind],
+    secrets: list[str],
+) -> dict[str, Built]:
+    """Build the worker of each kind that fills a role; add its secrets to ``secrets``."""
+    # All workers, so that a wrong kind does not show only on the day it is used.
+    for name, worker in project.declared().items():
+        if worker.kind not in kinds:
+            known = ", ".join(sorted(kinds))
+            raise ConfigError(f"workers.{name}: unknown kind {worker.kind!r}, known are: {known}")
+    built = {}
+    for kind in project.kinds():
+        worker = kinds[kind].build(config, project, data)
+        if hasattr(worker, "secrets"):
+            secrets += worker.secrets()
+        built[kind] = Built(worker, kinds[kind].read_quota)
+    return built
 
 
 def container_check_runner(config: Config, run_id: str) -> CheckRunner:
@@ -220,23 +255,19 @@ def _harness(
     repo: Path,
     data: Path,
     secrets: list[str],
-    build_worker: Callable[[Config, Project, Path], Worker],
+    kinds: Mapping[str, Kind],
     build_check_runner: Callable[[Config, str], CheckRunner],
     stop_containers: Callable[[str], None],
-    read_quota: Callable[[float, float], Reading],
     sleep: Callable[[float], None],
 ) -> Iterator[tuple[Store, Engine]]:
-    """Build the worker, open the store and yield it with an engine that has recovered."""
+    """Build the workers, open the store and yield it with an engine that has recovered."""
     # Before anything is created: bad settings or a worker that may not be used stop here.
-    worker = build_worker(config, project, data)
-    if hasattr(worker, "secrets"):
-        secrets += worker.secrets()
+    workers = _build_workers(config, project, data, kinds, secrets)
     data.mkdir(exist_ok=True)
     with _open_store(data / DATABASE) as store, _sigterm_as_interrupt():
         engine = Engine(
-            store, repo, data, worker, partial(build_check_runner, config),
-            stop_containers=stop_containers, read_quota=read_quota, sleep=sleep,
-            secrets=secrets, report=_say,
+            store, repo, data, workers, partial(build_check_runner, config),
+            stop_containers=stop_containers, sleep=sleep, secrets=secrets, report=_say,
         )
         for line in engine.recover():
             _say(f"recovery: {line}")
@@ -252,10 +283,9 @@ def _run(
     args: argparse.Namespace,
     secrets: list[str],
     config_path: Path,
-    build_worker: Callable[[Config, Project, Path], Worker],
+    kinds: Mapping[str, Kind],
     build_check_runner: Callable[[Config, str], CheckRunner],
     stop_containers: Callable[[str], None],
-    read_quota: Callable[[float, float], Reading],
     sleep: Callable[[float], None],
 ) -> int:
     config = load_config(config_path)
@@ -275,8 +305,8 @@ def _run(
             base = stored.base_commit
     project = load_project(repo, resolve_base(repo, base))
     with _harness(
-        config, project, repo, data, secrets, build_worker, build_check_runner,
-        stop_containers, read_quota, sleep,
+        config, project, repo, data, secrets, kinds, build_check_runner,
+        stop_containers, sleep,
     ) as (store, engine):
         _require_recovered(engine, asked.id)
         task = _add_task(store, repo, asked)
@@ -348,10 +378,9 @@ def _rerun(
     args: argparse.Namespace,
     secrets: list[str],
     config_path: Path,
-    build_worker: Callable[[Config, Project, Path], Worker],
+    kinds: Mapping[str, Kind],
     build_check_runner: Callable[[Config, str], CheckRunner],
     stop_containers: Callable[[str], None],
-    read_quota: Callable[[float, float], Reading],
     sleep: Callable[[float], None],
 ) -> int:
     repo = _repository()
@@ -363,15 +392,16 @@ def _rerun(
     config = load_config(config_path)
     project = load_project(repo, task.base_commit)
     with _harness(
-        config, project, repo, data, secrets, build_worker, build_check_runner,
-        stop_containers, read_quota, sleep,
+        config, project, repo, data, secrets, kinds, build_check_runner,
+        stop_containers, sleep,
     ) as (store, engine):
         rerun = _open_rerun(store, task.id, args.coder)
         if rerun:
             _require_recovered(engine, rerun.id)
         else:
             rerun = _new_rerun(store, repo, task, args.coder)
-        _say(f"rerun {rerun.id}: coder {args.coder}, reviewer {project.models.reviewer}")
+        reviewer = project.worker(Role.REVIEWER).model
+        _say(f"rerun {rerun.id}: coder {args.coder}, reviewer {reviewer}")
         engine.run_task(rerun.id)
         return _outcome(store, repo, rerun.id)
 
@@ -427,10 +457,9 @@ def _phase(
     args: argparse.Namespace,
     secrets: list[str],
     config_path: Path,
-    build_worker: Callable[[Config, Project, Path], Worker],
+    kinds: Mapping[str, Kind],
     build_check_runner: Callable[[Config, str], CheckRunner],
     stop_containers: Callable[[str], None],
-    read_quota: Callable[[float, float], Reading],
     sleep: Callable[[float], None],
 ) -> int:
     repo = _repository()
@@ -467,15 +496,12 @@ def _phase(
                 return _phase_outcome(store, repo, data, phase_id, secrets)
     # Before anything is created: bad settings or a worker that may not be used stop here.
     config = load_config(config_path)
-    worker = build_worker(config, loaded.project, data)
-    if hasattr(worker, "secrets"):
-        secrets += worker.secrets()
+    workers = _build_workers(config, loaded.project, data, kinds, secrets)
     data.mkdir(exist_ok=True)
     with _open_store(data / DATABASE) as store, _sigterm_as_interrupt():
         engine = Engine(
-            store, repo, data, worker, partial(build_check_runner, config),
-            stop_containers=stop_containers, read_quota=read_quota, sleep=sleep,
-            secrets=secrets, report=_say,
+            store, repo, data, workers, partial(build_check_runner, config),
+            stop_containers=stop_containers, sleep=sleep, secrets=secrets, report=_say,
         )
         for line in engine.recover():
             _say(f"recovery: {line}")
@@ -869,11 +895,10 @@ def _parser() -> argparse.ArgumentParser:
 def main(
     argv: Sequence[str] | None = None,
     *,
-    build_worker: Callable[[Config, Project, Path], Worker] = claude_worker,
+    kinds: Mapping[str, Kind] = KINDS,
     build_check_runner: Callable[[Config, str], CheckRunner] = container_check_runner,
     stop_containers: Callable[[str], None] = containers.stop,
     config_path: Path = CONFIG_PATH,
-    read_quota: Callable[[float, float], Reading] = take_reading,
     sleep: Callable[[float], None] = time.sleep,
     ask: Callable[[str], str] = input,
     is_terminal: Callable[[], bool] = _stdin_is_terminal,
@@ -908,8 +933,7 @@ def main(
             return _compare(args)
         command = {"phase": _phase, "run": _run, "rerun": _rerun}[args.command]
         return command(
-            args, secrets, config_path, build_worker, build_check_runner, stop_containers,
-            read_quota, sleep,
+            args, secrets, config_path, kinds, build_check_runner, stop_containers, sleep,
         )
     except KeyboardInterrupt:
         code, message = EXIT_SIGNAL, "stopped; the next run recovers"

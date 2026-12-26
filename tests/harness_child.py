@@ -35,7 +35,7 @@ from pathlib import Path
 from botbattery import phase
 from botbattery.acp_worker import AcpSession, Timings
 from botbattery.checks import CheckResult, CheckStatus
-from botbattery.cli import main
+from botbattery.cli import Kind, main
 from botbattery.containers import DockerError
 from botbattery.quota import Reading
 from botbattery.store import Role, Store
@@ -213,8 +213,7 @@ if __name__ == "__main__":
     _add_hold(PLAN)
     sys.exit(main(
         sys.argv[2:],
-        build_worker=lambda config, project, data: _Worker(PLAN),
-        read_quota=_quota(PLAN),
+        kinds={"claude": Kind(lambda config, project, data: _Worker(PLAN), _quota(PLAN))},
         sleep=_sleep(PLAN),
         build_check_runner=lambda config, run_id: _Runner(run_id),
         stop_containers=_stop_processes,

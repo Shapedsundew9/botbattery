@@ -28,7 +28,7 @@ from botbattery import containers
 from botbattery.checks import CheckStatus, ContainerCheckRunner
 from botbattery.containers import ContainerWorker, DockerError, run_docker
 from botbattery.contract import Check
-from botbattery.engine import Engine
+from botbattery.engine import Built, Engine
 from botbattery.quota import Reading
 from botbattery.recorder import read_transcript
 from botbattery.store import Role, State, Store
@@ -135,9 +135,9 @@ def run_harness(plan: dict, worker: ScriptedWorker | None = None) -> State:
     worker = worker or ScriptedWorker(plan["turns"], [APPROVE])
     with Store.open(Path(plan["database"])) as store:
         engine = Engine(
-            store, Path(plan["repo"]), Path(plan["data"]), worker,
+            store, Path(plan["repo"]), Path(plan["data"]),
+            {"claude": Built(worker, lambda five_hour, week: Reading("ok", 100, 100))},
             partial(ContainerCheckRunner, IMAGE), stop_containers=containers.stop,
-            read_quota=lambda five_hour, week: Reading("ok", 100, 100),
         )
         engine.recover()
         return engine.run_task(plan["task"])

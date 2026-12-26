@@ -263,6 +263,83 @@ class ParkTests(engine_tests.Case):
         self.assertIn("could not be run", self.reason())
 
 
+class TwoKindsQuotaTests(engine_tests.TwoKindsCase):
+    def reasons(self):
+        return [event.reason for event in self.store.events("t")]
+
+    def test_both_kinds_are_read_in_order_with_their_own_thresholds(self):
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual(self.read, [("alpha", 30, 15), ("beta", 20, 10)])
+
+    def test_the_reviewers_limit_parks_before_the_coder_starts(self):
+        self.quotas["beta"] = engine_tests.Quota("pause", "ok")
+        started = []
+
+        def sleep(seconds):
+            started.append(len(self.worker.sessions))
+            self.sleep(seconds)
+
+        self.engine.sleep = sleep
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual(set(started), {0})
+        self.assertEqual(sum(self.slept), 600)
+        self.assertEqual(self.store.events("t")[0].to_state, State.WAITING_QUOTA)
+        self.assertEqual([kind for kind, *_ in self.read], ["alpha", "beta"] * 2)
+
+    def test_at_the_coders_limit_the_reviewers_quota_is_not_read(self):
+        self.quotas["alpha"] = engine_tests.Quota("pause", "ok")
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertEqual([kind for kind, *_ in self.read], ["alpha", "alpha", "beta"])
+
+    def test_the_texts_name_the_kinds(self):
+        self.quotas["beta"] = engine_tests.Quota("pause", "ok")
+        self.engine.run_task("t")
+        parked, again = self.reasons()[:2]
+        self.assertTrue(parked.startswith("beta: pause: scripted [redacted]"), parked)
+        self.assertEqual(
+            again,
+            "there is quota again: alpha: ok: scripted [redacted]; 5h 50% left; week 50% left; "
+            "beta: ok: scripted [redacted]; 5h 50% left; week 50% left",
+        )
+
+    def one_kind(self, writer, judge):
+        self.commit_project(
+            f'[workers.writer]\nkind = "alpha"\nmodel = "m"\n{writer}'
+            f'[workers.judge]\nkind = "alpha"\nmodel = "r"\n{judge}'
+            '[roles]\ncoder = "writer"\nreviewer = "judge"\n'
+        )
+        self.store.add_task(
+            "u", title="T", base_commit=self.base, contract="code", prompt="p",
+            branch="botbattery/u", limits={},
+        )
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
+
+    def test_one_kind_is_read_once_with_the_higher_values(self):
+        self.one_kind("five_hour = 40\nweek = 50\n", "five_hour = 10\nweek = 5\n")
+        self.assertEqual(self.read, [("alpha", 40, 50)])
+
+    def test_each_worker_may_have_one_of_the_higher_values(self):
+        self.one_kind("five_hour = 40\nweek = 5\n", "five_hour = 10\nweek = 50\n")
+        self.assertEqual(self.read, [("alpha", 40, 50)])
+
+    def test_with_one_kind_the_texts_name_no_kind(self):
+        self.quotas["alpha"] = engine_tests.Quota("pause", "ok")
+        self.one_kind("", "")
+        parked, again = [event.reason for event in self.store.events("u")][:2]
+        self.assertTrue(parked.startswith("pause: "), parked)
+        self.assertTrue(again.startswith("there is quota again: ok: "), again)
+        self.assertNotIn("alpha", parked + again)
+
+    def test_a_cancel_during_the_second_reading(self):
+        def read(five_hour, week):
+            request_cancel(self.database, "t")
+            return engine_tests.Quota()(five_hour, week)
+
+        self.quotas["beta"] = read
+        self.assertEqual(self.engine.run_task("t"), State.CANCELLED)
+        self.assertEqual((self.worker.sessions, self.runs()), ([], []))
+
+
 class LiveCountTests(engine_tests.Case):
     def test_a_kill_in_mid_turn_keeps_the_live_counts_as_incomplete(self):
         def turn(number, session):

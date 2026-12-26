@@ -32,17 +32,21 @@ so commit it. Unknown keys are errors.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `models.coder` | none, required | the model that does the work |
-| `models.reviewer` | none, required | the model that reviews the work |
+| `workers.<name>.kind` | none, required | the kind of a worker; `claude` is the only one |
+| `workers.<name>.model` | none, required | the worker's model |
+| `workers.<name>.five_hour` | 20 | no run starts with this percentage or less of the five-hour limit left |
+| `workers.<name>.week` | 10 | the same for the week |
+| `roles.coder` | none, required | the name of the worker that does the work |
+| `roles.reviewer` | none, required | the name of the worker that reviews the work |
 | `repairs.checks` | 1 | repairs after failed checks, 0 to 5 |
 | `repairs.review` | 1 | repairs after a review, 0 to 5 |
-| `quota.five_hour` | 20 | no run starts with this percentage or less of the five-hour limit left |
-| `quota.week` | 10 | the same for the week |
 | `quota.interval_seconds` | 600 | seconds between two readings while waiting, 60 to 86400 |
 | `quota.plan_limit_rounds` | 3 | runs in a row that may end at the plan limit before a human must look, 1 to 100 |
 | `approval` | `phase` | `phase`, or `package` to have a phase stop after every package |
 | `accept_token_risk` | none | the text above, to allow a Claude worker |
 | `tests` | `["tests/**"]` | where the tests are; the report of a phase names the changed ones |
+
+A file in the old form, with `models.coder` and `models.reviewer` in place of `workers` and `roles`, still works: it means two workers of the kind `claude` with those models, and `quota.five_hour` and `quota.week` as their thresholds.
 
 ### Running a task
 
