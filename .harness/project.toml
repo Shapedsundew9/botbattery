@@ -3,15 +3,19 @@ approval = "phase"  # or "package": a phase then stops after every package
 accept_token_risk = "the worker can read its own token"
 tests = ["tests/**"]  # the report of a phase names the changed ones
 
-[models]
-coder = "claude-sonnet-5-6"
-reviewer = "claude-sonnet-5-6"
+[workers.sonnet]
+kind = "claude"
+model = "claude-sonnet-5-6"
+five_hour = 20  # no run starts with this percentage or less left
+week = 10
+
+[roles]
+coder = "sonnet"
+reviewer = "sonnet"
 
 [repairs]
 checks = 1  # repairs after checks that fail
 review = 1  # repairs after a review that asks for changes
 
 [quota]
-five_hour = 20  # no run starts with this percentage or less left
-week = 10
-interval_seconds = 600
+interval_seconds = 600  # between two readings while waiting
