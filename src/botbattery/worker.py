@@ -67,6 +67,38 @@ class QuotaWindow:
 
 
 @dataclass(frozen=True)
+class LiveCounts:
+    """What one streamed message says of the tokens of one model message."""
+
+    agent: str | None  # which agent of the session; None: the main one
+    starts: bool  # a new model message begins
+    message_id: str | None  # of the message that begins
+    # In the order of `Usage`; None: not said.
+    counts: tuple[int | None, int | None, int | None, int | None]
+
+
+def _plain_tool_name(call: dict[str, Any]) -> str | None:
+    name = call.get("name") if isinstance(call, dict) else None
+    return name if isinstance(name, str) else None
+
+
+@dataclass(frozen=True)
+class Dialect:
+    """How one agent departs from plain ACP.
+
+    All that the functions get is untrusted; each returns None for odd input, in place of
+    raising.
+    """
+
+    # From the model: more fields of `session/new`.
+    session_fields: Callable[[str], dict[str, Any]] = lambda model: {}
+    # Of the `toolCall` of a permission request; None: refuse.
+    tool_name: Callable[[dict[str, Any]], str | None] = _plain_tool_name
+    live_method: str | None = None  # the notification that carries live counts
+    live_counts: Callable[[dict[str, Any]], LiveCounts | None] = lambda params: None
+
+
+@dataclass(frozen=True)
 class Handlers:
     """What the harness does for a worker, and where its messages go.
 

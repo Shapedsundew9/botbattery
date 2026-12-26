@@ -19,6 +19,7 @@ from functools import partial
 from pathlib import Path
 
 from botbattery import compare, containers, explain, ledger
+from botbattery.adapters import claude
 from botbattery.approve import (
     ApproveError,
     check_safe,
@@ -38,9 +39,9 @@ from botbattery.config import (
     data_folder,
     load_config,
 )
-from botbattery.containers import TOKEN_RISK, ClaudeContainerWorker, clean_output
+from botbattery.containers import clean_output
 from botbattery.contract import TaskFile, load_task, parse_toml
-from botbattery.engine import Built, Engine, EngineError
+from botbattery.engine import Built, Engine, EngineError, refuse_all
 from botbattery.phase import (
     FINAL,
     WAITING,
@@ -112,30 +113,19 @@ class _VersionAction(argparse.Action):
         parser.exit()
 
 
-def claude_worker(config: Config, project: Project, data: Path) -> Worker:
-    """Return the worker of the kind `claude`, if the project accepts its risk."""
-    if project.accept_token_risk != TOKEN_RISK:
-        raise ConfigError(
-            "no Claude worker without the accepted risk (question Q-5 in "
-            "docs/vision/phase1-decisions.md): the worker can read its own token and, with "
-            f'an open network, send it away. To accept, set accept_token_risk = "{TOKEN_RISK}" '
-            "in .harness/project.toml and commit it"
-        )
-    return ClaudeContainerWorker(
-        config.image, accept_token_risk=project.accept_token_risk,
-        log_folder=data / "runs",
-    )
-
-
 @dataclass(frozen=True)
 class Kind:
     """A kind of worker that a project can name."""
 
     build: Callable[[Config, Project, Path], Worker]
     read_quota: Callable[[float, float], Reading]
+    decide: Callable[..., bool] = refuse_all  # if its tool calls are allowed
+    log_parts: Sequence[str] = ()  # the folder of the clone that its logs are in
 
 
-KINDS: Mapping[str, Kind] = {"claude": Kind(claude_worker, take_reading)}
+KINDS: Mapping[str, Kind] = {
+    "claude": Kind(claude.claude_worker, take_reading, claude.decide, claude.LOG_PARTS)
+}
 
 
 def _build_workers(
@@ -156,7 +146,7 @@ def _build_workers(
         worker = kinds[kind].build(config, project, data)
         if hasattr(worker, "secrets"):
             secrets += worker.secrets()
-        built[kind] = Built(worker, kinds[kind].read_quota)
+        built[kind] = Built(worker, kinds[kind].read_quota, kinds[kind].decide)
     return built
 
 
@@ -268,6 +258,7 @@ def _harness(
         engine = Engine(
             store, repo, data, workers, partial(build_check_runner, config),
             stop_containers=stop_containers, sleep=sleep, secrets=secrets, report=_say,
+            log_parts={name: kind.log_parts for name, kind in kinds.items()},
         )
         for line in engine.recover():
             _say(f"recovery: {line}")
@@ -502,6 +493,7 @@ def _phase(
         engine = Engine(
             store, repo, data, workers, partial(build_check_runner, config),
             stop_containers=stop_containers, sleep=sleep, secrets=secrets, report=_say,
+            log_parts={name: kind.log_parts for name, kind in kinds.items()},
         )
         for line in engine.recover():
             _say(f"recovery: {line}")

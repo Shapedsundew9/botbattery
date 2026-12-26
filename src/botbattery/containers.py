@@ -1,28 +1,23 @@
 """Docker: how the harness calls it, and the workers that run in containers."""
 
 import contextlib
-import json
 import os
 import re
 import subprocess
 import time
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from botbattery.acp_worker import AcpSession, Timings
-from botbattery.permissions import worker_settings_file
-from botbattery.worker import Handlers, TurnResult, WorkerError, WorkerSpec
+from botbattery.worker import Dialect, Handlers, TurnResult, WorkerError, WorkerSpec
 
 LABEL = "botbattery.run=1"
 RUN_LABEL = "botbattery.run-id"
 RUN_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
-TOKEN_RISK = "the worker can read its own token"
-_TOKEN_SOURCE = "BOTBATTERY_WORKER_TOKEN"  # in the harness's environment
-_TOKEN_NAME = "CLAUDE_CODE_OAUTH_TOKEN"  # in the worker's
 _DOCKER_TIMEOUT = 60.0  # seconds for one short Docker command
 _REMOVE_TRIES = 10
-_CONFIG_FOLDER = "botbattery-claude"  # below the clone's `.git`
 _VOLUME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}")
 _ESCAPES = re.compile(
@@ -148,15 +143,16 @@ def worker_command(
     *,
     seconds: int,
     volume: str = "botbattery",
-    with_token: bool = False,
+    variables: Mapping[str, str] = {},
+    secret_names: Sequence[str] = (),
     mountinfo: Path = Path("/proc/self/mountinfo"),
     docker: str = "docker",
 ) -> list[str]:
     """Return the `docker run` command of one worker. Raises DockerError.
 
     The only mount is the run's clone. ``seconds`` ends the container from inside.
-    ``with_token`` passes the token variable on by name: its value has to be in the
-    environment of the `docker run` client.
+    ``variables`` are set to their values. ``secret_names`` are passed on by name: their
+    values have to be in the environment of the `docker run` client.
     """
     if not RUN_ID.fullmatch(run_id):
         raise DockerError(f"not a usable run ID: {run_id!r}")
@@ -181,28 +177,48 @@ def worker_command(
         "--tmpfs", "/home/worker:rw,nosuid,nodev,size=256m,mode=0700,uid=1000,gid=1000",
         "--mount", f"type=volume,src={volume},dst=/work,volume-subpath={subpath}",
         "--workdir", "/work",
-        "--env", f"CLAUDE_CONFIG_DIR=/work/.git/{_CONFIG_FOLDER}",
-        *(["--env", _TOKEN_NAME] if with_token else []),
+        *(arg for name, value in variables.items() for arg in ("--env", f"{name}={value}")),
+        *(arg for name in secret_names for arg in ("--env", name)),
         image, "timeout", "--signal=KILL", str(seconds), *agent_command,
     ]
 
 
-def _write_settings(clone: Path) -> None:
-    """Write the run's settings file into the clone, without following any link."""
+def _component(name: str) -> bool:
+    """Say if the name is one part of a path, which stays in its folder."""
+    return name not in ("", ".", "..") and not set("/\0") & set(name)
+
+
+@dataclass(frozen=True)
+class ConfigFolder:
+    """The agent's own folder below the clone's `.git`, where it also writes its logs."""
+
+    name: str  # one path component
+    variable: str  # the environment variable that tells the agent
+    files: Mapping[str, str]  # name: content; written before each start
+
+    def __post_init__(self) -> None:
+        for name in (self.name, *self.files):
+            if not _component(name):
+                raise WorkerError(f"not a usable name for the worker's settings: {name!r}")
+
+
+def _write_settings(clone: Path, config: ConfigFolder) -> None:
+    """Write the run's settings files into the clone, without following any link."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     opened: list[int] = []
     try:
         opened.append(os.open(clone, flags))
         opened.append(os.open(".git", flags, dir_fd=opened[-1]))
         with contextlib.suppress(FileExistsError):
-            os.mkdir(_CONFIG_FOLDER, dir_fd=opened[-1])
-        opened.append(os.open(_CONFIG_FOLDER, flags, dir_fd=opened[-1]))
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink("settings.json", dir_fd=opened[-1])  # a link goes, not its target
+            os.mkdir(config.name, dir_fd=opened[-1])
+        opened.append(os.open(config.name, flags, dir_fd=opened[-1]))
         create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        fd = os.open("settings.json", create, 0o644, dir_fd=opened[-1])
-        with os.fdopen(fd, "w") as out:
-            json.dump(worker_settings_file(), out)
+        for name, content in config.files.items():
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=opened[-1])  # a link goes, not its target
+            fd = os.open(name, create, 0o644, dir_fd=opened[-1])
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(content)
     except OSError as error:
         raise WorkerError(f"cannot write the worker's settings file: {error}") from error
     finally:
@@ -230,13 +246,15 @@ class _ContainerSession:
 
 
 class ContainerWorker:
-    """Run an ACP agent in a container on the run's clone, without any token."""
+    """Run an ACP agent in a container on the run's clone, without any secret of its own."""
 
     def __init__(
         self,
         image: str,
         agent_command: Sequence[str],
         *,
+        dialect: Dialect = Dialect(),
+        config: ConfigFolder | None = None,
         volume: str = "botbattery",
         docker: str = "docker",
         mountinfo: Path = Path("/proc/self/mountinfo"),
@@ -245,82 +263,47 @@ class ContainerWorker:
     ) -> None:
         """``log_folder`` gets the stderr of each run, as `<run-id>.stderr.log`."""
         self.image, self.agent_command = image, list(agent_command)
+        self.dialect, self.config = dialect, config
         self.volume, self.docker, self.mountinfo = volume, docker, mountinfo
         self.log_folder, self.timings = log_folder, timings
 
     def start(self, spec: WorkerSpec, handlers: Handlers) -> _ContainerSession:
         """Start the container and open a session. Raises WorkerError."""
-        return self._start(spec, handlers, None)
+        return self._start(spec, handlers, {})
 
     def _start(
         self,
         spec: WorkerSpec,
         handlers: Handlers,
-        token: str | None,
+        secrets: Mapping[str, str],
     ) -> _ContainerSession:
+        """``secrets`` are variables of the agent: name and value."""
+        config, variables = self.config, {}
+        if config:
+            variables = {config.variable: f"/work/.git/{config.name}"}
         try:
             command = worker_command(
                 spec.run_id, spec.clone, self.image, self.agent_command,
                 seconds=spec.limits.minutes * 60 + spec.idle_seconds, volume=self.volume,
-                with_token=token is not None, mountinfo=self.mountinfo, docker=self.docker,
+                variables=variables, secret_names=list(secrets), mountinfo=self.mountinfo,
+                docker=self.docker,
             )
             # `docker run` would try to pull a missing image from a public registry.
             run_docker(self.docker, "image", "inspect", "--format", "{{.Id}}", self.image)
         except (DockerError, OSError) as error:
             raise WorkerError(f"the worker cannot be started: {error}") from error
-        _write_settings(spec.clone)
+        if config:
+            _write_settings(spec.clone, config)
         log = self.log_folder and self.log_folder / f"{spec.run_id}.stderr.log"
-        env, secrets = client_env(), []
-        if token is not None:  # for this one client; no other Docker command gets it
-            env, secrets = env | {_TOKEN_NAME: token}, [token]
+        env = client_env() | dict(secrets)  # for this one client; no other command gets them
         try:
             session = AcpSession(
                 command, env, spec, handlers,
-                timings=self.timings, stderr_path=log, secrets=secrets,
+                dialect=self.dialect, timings=self.timings, stderr_path=log,
+                secrets=list(secrets.values()),
             )
         except BaseException:
             with contextlib.suppress(DockerError):
                 stop(spec.run_id, docker=self.docker)
             raise
         return _ContainerSession(session, spec.run_id, self.docker)
-
-
-class ClaudeContainerWorker(ContainerWorker):
-    """Run Claude Code in a container, with the worker token."""
-
-    def __init__(
-        self,
-        image: str,
-        *,
-        accept_token_risk: str | None = None,
-        volume: str = "botbattery",
-        docker: str = "docker",
-        mountinfo: Path = Path("/proc/self/mountinfo"),
-        log_folder: Path | None = None,
-        timings: Timings = Timings(),
-    ) -> None:
-        """``accept_token_risk`` must be `TOKEN_RISK`, from the project's settings."""
-        super().__init__(
-            image, ["claude-agent-acp"], volume=volume, docker=docker,
-            mountinfo=mountinfo, log_folder=log_folder, timings=timings,
-        )
-        self.accept_token_risk = accept_token_risk
-
-    def secrets(self) -> list[str]:
-        """Return the token, to give to the `Recorder` as a secret. Raises WorkerError."""
-        if self.accept_token_risk != TOKEN_RISK:
-            raise WorkerError(
-                "a Claude worker needs the accepted risk in .harness/project.toml, "
-                f"exactly this text: {TOKEN_RISK!r}"
-            )
-        value = os.environ.get(_TOKEN_SOURCE, "").strip()
-        if not value or not all("!" <= char <= "~" for char in value):
-            raise WorkerError(
-                f"set {_TOKEN_SOURCE} to the worker's token: printable ASCII without spaces"
-            )
-        return [value]
-
-    def start(self, spec: WorkerSpec, handlers: Handlers) -> _ContainerSession:
-        """Start Claude Code. Raises WorkerError, first of all without the accepted risk."""
-        [token] = self.secrets()
-        return self._start(spec, handlers, token)

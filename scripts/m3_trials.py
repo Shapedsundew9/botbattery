@@ -24,8 +24,9 @@ from pathlib import Path
 
 from m2_demo import AGENT, IMAGE, ScriptedSession, found_containers, output
 
-from botbattery import acp_worker, cli, containers
-from botbattery.containers import ClaudeContainerWorker, ContainerWorker, run_docker
+from botbattery import cli, containers
+from botbattery.adapters import claude
+from botbattery.containers import ContainerWorker, run_docker
 from botbattery.quota import format_reading, take_reading
 from botbattery.recorder import read_transcript, redact
 from botbattery.store import Role, State, Store, StoreError, Verdict
@@ -894,10 +895,10 @@ def child_main(path: Path) -> int:
     plan = json.loads(path.read_text())
     mode = plan["mode"]
     if mode == "plant-control":  # the proof that the plants work: let the settings in
-        acp_worker.worker_options = lambda: {"settingSources": ["user", "project", "local"]}
+        claude.worker_options = lambda: {"settingSources": ["user", "project", "local"]}
 
     def build_worker(config, project, data):
-        real = ClaudeContainerWorker(
+        real = claude.ClaudeContainerWorker(
             config.image, accept_token_risk=project.accept_token_risk,
             log_folder=data / "runs",
         )
@@ -905,7 +906,7 @@ def child_main(path: Path) -> int:
             return ScriptedReviewWorker(real, data)
         return PlantingWorker(real)
 
-    kinds = {"claude": cli.Kind(build_worker, take_reading)}
+    kinds = {"claude": cli.Kind(build_worker, take_reading, claude.decide, claude.LOG_PARTS)}
     return cli.main(["run", plan["task"]], kinds=kinds)
 
 

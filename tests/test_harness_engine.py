@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from botbattery import engine as engine_module
+from botbattery.adapters import claude
 from botbattery.checks import CheckResult, CheckStatus
 from botbattery.containers import DockerError, clean_output
 from botbattery.engine import Built, Engine, EngineError
@@ -222,13 +223,15 @@ class Case(unittest.TestCase):
         self.engine = Engine(
             self.store, self.repo, self.data, self.built(), lambda run_id: self.runner,
             stop_containers=self.stop, secrets=["s3cret"], report=self.lines.append,
+            log_parts={kind: claude.LOG_PARTS for kind in ("claude", "alpha", "beta")},
             sleep=self.sleep, clock=lambda: self.now,
         )
         return self.engine
 
     def built(self):
         """Return the workers by kind, as the engine gets them."""
-        return {"claude": Built(self.worker, lambda *thresholds: self.quota(*thresholds))}
+        read = lambda *thresholds: self.quota(*thresholds)
+        return {"claude": Built(self.worker, read, claude.decide)}
 
     def stop(self, run_id):
         self.stopped.append(run_id)
@@ -670,7 +673,7 @@ class TwoKindsCase(Case):
             return read
 
         workers = {"alpha": self.worker, "beta": self.beta}
-        return {kind: Built(workers[kind], reader(kind)) for kind in self.kinds}
+        return {kind: Built(workers[kind], reader(kind), claude.decide) for kind in self.kinds}
 
     def second_task(self):
         self.store.add_task(

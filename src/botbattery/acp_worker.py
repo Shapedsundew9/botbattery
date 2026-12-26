@@ -40,9 +40,10 @@ from acp.schema import (
     TextContentBlock,
 )
 
-from botbattery.permissions import SUBMIT_NAME, SUBMIT_SERVER, worker_options
+from botbattery.permissions import SUBMIT_NAME, SUBMIT_SERVER
 from botbattery.recorder import redact
 from botbattery.worker import (
+    Dialect,
     Handlers,
     QuotaWindow,
     StopReason,
@@ -71,13 +72,9 @@ _INVALID_PARAMS = -32602
 _INTERNAL_ERROR = "internal error, try again"
 _INTERNAL_CODE = -32603
 _PLAN_LIMIT_CODE = -32003
-_SDK_MESSAGE = "_claude/sdkMessage"
 # The names of the four counts, in the order of `Usage`.
 _RESULT_COUNTS = ("inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens")
 _MODEL_COUNTS = ("inputTokens", "outputTokens", "cachedInputTokens", "cachedWriteTokens")
-_LIVE_COUNTS = (
-    "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
-)
 _EOF = object()
 # A string, closed or not. Possessive, so that a long one needs no memory.
 _STRING = re.compile(rb'"(?:[^"\\]++|\\.)*+"?', re.DOTALL)
@@ -303,6 +300,7 @@ class AcpSession:
         spec: WorkerSpec,
         handlers: Handlers,
         *,
+        dialect: Dialect = Dialect(),
         timings: Timings = Timings(),
         stderr_path: Path | None = None,
         secrets: Iterable[str] = (),
@@ -312,6 +310,7 @@ class AcpSession:
         Its stderr goes to ``stderr_path``, without the ``secrets``, or nowhere.
         """
         self.handlers, self.timings = handlers, timings
+        self._dialect = dialect
         self._role = spec.role  # of the submit tool that is served
         self._secrets = [secret for secret in secrets if secret]
         self._queue: queue.Queue[Any] = queue.Queue(QUEUE_SIZE)
@@ -557,8 +556,8 @@ class AcpSession:
             return self._bad("not a message", line)
         method = message.get("method")
         if isinstance(method, str):
-            if method == _SDK_MESSAGE and "id" not in message:
-                return self._sdk_message(message)
+            if method == self._dialect.live_method and "id" not in message:
+                return self._live(message)
             self.handlers.record("acp.received", message)
             if "id" in message:
                 if type(message["id"]) not in (int, str):
@@ -594,18 +593,14 @@ class AcpSession:
 
     def _allowed(self, params: dict[str, Any]) -> bool:
         call = _dict(params.get("toolCall"))
-        meta = _dict(_dict(call.get("_meta")).get("claudeCode"))
-        # The main agent names the tool in `name`, subagents in `_meta`.
-        names = [name for name in (call.get("name"), meta.get("toolName")) if name is not None]
-        if params.get("sessionId") != self._session_id or not names:
+        if params.get("sessionId") != self._session_id:
             return False
         tool_input = call.get("rawInput")
-        if not all(isinstance(name, str) and name == names[0] for name in names):
-            return False
         if not isinstance(tool_input, dict):
             return False
         try:
-            return self.handlers.permission(names[0], tool_input) is True
+            name = self._dialect.tool_name(call)
+            return name is not None and self.handlers.permission(name, tool_input) is True
         except Exception:  # any failure to decide means no
             return False
 
@@ -658,39 +653,37 @@ class AcpSession:
         content = [{"type": "text", "text": text}]
         return {"content": content, "isError": failed, "resultType": "complete"}
 
-    def _sdk_message(self, message: dict[str, Any]) -> None:
-        """Count the tokens of a streamed model message; the rest repeats `session/update`."""
+    def _live(self, message: dict[str, Any]) -> None:
+        """Count the tokens of a streamed model message, as far as the dialect reads any.
+
+        The limits are kept here, whatever the dialect gives.
+        """
         params = _dict(message.get("params"))
-        outer = _dict(params.get("message"))
-        event = _dict(outer.get("event"))
-        kind = event.get("type")
-        if outer.get("type") != "stream_event" or kind not in ("message_start", "message_delta"):
+        live = self._dialect.live_counts(params)
+        if live is None:
             return
         self.handlers.record("acp.received", message)
         turn = self._turn
         if turn is None or params.get("sessionId") != self._session_id:
             return
         before = turn.usage
-        parent = outer.get("parent_tool_use_id")
-        parent = parent[:_MAX_ID] if isinstance(parent, str) else None
-        if kind == "message_start":
-            start = _dict(event.get("message"))
-            message_id, usage = start.get("id"), _dict(start.get("usage"))
+        agent = live.agent[:_MAX_ID] if isinstance(live.agent, str) else None
+        if live.starts:
+            message_id = live.message_id
             message_id = message_id[:_MAX_ID] if isinstance(message_id, str) else None
             if message_id is not None and message_id not in turn.live:
                 if len(turn.live) <= turn.limit:
                     turn.live[message_id] = [0, 0, 0, 0]
                 else:
                     message_id = None
-            if parent in turn.current or len(turn.current) <= turn.limit:
-                turn.current[parent] = message_id
+            if agent in turn.current or len(turn.current) <= turn.limit:
+                turn.current[agent] = message_id
         else:
-            message_id, usage = turn.current.get(parent), _dict(event.get("usage"))
+            message_id = turn.current.get(agent)
         counts = turn.live.get(message_id) if message_id is not None else None
         if counts is None:
             return
-        for index, name in enumerate(_LIVE_COUNTS):
-            value = usage.get(name)
+        for index, value in enumerate(live.counts[: len(counts)]):
             if _is_count(value):  # cumulative: it replaces the old one
                 turn.sums[index] += value - counts[index]
                 counts[index] = value
@@ -774,13 +767,11 @@ class AcpSession:
             deadline,
         )
         server = AcpMcpServer(type="acp", name=SUBMIT_SERVER, server_id=self._server_id)
-        claude_code = {
-            "options": worker_options() | {"model": spec.model},
-            "emitRawSDKMessages": [{"type": "stream_event"}],  # for live token counts
-        }
         session = self._call(
             "session/new",
-            client.new_session(cwd=spec.cwd, mcp_servers=[server], claudeCode=claude_code),
+            client.new_session(
+                cwd=spec.cwd, mcp_servers=[server], **self._dialect.session_fields(spec.model)
+            ),
             deadline,
         )
         if not isinstance(session.get("sessionId"), str):
