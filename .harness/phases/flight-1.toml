@@ -1,0 +1,236 @@
+# WP-4.1 of docs/vision/phase4-plan.md. Start it from a clean tree:
+# botbattery phase .harness/phases/flight-1.toml
+id = "flight-1"
+title = "Record token use in a ledger"
+tasks = [
+    ".harness/tasks/usage-ledger.toml",
+]
+
+# The exit checks run on the last commit. The first is the check of .harness/contracts/coding.toml,
+# which explains it. Only FEWEST_TESTS is higher: it found 752 tests before WP-4.1.
+[[checks]]
+name = "unit"
+command = ["sh", "-c", 'rm -f /tmp/all-tests-ran; python3 -P -c "$1" && test -e /tmp/all-tests-ran', "sh", """
+import os, site, sys, unittest
+from pathlib import Path
+
+LEFT_OUT = ("test_hooks_from_configuration_do_not_run", "test_every_push_fails")
+FEWEST_TESTS = 750
+
+packages = Path(site.getusersitepackages())
+packages.mkdir(parents=True, exist_ok=True)
+(packages / "tree.pth").write_text(os.getcwd() + "/src\\n")
+os.environ["PYTHONSAFEPATH"] = "1"
+sys.path += [os.getcwd() + "/src", os.getcwd()]
+
+def cases(suite):
+    for item in suite:
+        yield from cases(item) if isinstance(item, unittest.TestSuite) else [item]
+
+# By name and not by `discover`, which would put the tree's folder first on `sys.path`.
+names = sorted(f"tests.{path.stem}" for path in Path("tests").glob("test_*.py")
+               if not path.stem.startswith("test_spike_"))
+found = unittest.defaultTestLoader.loadTestsFromNames(names)
+suite = unittest.TestSuite(t for t in cases(found) if not t.id().endswith(LEFT_OUT))
+result = unittest.TextTestRunner().run(suite)
+if result.testsRun < FEWEST_TESTS:
+    print(f"only {result.testsRun} tests ran, at least {FEWEST_TESTS} are expected")
+elif result.wasSuccessful():
+    Path("/tmp/all-tests-ran").touch()
+"""]
+timeout_seconds = 900
+
+# The second imports a made-up session and a made-up run, as a user would. It is not one of the
+# tests, so the workers cannot change it, and its own process imports nothing of the tree.
+[[checks]]
+name = "commands"
+command = ["python3", "-P", "-c", '''
+import contextlib, json, os, re, sqlite3, subprocess, sys, tempfile
+from pathlib import Path
+
+START = "import sys; sys.path.append(" + repr(os.getcwd() + "/src") + ")\n"
+MAIN = START + "from botbattery.cli import main; sys.exit(main(sys.argv[1:]))"
+SECRET = "made-up-secret-4711"
+wrong = []
+
+def expect(name, good, output=""):
+    print("right:" if good else "WRONG:", name)
+    if not good:
+        wrong.append(name)
+        print(output)
+
+def near(one, two):
+    return isinstance(one, (int, float)) and abs(one - two) < 1e-6
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"git {args} failed: {done.stderr}")
+    return done.stdout.strip()
+
+def python(repo, code, *args):
+    logs = {"CLAUDE_CONFIG_DIR": str(repo.parent / "claude")}
+    return subprocess.run([sys.executable, "-P", "-c", code, *args], cwd=repo, text=True, timeout=60,
+                          capture_output=True, env=os.environ | logs)
+
+def repository(folder):
+    repo = Path(folder).resolve() / "repo"
+    for name in (".harness/project.toml", "src/a.py", "src/b.py", "src/c.py"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text('[models]\ncoder = "c"\nreviewer = "r"\n' if "toml" in name else "")
+    (repo / ".gitignore").write_text(".botbattery/\n")
+    git(repo, "init", "--quiet", "--initial-branch=main")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=u", "-c", "user.email=u@example.invalid", "commit", "--quiet", "-m", "x")
+    return repo
+
+def rows(repo, query):
+    with contextlib.closing(sqlite3.connect(repo / ".botbattery/harness.db")) as db:
+        return db.execute(query).fetchall()
+
+def dump(repo):
+    return {name: rows(repo, f"SELECT * FROM {name} ORDER BY 1, 2")
+            for name, in rows(repo, "SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+OPUS, SONNET, HAIKU = "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"
+
+def usage(new, read, five, hour, out):
+    return {"input_tokens": new, "cache_read_input_tokens": read, "output_tokens": out,
+            "cache_creation_input_tokens": five + hour,
+            "cache_creation": {"ephemeral_5m_input_tokens": five, "ephemeral_1h_input_tokens": hour}}
+
+def answer(time, name, model, used, *blocks):
+    return {"type": "assistant", "timestamp": f"2026-12-20T{time}Z", "message": {
+        "id": name, "model": model, "usage": used,
+        "content": [{"type": "text", "text": SECRET}, *blocks]}}
+
+def call(name, command):
+    return {"type": "tool_use", "id": name, "name": "Bash", "input": {"command": command}}
+
+def result(name, text):
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": name, "content": text}]}}
+
+def write(path, lines, end=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines) + end)
+
+SEED = START + """
+from pathlib import Path
+from botbattery.store import State, Store
+Path(".botbattery").mkdir()
+with Store.open(Path(".botbattery/harness.db")) as store:
+    store.add_task("one", title="t", base_commit="b", contract="c", prompt="p", branch="b", limits={})
+    run = store.start_run("one", model="claude-sonnet-5-6")
+    store.add_usage(run, turn=1, input_tokens=4010, output_tokens=320, cache_read=1000, cache_write=2000,
+                    model="claude-sonnet-5-6")
+    store.transition("one", State.PREPARING, State.REJECTED, "it failed")
+print(run)
+"""
+
+def event(number, data):
+    return {"seq": number, "time": f"2026-12-21T09:00:0{number}.5+00:00", "kind": "acp.received", "data": data}
+
+def stream(name, kind, **more):
+    return {"method": "_claude/sdkMessage", "params": {"message": {
+        "type": "stream_event", "api_message_id": name, "event": {"type": kind, **more}}}}
+
+with tempfile.TemporaryDirectory() as folder:
+    repo = repository(folder)
+    logs = repo.parent / "claude/projects" / re.sub("[^A-Za-z0-9]", "-", str(repo))
+    main = [
+        answer("10:00:00", "m1", OPUS, usage(1000, 0, 0, 100000, 500),
+               call("t1", f"cat src/a.py; echo {SECRET}")),
+        result("t1", "x" * 90 + SECRET),
+        answer("10:01:00", "m2", OPUS, usage(0, 100000, 0, 0, 7), call("t2", f"cat {repo}/src/a.py src/b.py")),
+        result("t2", "y" * 101),
+        answer("10:01:01", "m2", OPUS, usage(0, 100000, 0, 0, 1000), call("t3", f"cat /home/{SECRET}")),
+        result("t3", "z" * 30),
+        answer("11:00:00", "m3", OPUS, usage(0, 0, 0, 0, 100000)),
+        answer("11:30:00", "m4", f"new {SECRET}", usage(5, 5, 5, 5, 5)),
+        answer("23:00:00", "m5", OPUS, usage(0, 0, 0, 0, 50000)),
+    ]
+    write(logs / "s-1.jsonl", main, '{"type": "assistant", "message": {"id": "' + SECRET)
+    write(logs / "s-1/subagents/agent-r.jsonl", [answer("10:02:00", "m9", SONNET, usage(0, 0, 100000, 0, 0))])
+    (logs / "s-1/subagents/agent-r.meta.json").write_text(json.dumps({"agentType": "reviewer"}))
+    outputs = []
+
+    def command(*args):
+        done = python(repo, MAIN, "import", *args)
+        outputs.append(done.stdout + done.stderr)
+        return done
+
+    first = ("--since", "2026-12-20T10:00:00", "--until", "2026-12-20T11:00:00Z")
+    done = command("s-1", *first, "--package", "WP-1")
+    lines = done.stdout.splitlines()
+    expect("a session is imported", done.returncode == 0 and
+           "imported session s-1: 2 logs, 6 requests, $4.10; in the period 3 requests, $1.10" in lines
+           and "unreadable lines: 1" in lines and "no price for unknown: 1 requests" in lines, outputs[-1])
+    expect("sources", rows(repo, "SELECT * FROM sources ORDER BY id") == [
+        ("s-1", "session", "lead", None), ("s-1/agent-r", "subagent", "reviewer", "s-1")], dump(repo))
+    costs = [cost for cost, in rows(repo, "SELECT cost FROM requests ORDER BY source_id, number")]
+    expect("costs", len(costs) == 6 and costs[3] is None and all(
+        near(one, two) for one, two in zip(costs, (0.814, 0.04, 2.0, None, 1.0, 0.25)) if two), costs)
+    expect("times", rows(repo, "SELECT time FROM requests WHERE number = 1 AND source_id = 's-1'") == [
+        ("2026-12-20T10:00:00.000000Z",)], dump(repo))
+    found = rows(repo, "SELECT number, part, request, tool, characters, path, files FROM outputs"
+                       " WHERE source_id = 's-1' ORDER BY number, part")
+    expect("results of tools", found == [
+        (1, 1, 2, "Bash", 90 + len(SECRET), "src/a.py", 1), (2, 1, 3, "Bash", 51, "src/a.py", 2),
+        (2, 2, 3, "Bash", 50, "src/b.py", 2), (3, 1, 3, "Bash", 30, None, 0)], found)
+
+    before = dump(repo)
+    expect("again", command("s-1", *first, "--package", "WP-1").returncode == 0 and dump(repo) == before)
+    done = command("s-1", "--since", "2026-12-20T10:59:59", "--package", "WP-2")
+    expect("an overlap is refused", done.returncode == 2 and dump(repo) == before
+           and "overlaps" in done.stderr, outputs[-1])
+    for name, args in {
+        "no package": ("s-1",), "no session": ("--package", "A"), "both": ("s-1", "--runs"),
+        "an unknown session": ("s-2", "--package", "A"), "a path": ("../s-1", "--package", "A"),
+        "an empty period": ("s-1", "--since", "2027-01-01", "--package", "A"),
+    }.items():
+        done = command(*args)
+        expect(f"refused: {name}", done.returncode == 2 and dump(repo) == before, outputs[-1])
+    done = command("s-1", "--since", "2026-12-20T11:00:00", "--package", "WP-2", "WP-3")
+    shares = rows(repo, "SELECT * FROM shares ORDER BY since, package")
+    ten, eleven = "2026-12-20T10:00:00.000000Z", "2026-12-20T11:00:00.000000Z"
+    end = "9999-12-31T23:59:59.999999Z"
+    expect("the next period, shared by two", done.returncode == 0 and shares == [
+        ("s-1", ten, eleven, "WP-1"), ("s-1", eleven, end, "WP-2"), ("s-1", eleven, end, "WP-3")], shares)
+    (logs / "s-1.jsonl").unlink()
+    kept = [rows(repo, f"SELECT * FROM {name}") for name in ("requests", "outputs")]
+    done = command("s-1", *first, "--package", "WP-1")
+    expect("a main log that is gone", done.returncode == 0 and kept == [
+        rows(repo, f"SELECT * FROM {name}") for name in ("requests", "outputs")], outputs[-1])
+
+with tempfile.TemporaryDirectory() as folder:
+    repo = repository(folder)
+    done = python(repo, MAIN, "import", "--runs")
+    expect("no database", done.returncode == 0 and not (repo / ".botbattery").exists(), done.stderr)
+    run = python(repo, SEED).stdout.strip()
+    counts = {HAIKU: (4000, 0, 0, 20), SONNET: (10, 1000, 2000, 300)}
+    ends = [{"model": model, "token_count": dict(zip(
+        ("inputTokens", "cachedInputTokens", "cachedWriteTokens", "outputTokens"), count))}
+        for model, count in counts.items()]
+    write(repo / f".botbattery/runs/{run}/transcript.jsonl", [
+        event(1, stream("a", "message_start", message={
+            "id": "a", "model": SONNET, "usage": usage(10, 1000, 0, 2000, 3)})),
+        event(2, stream("a", "message_delta", usage={"output_tokens": 300})),
+        event(3, {"id": 1, "result": {"stopReason": "end_turn", "_meta": {"quota": {"model_usage": ends}}}}),
+    ])
+    write(repo / f".botbattery/runs/{run}/logs/x.jsonl", [answer("10:00:00", "w", OPUS, usage(9, 9, 9, 9, 9))])
+    for _ in range(2):
+        done = python(repo, MAIN, "import", "--runs")
+        found = rows(repo, "SELECT model, input, cache_read, write_5m, write_1h, output FROM requests"
+                           " ORDER BY number")
+        expect("a failed run", done.returncode == 0 and found == [
+            (SONNET, 10, 1000, 0, 2000, 300), (HAIKU, 4000, 0, 0, 0, 20)]
+            and "imported 1 runs: 2 requests, $0.01" in done.stdout.splitlines()
+            and "in the usage table" not in done.stdout, f"{found}\n{done.stdout}{done.stderr}")
+    expect("its share", [row[0::3] for row in rows(repo, "SELECT * FROM shares")] == [(run, "one")], dump(repo))
+    outputs.append(done.stdout + done.stderr)
+
+expect("the secret is nowhere", SECRET not in repr(before) + repr(kept) + "".join(outputs))
+sys.exit(f"wrong: {', '.join(wrong)}" if wrong else 0)
+''']
+timeout_seconds = 300

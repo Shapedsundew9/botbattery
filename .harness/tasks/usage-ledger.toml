@@ -1,0 +1,212 @@
+id = "usage-ledger"
+title = "Add a ledger of token use and botbattery import"
+contract = "coding"
+prompt = '''
+Add `botbattery import`. It copies the token use of Claude Code sessions, their subagents and the runs of the
+harness into tables of the harness database, the ledger. It stores figures and names only: never message
+content, the text of a command, or a path that Git does not track. A real log once held a printed environment.
+
+It is the first of three packages. The second adds `botbattery explain`, which reads the ledger, the third
+re-runs tasks. Do not build a report, a sum by role, a chart or advice here. For a reviewer: their absence is
+not a defect of this package.
+
+Files you may change: `src/botbattery/ledger.py` (new: reads logs, writes nothing), `src/botbattery/store.py`,
+`src/botbattery/cli.py`, `tests/test_harness_ledger.py` (new), `tests/test_harness_store.py`, `README.md`. Not
+`src/tools/`.
+
+# What exists (read only what you need)
+
+- `tools.usage_report`, which `botbattery` may import: `project_log_dir(folder)` gives the folder of the logs;
+  `find_session(log_dir, session)` gives the ID back, or None if there is no such log; `read_log(path)`
+  returns `(requests, unreadable)`, where `requests` is a dict from message ID to `Request`, in order of first
+  appearance, with the last line of each message; `request_cost(request)` is None for an unknown model;
+  `parse_time(text)` takes a time without a zone as UTC, and returns None for text that is no time.
+  They do not check size, sign or range: a count can be negative or huge, and a model name any text. A count that is no
+  integer is 0 there.
+- `store.py`: `_STEPS` holds the changes from version to version, `_SCHEMA_VERSION` is 4, `_transaction(db)` is one
+  transaction, `Store._rows` reads. Opening makes the backup and the upgrade already. `Store.tasks()`,
+  `runs(task_id)`, `usage_totals(run_id).total`. A run has ended if `ended_at` is not None.
+- `recorder.py`: `read_transcript(path)` yields the events of a transcript, whole lines only, and counts the
+  others in `.unreadable`.
+- `cli.py`: `_repository()`, `data_folder(repo) / DATABASE`, `_open_store(database)`, `_say(line)`. An exception
+  becomes one line on standard error and exit code 2, a harness that is running code 4.
+- `workspace.git(repo, *args) -> bytes`.
+
+# The tables: schema version 5, word for word, as one new step
+
+    CREATE TABLE sources (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        role TEXT NOT NULL,
+        parent TEXT REFERENCES sources (id)
+    )
+    CREATE TABLE shares (
+        source_id TEXT NOT NULL REFERENCES sources (id),
+        since TEXT NOT NULL,
+        until TEXT NOT NULL,
+        package TEXT NOT NULL,
+        PRIMARY KEY (source_id, since, package)
+    )
+    CREATE TABLE requests (
+        source_id TEXT NOT NULL REFERENCES sources (id),
+        number INTEGER NOT NULL,
+        time TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL,
+        write_5m INTEGER NOT NULL,
+        write_1h INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        cost REAL,
+        PRIMARY KEY (source_id, number)
+    )
+    CREATE TABLE outputs (
+        source_id TEXT NOT NULL REFERENCES sources (id),
+        number INTEGER NOT NULL,
+        part INTEGER NOT NULL,
+        request INTEGER NOT NULL,
+        tool TEXT NOT NULL,
+        characters INTEGER NOT NULL,
+        path TEXT,
+        files INTEGER NOT NULL,
+        PRIMARY KEY (source_id, number, part)
+    )
+
+- `kind` is `session`, `subagent` or `run`. `role` is `lead`, `coder`, `reviewer` or `other`.
+- A session's ID is the session ID, role `lead`. A subagent's is `<session>/<name of its log without .jsonl>`, its
+  parent is the session, and its role comes from `agentType` in the file `<log>.meta.json` next to it:
+  `implementer` is `coder`, `reviewer` is `reviewer`, all else and a missing or bad file `other`. A run's ID is the
+  run ID, its role that of the run, its parent NULL, for a review too.
+- `shares`: the packages that share the cost of a source in `since <= time < until`, in equal parts, one row for
+  each. A subagent has no rows: those of its parent count for it.
+- `cost` is in USD, NULL if the model has no price.
+- All times are UTC in the form `2026-12-26T09:45:31.000000Z`, always with six digits, so that text compares as
+  time. An open start is `0001-01-01T00:00:00.000000Z`, an open end `9999-12-31T23:59:59.999999Z`.
+- `requests.number` counts from 1 in each source. `outputs.number` counts the results of tools in a source from 1.
+  `outputs.request` is the number of the request that first read the result.
+
+Write these in `store.py`, as the next package uses them. All dataclasses are frozen, their fields are the columns
+in the order above without `source_id`:
+
+    Source(id, kind, role, parent)
+    Share(source_id, since, until, package)          # with source_id
+    LedgerRequest(number, time, model, input, cache_read, write_5m, write_1h, output, cost)
+    ToolOutput(number, part, request, tool, characters, path, files)
+
+    Store.import_source(source, requests, outputs) -> None
+    Store.set_shares(source_id, since, until, packages) -> None
+    Store.import_session(sources, since, until, packages) -> None
+    Store.sources() -> list[Source]                  # ordered by id
+    Store.shares() -> list[Share]                    # ordered by source, since, package
+    Store.requests(source_id) -> list[LedgerRequest] # by number; empty for an unknown source
+    Store.outputs(source_id) -> list[ToolOutput]     # by number and part
+
+`import_source` replaces the requests and outputs of that source and keeps its shares. `set_shares` replaces the
+packages if the same period is there, and raises StoreError if another period of the source overlaps, with the text
+`the period overlaps the one from <since> to <until> of <source_id>`. Periods that only touch do not overlap.
+`import_session` takes a list of `(source, requests, outputs)`, the session first, and does everything in one
+transaction: all sources, then the shares of the first. After an error the ledger is as it was.
+
+# botbattery import <session> --package <name>... [--since T] [--until T]
+
+`--package` takes one or more names, may be repeated, and doubles count once. A name matches
+`[A-Za-z0-9][A-Za-z0-9._-]{0,99}`, a session ID `[A-Za-z0-9-]{1,100}`: it becomes part of a path. In this order:
+
+1. Check the arguments. Exactly one of the session and `--runs` is given; a session needs `--package`; `--runs`
+   takes none of the other options; a time must be readable; `since` must be before `until`.
+2. Find the logs with `project_log_dir(_repository())`. The main log is `<session>.jsonl`, those of the subagents
+   `<session>/subagents/agent-*.jsonl`. Without either: error `no session <id> in <folder>`. If only the main log is
+   gone, import the subagents, add the session as a source if it is not there, and keep the requests and outputs it has:
+   `import_source` would delete them, so this source must not go through it with less.
+   A subagent in the ledger whose log is gone stays as it is.
+3. Read each log. A message ID that an earlier log of the session had is left out, as `load_session` does.
+4. The whole session is stored, not only the period, so that later packages see what no package has. The period is
+   only in `shares`. If no request of the session or its subagents is in the period, it is an error that says so, and
+   nothing is stored: it is most likely a typing error.
+5. Store with `import_session`, then print, with the figures of the period last:
+   `imported session <id>: <n> logs, <n> requests, $<x.xx>; in the period <n> requests, $<x.xx>`
+
+# botbattery import --runs
+
+Every run of every task that has ended is imported, whatever its verdict, from
+`<data folder>/runs/<run ID>/transcript.jsonl` and never from the `logs` folder beside it, which the worker wrote.
+Its share is the task's ID as the package, for all time. Each run is a transaction of its own (`import_session` with
+one source), so a kill leaves whole runs, and the same command finishes the work. A run without a transcript, or
+with one over the bounds, is named on a line of its own, and the others go on. At the end print
+`imported <n> runs: <n> requests, $<x.xx>`, with 0 runs too, also if there is no database, which is then not created.
+
+Each event of a transcript is `{"seq", "time", "kind", "data"}`. Only the kind `acp.received` counts. Its `data` is
+one of these, and everything else is ignored:
+
+- `{"method": "_claude/sdkMessage", "params": {"message": M}}`, M being
+  `{"type": "stream_event", "event": E, "api_message_id": ID}`:
+  - E is `{"type": "message_start", "message": {"id": ID, "model": ..., "usage": U}}`: a new request at the event's
+    `time`. U has `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens` and
+    `cache_creation: {"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"}`. Cache writes that the split does not
+    explain count as 5-minute writes, as in `usage_report`.
+  - E is `{"type": "message_delta", "usage": {"output_tokens": N}}`: N replaces the output of request ID, whose start had
+    only a first count.
+- `{"id": ..., "result": {"stopReason": ..., "_meta": {"quota": {"model_usage": [{"model": ..., "token_count": {...}}]}}}}`: the
+  end of a turn, with the sums of this turn for each model: `inputTokens`, `cachedInputTokens` (read),
+  `cachedWriteTokens`, `outputTokens`. Claude Code makes one small request with Haiku that has no stream events, and an
+  old transcript has none at all. So for each model, what its sums have beyond the requests that started since
+  the end of the turn before becomes one more request at the time of this event, its writes as 5-minute writes.
+  Never less than zero for a count, and no request if all are zero. If a model of the turn's requests is not among
+  `model_usage`, add nothing for this turn, or tokens would count twice under two names.
+- `{"method": "session/update", "params": {"update": V}}` with V's `sessionUpdate` `tool_call` or `tool_call_update` and a
+  `toolCallId`. Later ones add to earlier ones: `_meta.claudeCode.toolName` is the tool, `rawInput` its input, and the first
+  `rawOutput`, text or a list of `{"type": "text", "text": ...}`, is its result.
+
+Then compare with `usage_totals(run).total`. If the four counts together differ, print
+`<run ID>: <n> tokens in the ledger, <n> in the usage table`. This is no error.
+
+# The results of tools
+
+In a session's log a line `{"type": "assistant", "message": {"id", "content": [...]}}` has blocks
+`{"type": "tool_use", "id", "name", "input"}`, and a line `{"type": "user", "message": {"content": [...]}}` has blocks
+`{"type": "tool_result", "tool_use_id", "content"}`, whose content is text or a list as above. One message has several
+lines with one ID, and results can stand between them. So in both kinds of log, the request that first read a result
+is the first one whose ID appears for the first time after the result. A result that no request read is not stored.
+`read_log` leaves out messages of the model `<synthetic>`: they read nothing. Take care that your numbers are those of the stored
+requests, also if a request was left out.
+
+- `characters` is the length of all its text; other blocks count as 0.
+- `tool` is the name if it matches `[A-Za-z0-9_.-]{1,100}`, else `other`; also if the call is unknown.
+- `path`: take the input's `file_path`, `path`, `notebook_path` and `command`, if they are text, each cut to 100,000 characters.
+  Remove `<repository root>/` and `/work/` (the folder of a worker), split at white space and at ``'"`=:;,|&<>()[]{}``, remove a
+  leading `./`, and keep the words that `git ls-files -z` lists, each once, in order. `files` is their number.
+  - None: one row, part 1, path NULL, files 0.
+  - One or more: one row for each, part 1, 2, 3, with the characters divided equally and the remainder on the first. More than
+    half of what sessions read comes from commands that name several files. More than 50 files: as for none.
+
+# Hostile logs
+
+Workers write part of what is in a log. For every log: only a regular file, not a link; at most 64 MiB and 1,000,000 lines,
+else the error `<path>: too large to import`. A line that is no JSON, nested too deeply (RecursionError), cut, or not of the
+shape above is skipped, never raised, whatever types its values have; lines that cannot be parsed are counted, and after the import
+`unreadable lines: <n>` is printed if there are any. A count that is no integer is 0, as in `read_log`. A count that is
+negative or over 10**12, and a request without a usable time, leave out that request, and `requests left out: <n>` is printed. A model name that does not match
+`[A-Za-z0-9._:/@-]{1,100}` is stored as `unknown`. For each model without a price print `no price for <model>: <n> requests`.
+No message, error or table ever holds other text from a log.
+
+# Tests
+
+Write each case as a test method of its own where you can, not as a subTest. For each: an upgrade from version 4 written out as SQL like `make_version_3`, with every old value kept, the backup, and the same
+schema as a new file (a test in `test_harness_store.py` uses version 5 as the unknown one: it is 6 now). Import twice gives the
+same tables, also after the log grew. The same period replaces its packages; two that touch; two that overlap change nothing.
+Subagents, their roles and a shared message ID. A main log that is gone, with its requests and outputs kept. A cut last line. An unknown model. No request in the period.
+Each kind of transcript event above; the extra request; a model name that `model_usage` does not have; two turns; a transcript without stream
+events; a killed run without a delta; a failed run; a run still open; a missing transcript; tokens that differ. A result between two lines
+of one message, a result nobody read, one path, three paths, a path in a command, an untracked path. Bad arguments, one by one. Each
+bound and each odd type. A made-up secret in a command, a result, a file path, a model name, a tool name with a space and an agent type
+is in no table (search the bytes of all rows, compare to a boolean) and not in the output. A kill between two runs, simulated with an
+exception.
+
+In README.md add a short section after "Approving a phase" with both forms, what is stored and what is not, and say under "Database upgrades"
+that `import` upgrades too.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the variables they need. You have
+about 40 tool calls and 35 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_ledger tests.test_harness_store`.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''

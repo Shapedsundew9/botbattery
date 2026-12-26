@@ -21,10 +21,13 @@ planned, and shrink to one line when done.
 | TB-14 | Handoff rendering: one role's accepted payload into the next role's brief | M3 | Done: `botbattery.review` |
 | TB-15 | Human approval points in the task state machine | M3 | Done: `botbattery.project`, `phase` and `approve`, the last one built by botbattery itself |
 | TB-16 | Dependency caches shared into workspaces without dirtying the tree hash | After M3 | Deferred: the worker image holds what the checks need |
-| TB-17 | Thrash and cache-loss rules, set from recorded runs | M4 | Deferred |
-| TB-18 | Read-only notebooks over the flight recorder | M4 | Deferred |
+| TB-17 | Thrash and cache-loss rules, set from recorded runs | M4 | Deferred: one lost cache in phase 4, too little to set a rule |
+| TB-18 | Read-only notebooks over the flight recorder | When a question needs one | Deferred: `explain` and `compare` answered those of M4 |
 | TB-19 | Keep the worker token out of the worker's reach, and limit its network | Before a worker reads untrusted code | Deferred: the user accepts the risk, unattended runs included (Q-5) |
 | TB-20 | Repeat spike 2 as an automatic check when the adapter or Claude Code changes version | Next version change | Deferred: versions stay pinned; `scripts/m3_trials.py settings` repeats it by hand |
+| TB-21 | Remove or move a wrong period of the usage ledger | When one is wrong | Open |
+| TB-22 | Check `approve` for two nits: a symlink that the phase turns into a folder may be refused falsely; a failed merge may give no reason | Next change of `approve` | Open, from reading the code only |
+| TB-23 | Clean text before its secrets are removed also in `cli.py`, `engine.py` and `phase.py`, where the order is still the other way | Next change of them | Open: a suspicion of the WP-4.4 review, no route for worker text found |
 
 ## Notes
 

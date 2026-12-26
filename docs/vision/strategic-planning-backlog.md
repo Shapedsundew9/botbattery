@@ -50,9 +50,9 @@ Only the next milestone has a detailed plan; later ones hold a goal, a gate and 
 ## Phase 4 (M4): Flight recorder
 
 - **Primary objective:** explain runs and compare models, using the transcripts saved since M2.
-- **Gate:** to be set from real questions raised during M3.
-- **Open questions:** is SQLite still enough, or do real queries justify Postgres and pgvector? Which notebooks get
-  used? What thresholds do recorded runs suggest for thrashing and cache loss?
+- **Gate:** the five conditions of the plan, all met on 26 December 2026. One check holds only in part, see the record.
+- **Answered:** SQLite is enough. No notebook was needed. One lost cache in the phase gives no threshold. The coder stays Sonnet.
+- **Plan and record:** [phase4-plan.md](phase4-plan.md), [phase4-decisions.md](phase4-decisions.md)
 - **Waiting on the user:** the Antigravity adapter and its spikes, until Gemini use is allowed.
 
 ## Backlog, not scheduled

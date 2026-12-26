@@ -531,10 +531,23 @@ class ApproveTests(FinishedCase):
         self.conflict(7)
         self.assertIn("f4.txt and 2 more", self.refused())
 
+    def test_a_conflict_that_names_no_file(self):
+        folder = self.repo / "d"
+        folder.mkdir()
+        (folder / "a").write_text("".join(f"a{number}\n" for number in range(20)))
+        (folder / "b").write_text("".join(f"b{number}\n" for number in range(20)))
+        phase_tests.commit_all(self.repo)
+        self.finish(files_turn(ORDER | {"one": {"d/c": "see\n"}}))
+        for old, new in (("d/a", "x/a"), ("d/b", "y/b")):
+            (self.repo / new).parent.mkdir()
+            git(self.repo, "mv", old, new)
+        phase_tests.commit_all(self.repo)
+        self.assertIn("the merge has conflicts: merge botbattery/p by hand", self.refused())
+
     def test_a_merge_that_fails(self):
         self.conflict()
         before = self.state()
-        with mock.patch.object(approve, "_conflicts", lambda repo, commit: []):
+        with mock.patch.object(approve, "_conflicts", lambda repo, commit: None):
             code, _, err = self.approve()
         self.assertEqual(code, 2)
         self.assertIn("merge", err)

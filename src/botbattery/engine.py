@@ -16,7 +16,7 @@ from typing import Any
 
 from botbattery import gate, review
 from botbattery.checks import CheckResult, CheckRunner, CheckStatus, run_checks
-from botbattery.containers import DockerError
+from botbattery.containers import DockerError, clean_output
 from botbattery.contract import (
     Contract,
     ContractError,
@@ -180,7 +180,7 @@ class Engine:
 
     def _attempt(self, task: Task, project: Project) -> None:
         """Make one run of a ready task."""
-        model = project.models.coder
+        model = task.coder_model or project.models.coder
         run_id = self.store.start_run(task.id, model=model)
         with self._recorder(run_id) as recorder:
             run = _Run(task, run_id, State.PREPARING, recorder, model=model, project=project)
@@ -595,8 +595,9 @@ class Engine:
             run.session = None
         self.stop_containers(run.id)
         workspace = Workspace(self.repo, self.data, run.id, run.task.base_commit)
-        reason = redact(end.reason, self.secrets)[:_MAX_REASON]  # no cut secret
-        saved = True
+        # Cleaned first: a character that is removed later may split a secret.
+        reason = redact(clean_output(end.reason), self.secrets)[:_MAX_REASON]  # no cut secret
+        saved, ref = True, None
         if workspace.judge.is_dir():
             try:
                 if run.state != State.PREPARING:  # else no worker has run
@@ -613,8 +614,20 @@ class Engine:
         if end.state == State.ACCEPTED and self.store.cancel_requested(run.task.id):
             reason += "; the cancel request came too late and was ignored"
         self._move(run, end.state, reason, interrupted=end.interrupted)
+        if end.state in (State.REJECTED, State.WAITING_HUMAN):
+            self._say_what_was_refused(run, ref)
         if saved:
             self._remove(run, workspace)
+
+    def _say_what_was_refused(self, run: _Run, ref: str | None) -> None:
+        """Report what the last review asked for, and how to see the saved work."""
+        if answer := self.store.last_answered_review(run.id):
+            self.report(f"{run.task.id}: review {answer.run_id} asked for:")
+            for finding in answer.findings:
+                line = clean_output(review.finding_line(finding))  # may split a secret
+                self.report(redact(f"- {line}", self.secrets))
+        if ref:
+            self.report(f"{run.task.id}: see the saved work with: git show {ref}")
 
     def _save_logs(self, run: _Run, workspace: Workspace) -> None:
         logs = self.data / "runs" / run.id / "logs"

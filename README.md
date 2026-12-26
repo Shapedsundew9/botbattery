@@ -63,6 +63,7 @@ in the state `waiting_human`. Look at the reason, then try again with `botbatter
 
 Accepted work is one commit on the branch `botbattery/<task>`, refused work is under
 `refs/harness/rejected/<run>`, and transcripts and check logs are in `.botbattery/runs/`.
+That is a Git ref, not a folder: see the work with `git show refs/harness/rejected/<run>`.
 Read the whole diff (`git log -p HEAD..botbattery/<task>`), tests included, before you merge
 with `git merge --no-ff botbattery/<task>`: the checks run tests the worker may have changed.
 
@@ -96,7 +97,9 @@ they were; `HEAD` may have moved. After Ctrl-C or a crash, run the same command 
 The phase stops and waits for you:
 
 - after every package, if `approval` is `package`: look at the work, then use `--continue`;
-- when a package waits for a human, or an exit check does not pass: `--continue` tries again;
+- when a package waits for a human, or an exit check does not pass: `--continue` tries again. A
+  package starts anew, without the refused work. What the last review asked for, and the
+  command that shows the work, are printed and are in the report;
 - when its branch cannot be created: remove what is in the way, then use `--continue`.
 
 A rejected or cancelled package rejects the phase. To cancel, use `botbattery cancel` with the
@@ -140,6 +143,67 @@ It refuses, before the text and again after the `yes`:
 Exit codes: 0 merged, or merged already; 1 not merged, as the answer was not `yes`; 2 refused or
 an error.
 
+### Importing token use
+
+```bash
+botbattery import <session> --package WP-1 WP-2 [--since 2026-12-26T09:00Z] [--until ...]
+botbattery import --runs
+```
+
+`import` copies token use into tables of `.botbattery/harness.db`, the ledger.
+
+The first form takes a Claude Code session of this repository and its subagents. The whole session
+is stored. `--package` names the packages that share the cost of the requests from `--since` up to,
+not including, `--until`, in equal parts. A time without a zone is UTC. Importing again replaces
+what was stored; the same period replaces its packages, and another period must not overlap it.
+
+The second form takes the transcript of every run that has ended. Its cost counts for its task.
+
+Stored are the time, model, token counts and cost of each request (cost at API list price), and for
+each result of a tool the tool's name, the length of the result and the files named in the call that
+Git tracks. Not stored are message content, the text of a command or a result, and any other path.
+
+### Explaining token use
+
+```bash
+botbattery explain                                        # everything in the ledger
+botbattery explain WP-1 WP-2 --since 2026-12-26T09:00Z --json
+```
+
+`explain` reads the ledger and changes nothing. A package gets an equal part of each request that
+it shares with others. Without names, requests of no package are listed as `(no package)`.
+
+- **Cost:** what each package cost, by role (lead, coder, reviewer, other), split into cache
+  writes, cache reads, input and output, and what went into runs that were not accepted.
+- **Context:** the sources by cost with their first and largest input, the characters that each
+  tool returned, and the ten files with the most characters and how often they were read again. A
+  result that names several files is divided equally among them.
+- **Cache:** by role, the tokens that had to be written to the cache again, after a wait longer
+  than the cache lives or for another reason, what that cost, and what writes and reads would have
+  cost with the other lifetime (five minutes or one hour).
+
+Costs are at API list price. If today's prices no longer match the stored costs, `explain` says to
+import again.
+
+### Running a task again and comparing
+
+```bash
+botbattery rerun add-login --coder <model>                # makes add-login-rerun-1
+botbattery compare add-login add-login-rerun-1 [--json]
+```
+
+`rerun` runs a task that has ended, or waits for a human, once more with another model for the
+coder. The new task has the same title, base commit, contract, prompt and limits, and a branch of
+its own. The settings are those of the base commit, so the reviewer's model stays. The first task,
+its runs and its branch stay as they are, and nothing is merged. After a kill, the same command
+goes on with the re-run that has not ended.
+
+`compare` sets the figures of tasks side by side, and names the recorded inputs that differ and
+those that are not recorded. It changes nothing and names no winner. For the number of requests,
+run `botbattery import --runs` first.
+
+One re-run is an indication and no proof: a model does not do the same twice.
+
 ### Waiting for quota
 
 Before each run, the harness reads the plan quota. If too little is left, or it cannot be read,
@@ -150,7 +214,8 @@ You can stop a waiting harness with Ctrl-C and run the same command later, or us
 
 ### Database upgrades
 
-A newer botbattery upgrades `.botbattery/harness.db` at the next `botbattery run`. It first
+A newer botbattery upgrades `.botbattery/harness.db` at the next `botbattery run`; `import`
+upgrades it too. It first
 writes a backup of the old database next to it, as `harness.db.v<old version>.bak`. `status` does not
 upgrade, and says so.
 

@@ -1,10 +1,14 @@
 """The `botbattery` command: run a task or a phase, show the tasks or a phase, approve a phase,
-cancel a task."""
+cancel a task, import token use into the ledger,
+explain what it says, run a task again with another model and compare tasks."""
 
 import argparse
 import contextlib
 import importlib.metadata
+import itertools
+import json
 import os
+import re
 import signal
 import sys
 import time
@@ -13,7 +17,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
-from botbattery import containers
+from botbattery import compare, containers, explain, ledger
 from botbattery.approve import (
     ApproveError,
     check_safe,
@@ -57,22 +61,27 @@ from botbattery.store import (
     HarnessRunning,
     Phase,
     PhaseState,
+    Source,
     State,
     Store,
     Task,
+    TaskConflict,
     UnknownPhase,
     UnknownTask,
     request_cancel,
 )
 from botbattery.worker import Worker
 from botbattery.workspace import (
+    BranchTaken,
     WorkspaceError,
     check_branch_free,
     git,
     merge_commit,
     resolve_base,
 )
+from tools.usage_report import parse_time, project_log_dir
 
+MAX_TASK_ID = 40  # as in a task file
 EXIT_ACCEPTED = 0
 EXIT_REFUSED = 1  # rejected, cancelled or interrupted
 EXIT_ERROR = 2
@@ -169,11 +178,14 @@ def _outcome(store: Store, repo: Path, task_id: str) -> int:
         return EXIT_ACCEPTED
     if task.state == State.WAITING_HUMAN:
         _say(f"waiting for a human: {reason}")
-        _say("look at the reason, then use run with --retry")
+        if task.rerun_of:  # `run --retry` needs a task file, which a re-run has not
+            _say("look at the reason; the same command starts a new re-run")
+        else:
+            _say("look at the reason, then use run with --retry")
         return EXIT_HUMAN
     if task.state == State.READY:
         _say(f"interrupted: {reason}")
-        _say("run the same command to try again")
+        _say("the same command goes on" if task.rerun_of else "run the same command to try again")
         return EXIT_REFUSED
     _say(f"{task.state}: {reason}")
     return EXIT_REFUSED
@@ -201,6 +213,41 @@ def _sigterm_as_interrupt() -> Iterator[None]:
         signal.signal(signal.SIGTERM, before)
 
 
+@contextlib.contextmanager
+def _harness(
+    config: Config,
+    project: Project,
+    repo: Path,
+    data: Path,
+    secrets: list[str],
+    build_worker: Callable[[Config, Project, Path], Worker],
+    build_check_runner: Callable[[Config, str], CheckRunner],
+    stop_containers: Callable[[str], None],
+    read_quota: Callable[[float, float], Reading],
+    sleep: Callable[[float], None],
+) -> Iterator[tuple[Store, Engine]]:
+    """Build the worker, open the store and yield it with an engine that has recovered."""
+    # Before anything is created: bad settings or a worker that may not be used stop here.
+    worker = build_worker(config, project, data)
+    if hasattr(worker, "secrets"):
+        secrets += worker.secrets()
+    data.mkdir(exist_ok=True)
+    with _open_store(data / DATABASE) as store, _sigterm_as_interrupt():
+        engine = Engine(
+            store, repo, data, worker, partial(build_check_runner, config),
+            stop_containers=stop_containers, read_quota=read_quota, sleep=sleep,
+            secrets=secrets, report=_say,
+        )
+        for line in engine.recover():
+            _say(f"recovery: {line}")
+        yield store, engine
+
+
+def _require_recovered(engine: Engine, task_id: str) -> None:
+    if reason := engine.unrecovered.get(task_id):
+        raise EngineError(f"the last run of {task_id} could not be recovered: {reason}")
+
+
 def _run(
     args: argparse.Namespace,
     secrets: list[str],
@@ -226,22 +273,12 @@ def _run(
                 return _not_run_again(store, repo, asked.id)
         if base is None and stored:
             base = stored.base_commit
-    # Before anything is created: bad settings or a worker that may not be used stop here.
     project = load_project(repo, resolve_base(repo, base))
-    worker = build_worker(config, project, data)
-    if hasattr(worker, "secrets"):
-        secrets += worker.secrets()
-    data.mkdir(exist_ok=True)
-    with _open_store(data / DATABASE) as store, _sigterm_as_interrupt():
-        engine = Engine(
-            store, repo, data, worker, partial(build_check_runner, config),
-            stop_containers=stop_containers, read_quota=read_quota, sleep=sleep,
-            secrets=secrets, report=_say,
-        )
-        for line in engine.recover():
-            _say(f"recovery: {line}")
-        if reason := engine.unrecovered.get(asked.id):
-            raise EngineError(f"the last run of {asked.id} could not be recovered: {reason}")
+    with _harness(
+        config, project, repo, data, secrets, build_worker, build_check_runner,
+        stop_containers, read_quota, sleep,
+    ) as (store, engine):
+        _require_recovered(engine, asked.id)
         task = _add_task(store, repo, asked)
         if task.state in FINAL_STATES:
             return _not_run_again(store, repo, task.id)
@@ -251,6 +288,92 @@ def _run(
             engine.retry(task.id)
         engine.run_task(task.id)
         return _outcome(store, repo, task.id)
+
+
+def _rerunnable(store: Store, repo: Path, task_id: str) -> Task:
+    """Return the task, if it may be run again."""
+    task = store.task(task_id)
+    if task.rerun_of:
+        raise EngineError(f"{task_id} is a re-run: run {task.rerun_of} again instead")
+    if task.state not in (*FINAL_STATES, State.WAITING_HUMAN):
+        raise EngineError(
+            f"{task_id} is {task.state}: only a task that has ended can be run again"
+        )
+    try:
+        resolve_base(repo, task.base_commit)
+    except WorkspaceError as error:
+        raise EngineError(
+            f"the base commit {task.base_commit} of {task_id} is not in this repository"
+        ) from error
+    return task
+
+
+def _open_rerun(store: Store, task_id: str, coder: str) -> Task | None:
+    """Return the re-run of the task with this coder that has not ended, or None."""
+    for other in store.tasks():
+        if (
+            other.rerun_of == task_id
+            and other.coder_model == coder
+            and other.state not in (*FINAL_STATES, State.WAITING_HUMAN)
+        ):
+            return other
+    return None
+
+
+def _new_rerun(store: Store, repo: Path, task: Task, coder: str) -> Task:
+    """Add a re-run under the first number whose ID and branch are free."""
+    # A branch `botbattery` would take every number. No branch has the name asked for
+    # here, so only that one can stop it.
+    check_branch_free(repo, "botbattery/.none")
+    known = {other.id for other in store.tasks()}
+    for number in itertools.count(1):
+        new_id = f"{task.id}-rerun-{number}"
+        if len(new_id) > MAX_TASK_ID:
+            raise EngineError(f"the ID {new_id} is longer than {MAX_TASK_ID} characters")
+        if new_id in known:
+            continue
+        branch = f"botbattery/{new_id}"
+        try:
+            check_branch_free(repo, branch)
+            return store.add_task(  # refuses the ID of a phase or of a package of one
+                new_id, title=task.title, base_commit=task.base_commit,
+                contract=task.contract, prompt=task.prompt, branch=branch,
+                limits=task.limits, rerun_of=task.id, coder_model=coder,
+            )
+        except (BranchTaken, TaskConflict):
+            continue
+
+
+def _rerun(
+    args: argparse.Namespace,
+    secrets: list[str],
+    config_path: Path,
+    build_worker: Callable[[Config, Project, Path], Worker],
+    build_check_runner: Callable[[Config, str], CheckRunner],
+    stop_containers: Callable[[str], None],
+    read_quota: Callable[[float, float], Reading],
+    sleep: Callable[[float], None],
+) -> int:
+    repo = _repository()
+    data = data_folder(repo)
+    if not (data / DATABASE).exists():
+        raise UnknownTask(f"no task {args.task_id!r}")
+    with _open_store(data / DATABASE) as store:
+        task = _rerunnable(store, repo, args.task_id)
+    config = load_config(config_path)
+    project = load_project(repo, task.base_commit)
+    with _harness(
+        config, project, repo, data, secrets, build_worker, build_check_runner,
+        stop_containers, read_quota, sleep,
+    ) as (store, engine):
+        rerun = _open_rerun(store, task.id, args.coder)
+        if rerun:
+            _require_recovered(engine, rerun.id)
+        else:
+            rerun = _new_rerun(store, repo, task, args.coder)
+        _say(f"rerun {rerun.id}: coder {args.coder}, reviewer {project.models.reviewer}")
+        engine.run_task(rerun.id)
+        return _outcome(store, repo, rerun.id)
 
 
 def _known_phase(database: Path, phase_id: str) -> Phase | None:
@@ -293,7 +416,8 @@ def _phase_outcome(
         if phase.state == PhaseState.WAITING_APPROVAL:
             say("look at the work, then run the same command with --continue")
         else:
-            say("look at the reason, then run the same command with --continue to try again")
+            say("look at the reason, and at the findings and the saved work in the report")
+            say("then run the same command with --continue: a refused package starts anew")
         code = EXIT_HUMAN
     say(f"report: {report}")
     return code
@@ -508,6 +632,198 @@ def _cancel(task_id: str) -> int:
     return EXIT_ACCEPTED
 
 
+def _figures(requests: Sequence) -> str:
+    cost = sum(request.cost or 0.0 for request in requests)
+    return f"{len(requests)} requests, ${cost:.2f}"
+
+
+def _say_tally(tally: ledger.Tally) -> None:
+    if tally.unreadable:
+        _say(f"unreadable lines: {tally.unreadable}")
+    if tally.left_out:
+        _say(f"requests left out: {tally.left_out}")
+    for model, count in sorted(tally.unpriced.items()):
+        _say(f"no price for {model}: {count} requests")
+
+
+def _time_option(option: str, text: str | None, default: str | None) -> str | None:
+    if text is None:
+        return default
+    time_ = ledger.format_time(parse_time(text))
+    if time_ is None:
+        raise ValueError(f"{option} is not an ISO-8601 time: {text!r}")
+    return time_
+
+
+def _tracked(repo: Path) -> set[str]:
+    """Return the paths that Git tracks; a name that is not UTF-8 cannot be stored."""
+    tracked = set()
+    for name in git(repo, "ls-files", "-z").split(b"\0"):
+        with contextlib.suppress(UnicodeDecodeError):
+            tracked.add(name.decode())
+    tracked.discard("")
+    return tracked
+
+
+def _import(args: argparse.Namespace) -> int:
+    if args.runs == (args.session is not None):
+        raise ValueError("give either a session or --runs")
+    if args.runs:
+        if args.package is not None or args.since is not None or args.until is not None:
+            raise ValueError("--runs takes no --package, --since or --until")
+        return _import_runs()
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,100}", args.session):
+        raise ValueError(f"not a session ID: {args.session!r}")
+    if not args.package:
+        raise ValueError("a session needs --package")
+    for name in args.package:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", name):
+            raise ValueError(f"not a package name: {name!r}")
+    since = _time_option("--since", args.since, ledger.OPEN_START)
+    until = _time_option("--until", args.until, ledger.OPEN_END)
+    if since >= until:
+        raise ValueError("--since must be before --until")
+    return _import_session(args.session, since, until, list(dict.fromkeys(args.package)))
+
+
+def _import_session(session: str, since: str, until: str, packages: list[str]) -> int:
+    repo = _repository()
+    folder = project_log_dir(str(repo))
+    main_log, subagent_logs = ledger.session_logs(folder, session)
+    if main_log is None and not subagent_logs:
+        raise ledger.LogError(f"no session {session} in {folder}")
+    data = data_folder(repo)
+    database = data / DATABASE
+    tally = ledger.Tally()
+    tracked = _tracked(repo)
+
+    def read_logs(main_requests: Sequence = ()) -> list:
+        return ledger.read_session(
+            session, main_log, subagent_logs, str(repo), tracked, tally, main_requests
+        )
+
+    def check_period(requests: Sequence) -> list:
+        chosen = [request for request in requests if since <= request.time < until]
+        if not chosen:
+            raise ledger.LogError(
+                f"no request of session {session} is in the period from {since} to {until};"
+                " nothing is stored"
+            )
+        return chosen
+
+    read = None
+    if not database.exists():  # nothing is created for an import that stores nothing
+        read = read_logs()
+        check_period([request for _, requests, _ in read for request in requests])
+        data.mkdir(exist_ok=True)
+    with _open_store(database) as store:
+        kept = store.requests(session) if main_log is None else []
+        sources = list(read_logs(kept) if read is None else read)
+        if main_log is None:  # what the ledger has of the main log stays
+            source = Source(session, "session", "lead", None)
+            sources.insert(0, (source, kept, store.outputs(session)))
+        requests = [request for _, part, _ in sources for request in part]
+        imported = {source.id for source, _, _ in sources}
+        for source in store.sources():
+            if source.parent == session and source.id not in imported:  # its log is gone
+                requests += store.requests(source.id)
+        chosen = check_period(requests)
+        store.import_session(sources, since, until, packages)
+    _say_tally(tally)
+    logs = len(subagent_logs) + (main_log is not None)
+    _say(
+        f"imported session {session}: {logs} logs, {_figures(requests)};"
+        f" in the period {_figures(chosen)}"
+    )
+    return EXIT_ACCEPTED
+
+
+def _import_runs() -> int:
+    repo = _repository()
+    data = data_folder(repo)
+    tally = ledger.Tally()
+    imported: list = []
+    runs = 0
+    if (data / DATABASE).exists():
+        tracked = _tracked(repo)
+        with _open_store(data / DATABASE) as store:
+            for task in store.tasks():
+                for run in store.runs(task.id):
+                    if run.ended_at is None:
+                        continue
+                    path = data / "runs" / run.id / "transcript.jsonl"
+                    try:
+                        requests, outputs = ledger.read_run(path, str(repo), tracked, tally)
+                    except FileNotFoundError:
+                        _say(f"{run.id}: no transcript")
+                        continue
+                    except ledger.LogError as error:
+                        _say(str(error))
+                        continue
+                    source = Source(run.id, "run", str(run.role), None)
+                    store.import_session(
+                        [(source, requests, outputs)],
+                        ledger.OPEN_START, ledger.OPEN_END, [task.id],
+                    )
+                    runs += 1
+                    imported += requests
+                    tokens = sum(
+                        r.input + r.cache_read + r.write_5m + r.write_1h + r.output
+                        for r in requests
+                    )
+                    used = store.usage_totals(run.id).total
+                    if tokens != used:
+                        _say(f"{run.id}: {tokens} tokens in the ledger, {used} in the usage table")
+    _say_tally(tally)
+    _say(f"imported {runs} runs: {_figures(imported)}")
+    return EXIT_ACCEPTED
+
+
+def _explain(args: argparse.Namespace) -> int:
+    since = _time_option("--since", args.since, None)
+    database = data_folder(_repository()) / DATABASE
+    document = explain.empty(since)
+    if database.exists():
+        with Store.open_readonly(database) as store:
+            document = explain.explain(store, args.package, since)
+    if explain.prices_changed(document):
+        print("the prices have changed since the import: import again", file=sys.stderr)
+    if args.json:
+        text = json.dumps(document)
+    elif document["total"]["requests"]:
+        text = explain.render(document)
+    else:
+        text = "nothing to explain"
+    _print_report(text)
+    return EXIT_ACCEPTED
+
+
+def _print_report(text: str) -> None:
+    try:  # not `_say`, which folds white space
+        print(text, flush=True)
+    except BrokenPipeError:  # the reader has enough, as with `| head`
+        # Or the flush at the exit of the interpreter fails again and says so.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def _compare(args: argparse.Namespace) -> int:
+    ids = list(dict.fromkeys(args.task_ids))
+    repo = _repository()
+    database = data_folder(repo) / DATABASE
+    if not database.exists():
+        raise UnknownTask(f"no task {ids[0]!r}")
+    with Store.open_readonly(database) as store:
+        document = compare.compare(store, repo, ids)
+    _print_report(json.dumps(document) if args.json else compare.render(document))
+    return EXIT_ACCEPTED
+
+
+def _model(text: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9._:/@-]{1,100}", text):
+        raise argparse.ArgumentTypeError(f"not a model name: {text!r}")
+    return text
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="botbattery", description="Give one coding task to one AI worker."
@@ -529,6 +845,24 @@ def _parser() -> argparse.ArgumentParser:
     approve.add_argument("phase_id")
     cancel = commands.add_parser("cancel", help="cancel a task")
     cancel.add_argument("task_id")
+    import_ = commands.add_parser("import", help="copy the token use of logs into the ledger")
+    import_.add_argument("session", nargs="?", help="ID of a Claude Code session")
+    import_.add_argument("--runs", action="store_true", help="import all runs that have ended")
+    import_.add_argument(
+        "--package", nargs="+", action="extend", help="packages that share the session's cost"
+    )
+    import_.add_argument("--since", help="start of the period, ISO-8601")
+    import_.add_argument("--until", help="end of the period, ISO-8601")
+    explain_ = commands.add_parser("explain", help="show what the ledger of token use says")
+    explain_.add_argument("package", nargs="*", help="packages to explain; all if none")
+    explain_.add_argument("--since", help="leave out requests before this time, ISO-8601")
+    explain_.add_argument("--json", action="store_true", help="print one JSON object")
+    rerun = commands.add_parser("rerun", help="run a task again with another model for the coder")
+    rerun.add_argument("task_id", metavar="task")
+    rerun.add_argument("--coder", required=True, type=_model, help="the coder's model")
+    compare_ = commands.add_parser("compare", help="set the results of tasks side by side")
+    compare_.add_argument("task_ids", metavar="task", nargs="+", help="at least two tasks")
+    compare_.add_argument("--json", action="store_true", help="print one JSON object")
     return parser
 
 
@@ -550,7 +884,10 @@ def main(
     reaches them.
     """
     try:
-        args = _parser().parse_args(argv)
+        parser = _parser()
+        args = parser.parse_args(argv)
+        if args.command == "compare" and len(set(args.task_ids)) < 2:
+            parser.error("compare needs at least two different tasks")
     except SystemExit as error:
         return error.code
     secrets: list[str] = []
@@ -563,7 +900,13 @@ def main(
             return _approve(args.phase_id, secrets, ask, is_terminal)
         if args.command == "cancel":
             return _cancel(args.task_id)
-        command = _phase if args.command == "phase" else _run
+        if args.command == "import":
+            return _import(args)
+        if args.command == "explain":
+            return _explain(args)
+        if args.command == "compare":
+            return _compare(args)
+        command = {"phase": _phase, "run": _run, "rerun": _rerun}[args.command]
         return command(
             args, secrets, config_path, build_worker, build_check_runner, stop_containers,
             read_quota, sleep,

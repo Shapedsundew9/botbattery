@@ -108,11 +108,12 @@ def check_safe(repo: Path, phase: Phase, branch: str, head: str) -> None:
         raise ApproveError("a merge is not finished: commit it or run git merge --abort")
     check_clean(repo)
     _check_hidden_files(repo, phase)
-    if files := _conflicts(repo, phase.commit_id):
+    if (files := _conflicts(repo, phase.commit_id)) is not None:
         named = ", ".join(_one_line(name) for name in files[:MAX_CONFLICTS_NAMED])
         more = len(files) - MAX_CONFLICTS_NAMED
+        place = f" in {named}{f' and {more} more' if more > 0 else ''}" if files else ""
         raise ApproveError(
-            f"the merge has conflicts in {named}{f' and {more} more' if more > 0 else ''}: "
+            f"the merge has conflicts{place}: "
             f"merge {phase.branch} by hand and resolve them"
         )
 
@@ -186,8 +187,11 @@ def _in_the_way(repo: Path, path: str, index: dict[str, str]) -> bool:
     return False
 
 
-def _conflicts(repo: Path, commit: str) -> list[str]:
-    """Return the files with conflicts in a merge of ``commit``, without doing it."""
+def _conflicts(repo: Path, commit: str) -> list[str] | None:
+    """Merge ``commit`` without changing anything: return None if clean, else the files.
+
+    Git names no file for some conflicts, such as a folder that was split in two by renames.
+    """
     try:
         git(repo, *_NO_MONITOR, "-c", "merge.directoryRenames=conflict", "merge-tree",
             "--write-tree", "--name-only", "--no-messages", "-z", "HEAD", commit)
@@ -196,7 +200,7 @@ def _conflicts(repo: Path, commit: str) -> list[str]:
             raise
         # The ID of the tree comes first.
         return [os.fsdecode(name) for name in error.output.split(b"\0")[1:-1]]
-    return []
+    return None
 
 
 def user_identity(repo: Path) -> dict[str, str]:

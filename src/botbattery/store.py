@@ -12,7 +12,7 @@ import os
 import secrets
 import sqlite3
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -132,7 +132,7 @@ PHASE_TRANSITIONS: dict[PhaseState, frozenset[PhaseState]] = {
 }
 
 _APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 6
 _BUSY_SECONDS = 5.0
 _CANCEL_BUSY_SECONDS = 2.0
 _HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
@@ -282,6 +282,51 @@ _STEPS: tuple[tuple[str, ...], ...] = (
             time TEXT NOT NULL
         )""",
     ),
+    (
+        # The ledger of token use.
+        """CREATE TABLE sources (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            role TEXT NOT NULL,
+            parent TEXT REFERENCES sources (id)
+        )""",
+        """CREATE TABLE shares (
+            source_id TEXT NOT NULL REFERENCES sources (id),
+            since TEXT NOT NULL,
+            until TEXT NOT NULL,
+            package TEXT NOT NULL,
+            PRIMARY KEY (source_id, since, package)
+        )""",
+        """CREATE TABLE requests (
+            source_id TEXT NOT NULL REFERENCES sources (id),
+            number INTEGER NOT NULL,
+            time TEXT NOT NULL,
+            model TEXT NOT NULL,
+            input INTEGER NOT NULL,
+            cache_read INTEGER NOT NULL,
+            write_5m INTEGER NOT NULL,
+            write_1h INTEGER NOT NULL,
+            output INTEGER NOT NULL,
+            cost REAL,
+            PRIMARY KEY (source_id, number)
+        )""",
+        """CREATE TABLE outputs (
+            source_id TEXT NOT NULL REFERENCES sources (id),
+            number INTEGER NOT NULL,
+            part INTEGER NOT NULL,
+            request INTEGER NOT NULL,
+            tool TEXT NOT NULL,
+            characters INTEGER NOT NULL,
+            path TEXT,
+            files INTEGER NOT NULL,
+            PRIMARY KEY (source_id, number, part)
+        )""",
+    ),
+    (
+        # A task that runs another task again, with another model for the coder.
+        "ALTER TABLE tasks ADD COLUMN rerun_of TEXT REFERENCES tasks (id)",
+        "ALTER TABLE tasks ADD COLUMN coder_model TEXT",
+    ),
 )
 
 
@@ -331,6 +376,8 @@ class Task:
     state: State
     created_at: str
     commit_id: str | None = None  # of the accepted work
+    rerun_of: str | None = None  # the task that this one runs again
+    coder_model: str | None = None  # None: that of the project
 
 
 @dataclass(frozen=True)
@@ -439,6 +486,54 @@ class Usage:
     def total(self) -> int:
         """Return the four token counts together."""
         return self.input_tokens + self.output_tokens + self.cache_read + self.cache_write
+
+
+@dataclass(frozen=True)
+class Source:
+    """A log whose token use is in the ledger: a session, a subagent or a run."""
+
+    id: str
+    kind: str
+    role: str
+    parent: str | None
+
+
+@dataclass(frozen=True)
+class Share:
+    """A package that shares the cost of a source in ``since <= time < until``."""
+
+    source_id: str
+    since: str
+    until: str
+    package: str
+
+
+@dataclass(frozen=True)
+class LedgerRequest:
+    """One request of a source. ``cost`` is in USD, None if the model has no price."""
+
+    number: int
+    time: str
+    model: str
+    input: int
+    cache_read: int
+    write_5m: int
+    write_1h: int
+    output: int
+    cost: float | None
+
+
+@dataclass(frozen=True)
+class ToolOutput:
+    """The result of a tool, or the share of one of the files that its call named."""
+
+    number: int
+    part: int
+    request: int
+    tool: str
+    characters: int
+    path: str | None
+    files: int
 
 
 def _now() -> str:
@@ -703,6 +798,8 @@ class Store:
         branch: str,
         limits: dict[str, Any],
         phase: str | None = None,
+        rerun_of: str | None = None,
+        coder_model: str | None = None,
     ) -> Task:
         """Add a task in state ready.
 
@@ -717,11 +814,13 @@ class Store:
             prompt,
             branch,
             json.dumps(limits, sort_keys=True),
+            rerun_of,
+            coder_model,
         )
         with _transaction(self._db):
             row = self._db.execute(
-                "SELECT title, base_commit, contract, prompt, branch, limits"
-                " FROM tasks WHERE id = ?",
+                "SELECT title, base_commit, contract, prompt, branch, limits, rerun_of,"
+                " coder_model FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
             if row is None:
@@ -739,8 +838,8 @@ class Store:
                     )
                 self._db.execute(
                     "INSERT INTO tasks (id, title, base_commit, contract, prompt,"
-                    " branch, limits, state, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " branch, limits, rerun_of, coder_model, state, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (task_id, *content, State.READY, _now()),
                 )
             elif tuple(row) != content:
@@ -1261,3 +1360,101 @@ class Store:
             phase_id,
         )
         return [PhaseCheck(**dict(row)) for row in rows]
+
+    # The ledger.
+
+    def import_source(
+        self, source: Source, requests: Sequence[LedgerRequest], outputs: Sequence[ToolOutput]
+    ) -> None:
+        """Replace the requests and outputs of a source; its shares stay."""
+        with _transaction(self._db):
+            self._put_source(source, requests, outputs)
+
+    def set_shares(
+        self, source_id: str, since: str, until: str, packages: Sequence[str]
+    ) -> None:
+        """Set the packages of a period. Raise `StoreError` if another period overlaps."""
+        with _transaction(self._db):
+            self._put_shares(source_id, since, until, packages)
+
+    def import_session(
+        self,
+        sources: Sequence[tuple[Source, Sequence[LedgerRequest], Sequence[ToolOutput]]],
+        since: str,
+        until: str,
+        packages: Sequence[str],
+    ) -> None:
+        """Import all sources and set the shares of the first, in one transaction."""
+        with _transaction(self._db):
+            for source, requests, outputs in sources:
+                self._put_source(source, requests, outputs)
+            self._put_shares(sources[0][0].id, since, until, packages)
+
+    def _put_source(
+        self, source: Source, requests: Sequence[LedgerRequest], outputs: Sequence[ToolOutput]
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO sources (id, kind, role, parent) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, role = excluded.role,"
+            " parent = excluded.parent",
+            astuple(source),
+        )
+        self._db.execute("DELETE FROM requests WHERE source_id = ?", (source.id,))
+        self._db.execute("DELETE FROM outputs WHERE source_id = ?", (source.id,))
+        self._db.executemany(
+            "INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [(source.id, *astuple(request)) for request in requests],
+        )
+        self._db.executemany(
+            "INSERT INTO outputs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(source.id, *astuple(output)) for output in outputs],
+        )
+
+    def _put_shares(
+        self, source_id: str, since: str, until: str, packages: Sequence[str]
+    ) -> None:
+        other = self._db.execute(
+            "SELECT since, until FROM shares WHERE source_id = ? AND since < ? AND until > ?"
+            " AND NOT (since = ? AND until = ?) ORDER BY since",
+            (source_id, until, since, since, until),
+        ).fetchone()
+        if other:
+            raise StoreError(
+                f"the period overlaps the one from {other['since']} to {other['until']}"
+                f" of {source_id}"
+            )
+        self._db.execute(
+            "DELETE FROM shares WHERE source_id = ? AND since = ? AND until = ?",
+            (source_id, since, until),
+        )
+        self._db.executemany(
+            "INSERT INTO shares VALUES (?, ?, ?, ?)",
+            [(source_id, since, until, package) for package in dict.fromkeys(packages)],
+        )
+
+    def sources(self) -> list[Source]:
+        """Return all sources of the ledger, ordered by ID."""
+        return [Source(**dict(row)) for row in self._rows("SELECT * FROM sources ORDER BY id")]
+
+    def shares(self) -> list[Share]:
+        """Return all shares, ordered by source, start and package."""
+        rows = self._rows("SELECT * FROM shares ORDER BY source_id, since, package")
+        return [Share(**dict(row)) for row in rows]
+
+    def requests(self, source_id: str) -> list[LedgerRequest]:
+        """Return the requests of a source by number."""
+        rows = self._rows(
+            "SELECT number, time, model, input, cache_read, write_5m, write_1h, output, cost"
+            " FROM requests WHERE source_id = ? ORDER BY number",
+            source_id,
+        )
+        return [LedgerRequest(**dict(row)) for row in rows]
+
+    def outputs(self, source_id: str) -> list[ToolOutput]:
+        """Return the results of tools of a source by number and part."""
+        rows = self._rows(
+            "SELECT number, part, request, tool, characters, path, files"
+            " FROM outputs WHERE source_id = ? ORDER BY number, part",
+            source_id,
+        )
+        return [ToolOutput(**dict(row)) for row in rows]

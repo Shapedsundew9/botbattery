@@ -52,7 +52,7 @@ Pattern = Annotated[str, AfterValidator(_pattern)]
 Line = Annotated[str, Field(min_length=1), AfterValidator(_no_control_characters)]
 EnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 Text = Annotated[str, Field(min_length=1), AfterValidator(_no_nul)]
-Minutes = Annotated[int, Field(ge=1, le=30)]
+Minutes = Annotated[int, Field(ge=1, le=60)]
 Turns = Annotated[int, Field(ge=1, le=60)]
 Tokens = Annotated[int, Field(ge=1, le=10**12)]
 
