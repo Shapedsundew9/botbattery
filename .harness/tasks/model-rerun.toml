@@ -1,0 +1,111 @@
+id = "model-rerun"
+title = "Add botbattery rerun and compare"
+contract = "coding"
+prompt = '''
+Add two commands. `botbattery rerun <task> --coder <model>` runs a recorded task again with another model for the coder.
+`botbattery compare <task> <task>... [--json]` sets the results of tasks side by side.
+
+It is the last package of the phase. Do not build: a choice of the winner, a retry of failed tasks with a stronger model, several runs at once,
+a command that merges a re-run. For a reviewer: their absence is not a defect of this package.
+
+Files you may change: `src/botbattery/compare.py` (new), `src/botbattery/store.py`, `src/botbattery/engine.py`, `src/botbattery/cli.py`,
+`tests/test_harness_compare.py` (new), `tests/test_harness_engine.py`, `tests/test_harness_store.py`, `README.md`.
+
+# What exists (read only what you need)
+
+- `store.py`: `Task`, `Store.add_task` (the same ID with the same content returns the task, with other content it raises TaskConflict; an
+  ID of a phase or of a package that a phase holds raises it too), `task`, `tasks`, `runs(task_id)`, `usage_totals(run_id)` (its `cost` is None if a
+  part is unknown), `known_cost(run_id)`, `latest_review(run_id)` with `answer` and `findings`, each a dict with `severity`,
+  `requests(source_id)`: the requests of a run in the ledger, empty if it was not imported. `_STEPS` and `_SCHEMA_VERSION`, now 5.
+  `FINAL_STATES`: accepted, rejected, cancelled.
+- `engine.py`: `Engine._attempt` takes the model from `project.models.coder` and stores it in the run. `_resume` takes the stored one. The reviewer's
+  model comes from the project in `_one_review`. `_prepare` builds a `TaskFile` of the task, so an ID must fit `[a-z0-9-]{1,40}`.
+- `cli.py`: `_run` runs a task: it reads the project settings of the base commit, builds the worker, opens the store, recovers, adds the task,
+  runs it and prints the outcome with `_outcome`. Its hints name the `run` command.
+- `contract.py`: `read_committed(git_dir, base, path, kind) -> bytes`, `ContractError`. `workspace.py`: `resolve_base`,
+  `check_branch_free(repo, branch)`, which raises BranchTaken, `WorkspaceError`.
+
+# Schema version 6, as one new step
+
+    ALTER TABLE tasks ADD COLUMN rerun_of TEXT REFERENCES tasks (id)
+    ALTER TABLE tasks ADD COLUMN coder_model TEXT
+
+`Task` gets `rerun_of: str | None = None` and `coder_model: str | None = None` as its last fields, `add_task` two keyword arguments of the same names with
+None as default. They belong to the content that a second `add_task` is compared with.
+
+# botbattery rerun <task> --coder <model>
+
+`--coder` is required and matches `[A-Za-z0-9._:/@-]{1,100}`. In this order:
+
+1. Find the task. Errors, all with exit code 2 and before anything is changed:
+   - `no task '<id>'`, also if there is no database, which is not created;
+   - a task that is itself a re-run: `<id> is a re-run: run <rerun_of> again instead`;
+   - a task that is neither final nor `waiting_human`: `<id> is <state>: only a task that has ended can be run again`;
+   - a base commit that the repository no longer has: `the base commit <commit> of <id> is not in this repository`.
+2. If a re-run of this task with the same coder's model is there that has not ended (neither final nor `waiting_human`), go on with that one: the same command
+   after a kill finishes the work.
+3. Otherwise make a new task `<task>-rerun-<n>`, with the smallest n from 1 whose ID no task, phase or package has and whose branch is
+   free. If the ID has over 40 characters, it is an error. It has the title, base commit, contract, prompt and limits of the task word for word, the branch
+   `botbattery/<new ID>`, `rerun_of` and `coder_model`.
+4. Run it as `run` does: the settings of the base commit, the accepted risk, the worker built before anything is created, recovery first, the wait for
+   quota, SIGTERM, the lock (exit code 4), the secrets removed. Share the code with `_run` in place of copying it. Recovery can end an open re-run or make it
+   ready again, so decide step 2 after it. Print the new ID before the run starts: `rerun <new ID>: coder <model>, reviewer <model>`.
+5. Print the outcome, with the exit codes of `run`. For `waiting_human` do not tell the user to use `run --retry`, which needs a task file: say
+   `the same command starts a new re-run`. For `ready` say that the same command goes on.
+
+The first task, its runs and its branch stay as they are, and nothing is merged. The coder's model is `task.coder_model` if set, else that of the
+project, in every attempt: after a kill, after a wait for quota, after a recovery. The reviewer's stays that of the project.
+
+A re-run belongs to no phase, so `show` and `approve` refuse it with `no phase '<id>'`: test this, there is nothing to build. `status` shows it like any task.
+
+# botbattery compare <task> <task>... [--json]
+
+At least two different tasks, else a usage error. An unknown task is an error, `no task '<id>'`. It opens the database read-only and changes nothing. With
+`--json` print one object with exactly these keys:
+
+    {"tasks": [{"task": id, "rerun_of": id or null, "coder": [models], "reviewer": [models], "outcome": state, "reason": text or null,
+                "coder_runs": n, "failed_runs": n, "reviews": n, "check_repairs": n, "review_repairs": n,
+                "findings": {"must_fix": n, "should_fix": n, "nit": n}, "requests": n or null, "minutes": x,
+                "tokens": n, "coder_tokens": n, "cost": x or null, "known_cost": x, "coder_cost": x or null}],
+     "differences": [{"input": name, "values": {id: text}}],
+     "not_recorded": [text]}
+
+- Tasks are in the order asked for. `reason` is that of the last event, null for an accepted task. `coder` and `reviewer` are the models of the runs, each once, sorted.
+- All runs count, failed and interrupted ones too. `failed_runs` are the coder's runs that ended with another verdict than `accepted`; a run still open is not one.
+- `findings` counts the newest submission of every review. The severities are those above; look in `review.py` for the names and use what is there.
+- `requests` is the number of requests in the ledger over all runs, null if one of the runs has none there. Then the text says
+  `run botbattery import --runs first to see the requests`.
+- `minutes` is the time from the start to the end of each coder's run, summed; it includes checks and reviews, and the text says so. An open run counts as 0.
+- `tokens` and `cost` are over all runs, `coder_tokens` and `coder_cost` only over the coder's. A cost is null if a part is unknown; `known_cost` is the known part.
+- `differences` names every recorded input that is not the same for all tasks, in this order and by these names: `base commit`, `contract` (its name), `contract file`,
+  `project file`, `prompt`, `limits`, `coder`, `reviewer`. The two files are `.harness/contracts/<contract>.toml` and `.harness/project.toml` at each task's base commit. For the
+  files and the prompt the value is the first 12 characters of the SHA-256 of the bytes, `(missing)` if the file or its commit is gone. Never print the
+  prompt. A limit is shown as JSON with sorted keys. No difference: an empty list.
+- `not_recorded` is always these: `the version of the worker image, with Claude Code and its adapter`, `the version of botbattery`,
+  `the image name in this machine's settings`.
+
+The text without `--json` has a row for each figure and a column for each task, then `Different inputs:` and `Not recorded:`. No winner is named. Text from the database can
+hold control characters, as reasons come from workers: escape them (`review.visible`) and cut a reason to 200 characters.
+
+# Tests
+
+Write each case as a test method of its own where you can, not as a subTest. For `rerun`, with the helpers of `tests/test_harness_cli.py` (`CliCase.command`, a fake worker): the new task has everything of the first but ID, branch and model; the worker
+is started with the new coder's model and the reviewer with the project's; the first task, its runs and its branch are unchanged; a second re-run gets number 2; an
+ID or a branch that is taken; a name that is too long; each error above changes no table and no ref; an unknown task without a database; a rejected first task; a re-run
+that is rejected; the project's risk not accepted; `show` and `approve` refuse the re-run.
+In `tests/test_harness_engine.py`, with the helpers that kill a harness there: a kill while the coder works, then recovery and another attempt, uses the task's model
+again; the same after the plan limit.
+In `tests/test_harness_store.py`: the upgrade from version 5, written out as SQL like the ones there, keeps every value and gives the schema of a new file; `add_task` with
+another `coder_model` is a conflict. A test there uses a version that is not known yet: raise it to 7.
+For `compare`: the exact keys; a task with a rejected and an accepted run; an interrupted one; repairs and findings of two reviews, one of which submitted twice; an unknown cost;
+requests with and without the ledger; the same inputs; another base commit; a contract file that differs under the same name; a missing base commit; one task, the same task twice
+and an unknown one; a control character in a reason; the prompt is not in the output; three tasks; the database is unchanged.
+
+In README.md add a short section after the one about `explain`, with both commands, and that one re-run is an indication and no proof.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the variables they need. You have
+about 40 tool calls and 35 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_compare tests.test_harness_store`, and single classes of
+`tests.test_harness_engine`, which is slow as a whole.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''
