@@ -1,6 +1,7 @@
 # Phase 3 Execution Plan: Use It on Itself
 
-Status: approved by the user, 25 December 2026. Not started. Progress and choices go to `phase3-decisions.md`, which WP-3.1 creates.
+Status: **done**, 26 December 2026: all six packages are built and the gate of §4.2 is passed. Approved by the user on 25 December 2026. Results, choices and costs are in
+[phase3-decisions.md](phase3-decisions.md).
 
 ## 1. Executive Summary & Deliverables Mapping
 
@@ -303,12 +304,12 @@ least one pause of the five-hour window.
 
 ### 4.1 Verification Checklist
 
-- [ ] All work package tests and automated checks passing.
-- [ ] Today's database upgraded without loss.
-- [ ] All trials of WP-3.5 passed, a real quota pause among them.
-- [ ] No container labelled `botbattery.run` and no clone left behind.
-- [ ] The token is in no record, and nothing was pushed.
-- [ ] `.shared/` and `.devcontainer/` are unchanged, except by the user.
+- [x] All work package tests and automated checks passing.
+- [x] Today's database upgraded without loss.
+- [x] All trials of WP-3.5 passed, a real quota pause among them.
+- [x] No container labelled `botbattery.run` and no clone left behind.
+- [x] The token is in no record, and nothing was pushed.
+- [x] `.shared/` and `.devcontainer/` are unchanged, except by the user.
 
 ### 4.2 Gate / Milestone Demonstration
 
