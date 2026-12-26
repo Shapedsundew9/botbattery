@@ -16,7 +16,7 @@ Files you may change: `src/botbattery/compare.py` (new), `src/botbattery/store.p
 - `store.py`: `Task`, `Store.add_task` (the same ID with the same content returns the task, with other content it raises TaskConflict; an
   ID of a phase or of a package that a phase holds raises it too), `task`, `tasks`, `runs(task_id)`, `usage_totals(run_id)` (its `cost` is None if a
   part is unknown), `known_cost(run_id)`, `latest_review(run_id)` with `answer` and `findings`, each a dict with `severity`,
-  `requests(source_id)`: the requests of a run in the ledger, empty if it was not imported. `_STEPS` and `_SCHEMA_VERSION`, now 5.
+  `requests(source_id)`: the requests of a run in the ledger, empty if it was not imported, but also if the run made none. `_STEPS` and `_SCHEMA_VERSION`, now 5.
   `FINAL_STATES`: accepted, rejected, cancelled.
 - `engine.py`: `Engine._attempt` takes the model from `project.models.coder` and stores it in the run. `_resume` takes the stored one. The reviewer's
   model comes from the project in `_one_review`. `_prepare` builds a `TaskFile` of the task, so an ID must fit `[a-z0-9-]{1,40}`.
@@ -73,7 +73,8 @@ At least two different tasks, else a usage error. An unknown task is an error, `
 - Tasks are in the order asked for. `reason` is that of the last event, null for an accepted task. `coder` and `reviewer` are the models of the runs, each once, sorted.
 - All runs count, failed and interrupted ones too. `failed_runs` are the coder's runs that ended with another verdict than `accepted`; a run still open is not one.
 - `findings` counts the newest submission of every review. The severities are those above; look in `review.py` for the names and use what is there.
-- `requests` is the number of requests in the ledger over all runs, null if one of the runs has none there. Then the text says
+- `requests` is the number of requests in the ledger over all runs, null if one of the runs is no source there
+  (`Store.sources()`): a run that died early is a source with 0 requests. Then the text says
   `run botbattery import --runs first to see the requests`.
 - `minutes` is the time from the start to the end of each coder's run, summed; it includes checks and reviews, and the text says so. An open run counts as 0.
 - `tokens` and `cost` are over all runs, `coder_tokens` and `coder_cost` only over the coder's. A cost is null if a part is unknown; `known_cost` is the known part.
@@ -89,7 +90,8 @@ hold control characters, as reasons come from workers: escape them (`review.visi
 
 # Tests
 
-Write each case as a test method of its own where you can, not as a subTest. For `rerun`, with the helpers of `tests/test_harness_cli.py` (`CliCase.command`, a fake worker): the new task has everything of the first but ID, branch and model; the worker
+Write each case as a test method of its own where you can, not as a subTest. A test of an error has everything else valid, so that only that error can stop
+the command, and checks the message: in an earlier package a test of errors passed with the checks removed. For `rerun`, with the helpers of `tests/test_harness_cli.py` (`CliCase.command`, a fake worker): the new task has everything of the first but ID, branch and model; the worker
 is started with the new coder's model and the reviewer with the project's; the first task, its runs and its branch are unchanged; a second re-run gets number 2; an
 ID or a branch that is taken; a name that is too long; each error above changes no table and no ref; an unknown task without a database; a rejected first task; a re-run
 that is rejected; the project's risk not accepted; `show` and `approve` refuse the re-run.

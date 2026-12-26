@@ -22,7 +22,8 @@ Not `store.py`: what you need is there.
   compare as text. `cost` is None for a model without a price. An output that names several files is stored in several parts, with
   its characters divided equally among them; `files` is their number, and 0 with path None if it names none.
   `outputs.request` is the number of the request that first read it.
-- `ledger.py` may have a function that writes a time in the ledger's form. Use it for `--since`.
+- `cli._time_option(option, text, default)` returns a time in the ledger's form and raises for text that is no time; `ledger.OPEN_START` is the
+  time of an open start. In the document `since` is null if the option is not given.
 - `tools.usage_report`: `PRICES[prefix]` is (input, 5-minute write, 1-hour write, cache read, output) in USD per million tokens,
   for models whose name starts with the prefix; `HAIKU_LONG_PRICES` replaces that of `claude-haiku-5-5` for a request with
   more than `HAIKU_LONG_LIMIT` input tokens, cached ones included. `parse_time`.
@@ -103,7 +104,8 @@ A closed pipe, as with `| head`, prints no traceback.
 
 # Tests
 
-Write each case as a test method of its own where you can, not as a subTest. Write a small ledger with `Store.import_session`, with round numbers of tokens, and work out the expected sums by hand in the test, not with the code
+Write each case as a test method of its own where you can, not as a subTest. A test of an error has everything else valid, so that only that error can
+stop the command, and checks the message: in the last package a test of errors passed with the checks removed. Write a small ledger with `Store.import_session`, with round numbers of tokens, and work out the expected sums by hand in the test, not with the code
 under test. For each: two packages that share a session in one period, and a third in the next; a subagent of a shared session; a request without a
 package; `--since` between two requests; a failed run, an accepted one and a review; a model without a price, alone and with others; Haiku above and below its limit; an output in
 three parts; a file read again in one source and in two; more than ten files; a gap of 300 seconds and one of 301 with five-minute caching, and of 3600 and 3601
@@ -111,7 +113,7 @@ with one-hour caching; written again without a wait; 999 and 1,000 tokens writte
 an unknown package; no database; an empty ledger; an old database, whose error says what to do; the exact keys of the JSON; that the parts of COST add up to the
 stored cost; a control character in a package's name; that the database file is unchanged and no other file appears beside it but SQLite's own.
 
-In README.md add a short section after the one about `import`, with an example of the command and what the three parts say.
+In README.md add a short section after "Importing token use", with an example of the command and what the three parts say.
 
 Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the variables they need. You have
 about 40 tool calls and 35 minutes. Run only the tests you need:
