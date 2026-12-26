@@ -9,6 +9,9 @@ Progress of [phase4-plan.md](phase4-plan.md), and the choices made while buildin
 | WP-4.0 | **Done** | $0.87 | $1.10, cap $1.50 |
 | Three briefs, attacked and repaired once | **Done** | $3.20 | $5.40 |
 | WP-4.1, phase `flight-1` | **Merged** (`3ac32fe`), first run, one repair after review, 20 minutes | $1.68 | $3.30 |
+| WP-4.2, `usage-explain` | **Accepted**, first run, no repair | $0.79 | $3.30 |
+| WP-4.3, `model-rerun` | **Finished by hand** (DEC-4.6) | $1.36 + $1.10 | $3.30 |
+| Showing findings and saved work of a refused run | **Done**, not planned | $1.14 | none |
 | Start, proof, corrections, this record | **Done** | about $1 | $0.70 |
 
 **Proof of step 0 (§5.1):** $3.20 / 3 + $1.68 = **$2.75**, about $3.10 with a third of the corrections. Limit $5.20, phase 3 $6.50. The saving is there: go on.
@@ -36,6 +39,7 @@ Phase 3, WP-3.1 to 3.6 in order: `26226ea1-dccc-4b3b-9ff8-8b3db155314e`, `30eb24
 | DEC-4.3 | A turn's tokens that no message event shows become one more request | Each worker's session makes a hidden Haiku request; the oldest run has no events at all |
 | DEC-4.4 | A period without a request is refused | Most likely a typing error |
 | DEC-4.5 | Cache loss has one written rule | By it, five-minute caching would have cost the leads $21.13 for writes; by hand it was $20.80 |
+| DEC-4.6 | WP-4.3 is finished on the branch `flight-2-by-hand`; phase `flight-2` stays `waiting_human` | Its second review asked only for a test. `--continue` would have built it all again. Decided by the user |
 
 ## Learned for `flight-2`
 

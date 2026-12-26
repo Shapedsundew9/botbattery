@@ -13,7 +13,7 @@ from unittest import mock
 
 from botbattery import engine as engine_module
 from botbattery.checks import CheckResult, CheckStatus
-from botbattery.containers import DockerError
+from botbattery.containers import DockerError, clean_output
 from botbattery.engine import Engine, EngineError
 from botbattery.project import ProjectError
 from botbattery.quota import Reading
@@ -585,6 +585,46 @@ class InterruptedTests(Case):
         self.restart().recover()
         self.assertEqual(self.store.task("t").state, State.ACCEPTED)
         self.assert_clean()
+
+
+class TaskModelTests(Case):
+    """A task that names the coder's model, as a re-run does."""
+
+    def add_task(self, **limits):
+        super().add_task()
+        self.store.add_task(
+            "u", title="Title", base_commit=self.base, contract="code", prompt="Do it.",
+            branch="botbattery/u", limits={}, rerun_of="t", coder_model="other",
+        )
+
+    def models(self):
+        return [session.spec.model for session in self.worker.sessions]
+
+    def test_after_a_kill_and_recovery_the_model_is_the_tasks(self):
+        def turn(number, session):
+            raise Crash
+
+        self.worker.turn = turn
+        with self.assertRaises(Crash):
+            self.engine.run_task("u")
+        self.worker.turn = good_turn
+        self.restart().recover()
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
+        self.assertEqual(self.models(), ["other", "other"])
+        self.assertEqual(
+            [run.model for run in self.store.runs("u")], ["other", "other", "r"]
+        )
+
+    def test_after_the_plan_limit_the_model_is_the_tasks(self):
+        def turn(number, session):
+            if len(self.worker.sessions) == 1:
+                return TurnResult(StopReason.PLAN_LIMIT)
+            return good_turn(number, session)
+
+        self.worker.turn = turn
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
+        self.assertEqual(self.models(), ["other", "other"])
+        self.assertEqual([session.spec.model for session in self.worker.reviews], ["r"])
 
 
 class TakenAndKeptTests(Case):
@@ -1182,6 +1222,19 @@ class ReviewTests(Case):
         self.assertEqual(said[2], f"t: see the saved work with: git show {ref}")
         self.assertFalse([line for line in self.lines if "the first" in line])
         self.assertIn("work.txt", git(self.repo, "show", ref).decode())
+
+    def test_a_secret_split_by_an_invisible_character_is_not_printed(self):
+        self.reviewer(verdict("changes", finding(text="a s3c\x01ret, s3c\u200bret")))
+        self.assert_refused(self.run_task(), "after the repair")
+        self.assertIn("a [redacted], [redacted]", "\n".join(self.lines))
+        self.assertNotIn("s3cret", clean_output("\n".join(self.lines)))
+
+    def test_a_blocked_worker_cannot_print_a_split_secret(self):
+        def turn(number, session):
+            session.submit(submission([], "blocked", "no s3c\x01ret"))
+
+        self.assert_refused(self.run_task(turn), "blocked: no [redacted]")
+        self.assertNotIn("s3cret", clean_output("\n".join(self.lines)))
 
     def test_accepted_work_says_nothing_of_a_repaired_finding(self):
         self.reviewer(verdict("changes", finding()), verdict())

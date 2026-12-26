@@ -132,7 +132,7 @@ PHASE_TRANSITIONS: dict[PhaseState, frozenset[PhaseState]] = {
 }
 
 _APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 _BUSY_SECONDS = 5.0
 _CANCEL_BUSY_SECONDS = 2.0
 _HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
@@ -322,6 +322,11 @@ _STEPS: tuple[tuple[str, ...], ...] = (
             PRIMARY KEY (source_id, number, part)
         )""",
     ),
+    (
+        # A task that runs another task again, with another model for the coder.
+        "ALTER TABLE tasks ADD COLUMN rerun_of TEXT REFERENCES tasks (id)",
+        "ALTER TABLE tasks ADD COLUMN coder_model TEXT",
+    ),
 )
 
 
@@ -371,6 +376,8 @@ class Task:
     state: State
     created_at: str
     commit_id: str | None = None  # of the accepted work
+    rerun_of: str | None = None  # the task that this one runs again
+    coder_model: str | None = None  # None: that of the project
 
 
 @dataclass(frozen=True)
@@ -791,6 +798,8 @@ class Store:
         branch: str,
         limits: dict[str, Any],
         phase: str | None = None,
+        rerun_of: str | None = None,
+        coder_model: str | None = None,
     ) -> Task:
         """Add a task in state ready.
 
@@ -805,11 +814,13 @@ class Store:
             prompt,
             branch,
             json.dumps(limits, sort_keys=True),
+            rerun_of,
+            coder_model,
         )
         with _transaction(self._db):
             row = self._db.execute(
-                "SELECT title, base_commit, contract, prompt, branch, limits"
-                " FROM tasks WHERE id = ?",
+                "SELECT title, base_commit, contract, prompt, branch, limits, rerun_of,"
+                " coder_model FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
             if row is None:
@@ -827,8 +838,8 @@ class Store:
                     )
                 self._db.execute(
                     "INSERT INTO tasks (id, title, base_commit, contract, prompt,"
-                    " branch, limits, state, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " branch, limits, rerun_of, coder_model, state, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (task_id, *content, State.READY, _now()),
                 )
             elif tuple(row) != content:
