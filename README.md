@@ -163,6 +163,28 @@ Stored are the time, model, token counts and cost of each request (cost at API l
 each result of a tool the tool's name, the length of the result and the files named in the call that
 Git tracks. Not stored are message content, the text of a command or a result, and any other path.
 
+### Explaining token use
+
+```bash
+botbattery explain                                        # everything in the ledger
+botbattery explain WP-1 WP-2 --since 2026-12-26T09:00Z --json
+```
+
+`explain` reads the ledger and changes nothing. A package gets an equal part of each request that
+it shares with others. Without names, requests of no package are listed as `(no package)`.
+
+- **Cost:** what each package cost, by role (lead, coder, reviewer, other), split into cache
+  writes, cache reads, input and output, and what went into runs that were not accepted.
+- **Context:** the sources by cost with their first and largest input, the characters that each
+  tool returned, and the ten files with the most characters and how often they were read again. A
+  result that names several files is divided equally among them.
+- **Cache:** by role, the tokens that had to be written to the cache again, after a wait longer
+  than the cache lives or for another reason, what that cost, and what writes and reads would have
+  cost with the other lifetime (five minutes or one hour).
+
+Costs are at API list price. If today's prices no longer match the stored costs, `explain` says to
+import again.
+
 ### Waiting for quota
 
 Before each run, the harness reads the plan quota. If too little is left, or it cannot be read,

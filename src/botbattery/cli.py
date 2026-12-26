@@ -1,9 +1,11 @@
 """The `botbattery` command: run a task or a phase, show the tasks or a phase, approve a phase,
-cancel a task, import token use into the ledger."""
+cancel a task, import token use into the ledger and
+explain what it says."""
 
 import argparse
 import contextlib
 import importlib.metadata
+import json
 import os
 import re
 import signal
@@ -14,7 +16,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
-from botbattery import containers, ledger
+from botbattery import containers, explain, ledger
 from botbattery.approve import (
     ApproveError,
     check_safe,
@@ -526,7 +528,7 @@ def _say_tally(tally: ledger.Tally) -> None:
         _say(f"no price for {model}: {count} requests")
 
 
-def _time_option(option: str, text: str | None, default: str) -> str:
+def _time_option(option: str, text: str | None, default: str | None) -> str | None:
     if text is None:
         return default
     time_ = ledger.format_time(parse_time(text))
@@ -659,6 +661,29 @@ def _import_runs() -> int:
     return EXIT_ACCEPTED
 
 
+def _explain(args: argparse.Namespace) -> int:
+    since = _time_option("--since", args.since, None)
+    database = data_folder(_repository()) / DATABASE
+    document = explain.empty(since)
+    if database.exists():
+        with Store.open_readonly(database) as store:
+            document = explain.explain(store, args.package, since)
+    if explain.prices_changed(document):
+        print("the prices have changed since the import: import again", file=sys.stderr)
+    if args.json:
+        text = json.dumps(document)
+    elif document["total"]["requests"]:
+        text = explain.render(document)
+    else:
+        text = "nothing to explain"
+    try:  # not `_say`, which folds white space
+        print(text, flush=True)
+    except BrokenPipeError:  # the reader has enough, as with `| head`
+        # Or the flush at the exit of the interpreter fails again and says so.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return EXIT_ACCEPTED
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="botbattery", description="Give one coding task to one AI worker."
@@ -688,6 +713,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     import_.add_argument("--since", help="start of the period, ISO-8601")
     import_.add_argument("--until", help="end of the period, ISO-8601")
+    explain_ = commands.add_parser("explain", help="show what the ledger of token use says")
+    explain_.add_argument("package", nargs="*", help="packages to explain; all if none")
+    explain_.add_argument("--since", help="leave out requests before this time, ISO-8601")
+    explain_.add_argument("--json", action="store_true", help="print one JSON object")
     return parser
 
 
@@ -724,6 +753,8 @@ def main(
             return _cancel(args.task_id)
         if args.command == "import":
             return _import(args)
+        if args.command == "explain":
+            return _explain(args)
         command = _phase if args.command == "phase" else _run
         return command(
             args, secrets, config_path, build_worker, build_check_runner, stop_containers,
