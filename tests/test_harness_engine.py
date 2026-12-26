@@ -587,6 +587,46 @@ class InterruptedTests(Case):
         self.assert_clean()
 
 
+class TaskModelTests(Case):
+    """A task that names the coder's model, as a re-run does."""
+
+    def add_task(self, **limits):
+        super().add_task()
+        self.store.add_task(
+            "u", title="Title", base_commit=self.base, contract="code", prompt="Do it.",
+            branch="botbattery/u", limits={}, rerun_of="t", coder_model="other",
+        )
+
+    def models(self):
+        return [session.spec.model for session in self.worker.sessions]
+
+    def test_after_a_kill_and_recovery_the_model_is_the_tasks(self):
+        def turn(number, session):
+            raise Crash
+
+        self.worker.turn = turn
+        with self.assertRaises(Crash):
+            self.engine.run_task("u")
+        self.worker.turn = good_turn
+        self.restart().recover()
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
+        self.assertEqual(self.models(), ["other", "other"])
+        self.assertEqual(
+            [run.model for run in self.store.runs("u")], ["other", "other", "r"]
+        )
+
+    def test_after_the_plan_limit_the_model_is_the_tasks(self):
+        def turn(number, session):
+            if len(self.worker.sessions) == 1:
+                return TurnResult(StopReason.PLAN_LIMIT)
+            return good_turn(number, session)
+
+        self.worker.turn = turn
+        self.assertEqual(self.engine.run_task("u"), State.ACCEPTED)
+        self.assertEqual(self.models(), ["other", "other"])
+        self.assertEqual([session.spec.model for session in self.worker.reviews], ["r"])
+
+
 class TakenAndKeptTests(Case):
     def test_a_taken_branch_rejects(self):
         git(self.repo, "branch", "botbattery/t")

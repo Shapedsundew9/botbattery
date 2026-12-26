@@ -459,7 +459,7 @@ class FailureTests(StoreTestCase):
 
         def newer() -> None:
             Store.open(self.path).close()
-            database("PRAGMA user_version = 6")
+            database("PRAGMA user_version = 7")
 
         def older() -> None:
             Store.open(self.path).close()
@@ -651,7 +651,7 @@ class UpgradeTests(StoreTestCase):
                     [sys.executable, "-c", code, str(self.path), text or ""], timeout=30
                 )
                 self.assertEqual(done.returncode, -signal.SIGKILL)
-                self.assertEqual(schema(self.path)[2], (5,) if name == "after" else (1,))
+                self.assertEqual(schema(self.path)[2], (6,) if name == "after" else (1,))
                 if name != "after":
                     self.assertEqual(contents(self.path), self.old)
                 self.assert_old(self.backup)
@@ -688,7 +688,7 @@ class SecondUpgradeTests(StoreTestCase):
         store.close()
         new = contents(self.path)
         self.assertEqual(new.pop("runs"), [(*row, 0, None) for row in old.pop("runs")])
-        self.assertEqual(new.pop("tasks"), [(*row, None) for row in old.pop("tasks")])
+        self.assertEqual(new.pop("tasks"), [(*row, None, None, None) for row in old.pop("tasks")])
         self.assertEqual(new.pop("receipts"), [(*row, "[]") for row in old.pop("receipts")])
         self.assertEqual(new, old)
         self.assertEqual(schema(self.folder / "state.db.v2.bak")[2], (2,))
@@ -728,7 +728,7 @@ class ThirdUpgradeTests(StoreTestCase):
         self.assertEqual(store.latest_review("run-1").answer, "approve")
         store.close()
         new = contents(self.path)
-        self.assertEqual(new.pop("tasks"), [(*row, None) for row in old.pop("tasks")])
+        self.assertEqual(new.pop("tasks"), [(*row, None, None, None) for row in old.pop("tasks")])
         self.assertEqual(new.pop("receipts"), [(*row, "[]") for row in old.pop("receipts")])
         self.assertEqual(new, old)
         self.assertEqual(schema(self.folder / "state.db.v3.bak")[2], (3,))
@@ -784,12 +784,80 @@ class FourthUpgradeTests(StoreTestCase):
         store = self.open_store()
         self.assertEqual(store.sources(), [])
         store.close()
-        self.assertEqual(values(self.path), old)
+        new = values(self.path)
+        self.assertEqual(new.pop("tasks"), [(*row, None, None) for row in old["tasks"]])
+        self.assertEqual(new, {name: rows for name, rows in old.items() if name != "tasks"})
         backup = self.folder / "state.db.v4.bak"
         self.assertEqual(schema(backup)[2], (4,))
         self.assertEqual(values(backup), old)
         Store.open(self.folder / "new.db").close()
         self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+def make_version_5(path: Path) -> None:
+    """A database of version 5: version 4 and the fourth step, written out."""
+    make_version_4(path)
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("""
+            CREATE TABLE sources (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, role TEXT NOT NULL,
+                parent TEXT REFERENCES sources (id));
+            CREATE TABLE shares (
+                source_id TEXT NOT NULL REFERENCES sources (id), since TEXT NOT NULL,
+                until TEXT NOT NULL, package TEXT NOT NULL,
+                PRIMARY KEY (source_id, since, package));
+            CREATE TABLE requests (
+                source_id TEXT NOT NULL REFERENCES sources (id), number INTEGER NOT NULL,
+                time TEXT NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL,
+                cache_read INTEGER NOT NULL, write_5m INTEGER NOT NULL,
+                write_1h INTEGER NOT NULL, output INTEGER NOT NULL, cost REAL,
+                PRIMARY KEY (source_id, number));
+            CREATE TABLE outputs (
+                source_id TEXT NOT NULL REFERENCES sources (id), number INTEGER NOT NULL,
+                part INTEGER NOT NULL, request INTEGER NOT NULL, tool TEXT NOT NULL,
+                characters INTEGER NOT NULL, path TEXT, files INTEGER NOT NULL,
+                PRIMARY KEY (source_id, number, part));
+            INSERT INTO sources VALUES ('s', 'run', 'coder', NULL);
+            INSERT INTO shares VALUES ('s', '0', '9', 'a');
+            INSERT INTO requests VALUES ('s', 1, 't0', 'm', 1, 2, 3, 4, 5, 0.5);
+            INSERT INTO outputs VALUES ('s', 1, 1, 1, 'Read', 7, 'f', 1);
+            PRAGMA user_version = 5;
+        """)
+
+
+class FifthUpgradeTests(StoreTestCase):
+    def test_version_5_keeps_every_value_and_gets_the_schema_of_a_new_file(self):
+        make_version_5(self.path)
+        tables = (
+            *TABLES, "reviews", "phases", "phase_tasks", "phase_events", "phase_checks",
+            "sources", "shares", "requests", "outputs",
+        )
+
+        def values(path):
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                return {name: db.execute(f"SELECT * FROM {name}").fetchall() for name in tables}
+
+        old = values(self.path)
+        store = self.open_store()
+        self.assertEqual({(t.rerun_of, t.coder_model) for t in store.tasks()}, {(None, None)})
+        store.close()
+        new = values(self.path)
+        self.assertEqual(new.pop("tasks"), [(*row, None, None) for row in old["tasks"]])
+        self.assertEqual(new, {name: rows for name, rows in old.items() if name != "tasks"})
+        backup = self.folder / "state.db.v5.bak"
+        self.assertEqual(schema(backup)[2], (5,))
+        self.assertEqual(values(backup), old)
+        Store.open(self.folder / "new.db").close()
+        self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+class RerunStoreTests(StoreTestCase):
+    def test_another_coder_model_is_a_conflict(self):
+        store = self.store_with_task()
+        added = store.add_task("b", **TASK, rerun_of="a", coder_model="x")
+        self.assertEqual(store.add_task("b", **TASK, rerun_of="a", coder_model="x"), added)
+        with self.assertRaisesRegex(TaskConflict, "other content"):
+            store.add_task("b", **TASK, rerun_of="a", coder_model="y")
 
 
 class PhaseStoreTests(StoreTestCase):

@@ -180,7 +180,7 @@ class Engine:
 
     def _attempt(self, task: Task, project: Project) -> None:
         """Make one run of a ready task."""
-        model = project.models.coder
+        model = task.coder_model or project.models.coder
         run_id = self.store.start_run(task.id, model=model)
         with self._recorder(run_id) as recorder:
             run = _Run(task, run_id, State.PREPARING, recorder, model=model, project=project)

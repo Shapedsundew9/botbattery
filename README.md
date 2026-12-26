@@ -185,6 +185,25 @@ it shares with others. Without names, requests of no package are listed as `(no 
 Costs are at API list price. If today's prices no longer match the stored costs, `explain` says to
 import again.
 
+### Running a task again and comparing
+
+```bash
+botbattery rerun add-login --coder <model>                # makes add-login-rerun-1
+botbattery compare add-login add-login-rerun-1 [--json]
+```
+
+`rerun` runs a task that has ended, or waits for a human, once more with another model for the
+coder. The new task has the same title, base commit, contract, prompt and limits, and a branch of
+its own. The settings are those of the base commit, so the reviewer's model stays. The first task,
+its runs and its branch stay as they are, and nothing is merged. After a kill, the same command
+goes on with the re-run that has not ended.
+
+`compare` sets the figures of tasks side by side, and names the recorded inputs that differ and
+those that are not recorded. It changes nothing and names no winner. For the number of requests,
+run `botbattery import --runs` first.
+
+One re-run is an indication and no proof: a model does not do the same twice.
+
 ### Waiting for quota
 
 Before each run, the harness reads the plan quota. If too little is left, or it cannot be read,
