@@ -1,6 +1,7 @@
 # Botbattery
 
-Gives one coding task to one AI worker in a container, checks the work itself, and commits it on a branch of its own.
+Gives one coding task to one AI worker in a container, checks the work itself, has a second worker review it, and commits
+it on a branch of its own.
 
 The design and the plans are in [docs/vision](docs/vision), and the result of the last milestone is in
 [run-report.md](docs/vision/run-report.md).
@@ -14,9 +15,36 @@ docker build --label botbattery.run=1 --tag botbattery-worker - < docker/worker.
 ```
 
 **Token risk:** the worker can read its own token and, with an open network, send it away.
-To accept that, set `accept_token_risk = "the worker can read its own token"` in
-`~/.config/botbattery/config.toml`. The token goes in `~/.config/botbattery/worker-token`,
-mode 0600, one `CLAUDE_CODE_OAUTH_TOKEN=...` line.
+To accept that, set `accept_token_risk = "the worker can read its own token"` in the project's
+`.harness/project.toml` and commit it. The harness reads the token from the variable
+`BOTBATTERY_WORKER_TOKEN` in its own environment:
+
+```bash
+read -rs BOTBATTERY_WORKER_TOKEN && export BOTBATTERY_WORKER_TOKEN  # paste the token
+```
+
+Your own file `~/.config/botbattery/config.toml` has one key, `image` (default `botbattery-worker`).
+
+### Project settings
+
+`.harness/project.toml` holds what the project decides. It is read from the task's base commit,
+so commit it. Unknown keys are errors.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `models.coder` | none, required | the model that does the work |
+| `models.reviewer` | none, required | the model that reviews the work |
+| `repairs.checks` | 1 | repairs after failed checks, 0 to 5 |
+| `repairs.review` | 1 | repairs after a review, 0 to 5 |
+| `quota.five_hour` | 20 | no run starts with this percentage or less of the five-hour limit left |
+| `quota.week` | 10 | the same for the week |
+| `quota.interval_seconds` | 600 | seconds between two readings while waiting, 60 to 86400 |
+| `quota.plan_limit_rounds` | 3 | runs in a row that may end at the plan limit before a human must look, 1 to 100 |
+| `approval` | `phase` | `phase`, or `package` to have a phase stop after every package |
+| `accept_token_risk` | none | the text above, to allow a Claude worker |
+| `tests` | `["tests/**"]` | where the tests are; the report of a phase names the changed ones |
+
+### Running a task
 
 The contract (`.harness/contracts/`) must be committed, as it is read from the base commit:
 
@@ -26,10 +54,105 @@ botbattery status                                  # show all tasks
 botbattery cancel version-option                   # cancel a task
 ```
 
+Work that passed its checks is judged by a fresh reviewer: a second worker with its own container, its own clone and the
+reviewer's model. It approves or asks for changes. The worker of the task then gets the findings, its repair passes the
+checks again, and a new reviewer judges it. A reviewer that gives no answer is replaced once.
+
+Refused work (checks or a review that still object after the repairs, a blocked worker, a reached limit) leaves the task
+in the state `waiting_human`. Look at the reason, then try again with `botbattery run <task file> --retry`.
+
 Accepted work is one commit on the branch `botbattery/<task>`, refused work is under
 `refs/harness/rejected/<run>`, and transcripts and check logs are in `.botbattery/runs/`.
 Read the whole diff (`git log -p HEAD..botbattery/<task>`), tests included, before you merge
 with `git merge --no-ff botbattery/<task>`: the checks run tests the worker may have changed.
+
+### Running a phase
+
+A phase runs several tasks in order, each on the commit of the one before, without you in between.
+Its file names the task files, as paths from the repository root, and the exit checks, which have
+the form of the checks of a contract:
+
+```toml
+id = "approval"
+title = "Approval step"
+tasks = [".harness/tasks/a.toml", ".harness/tasks/b.toml"]
+
+[[checks]]
+name = "unit"
+command = ["python", "-m", "unittest", "discover", "-s", "tests"]
+timeout_seconds = 900
+```
+
+```bash
+botbattery phase .harness/phases/approval.toml             # start it, or go on after a stop
+botbattery phase .harness/phases/approval.toml --continue  # go on with a phase that waits
+```
+
+A new phase starts at `HEAD` and needs a clean working tree. The phase file, the task files, the
+contracts and the settings are read from that commit, so commit them. A task of a phase has no
+`base`, and no ID may be in use. To go on, the phase file and the task files must still be as
+they were; `HEAD` may have moved. After Ctrl-C or a crash, run the same command again.
+
+The phase stops and waits for you:
+
+- after every package, if `approval` is `package`: look at the work, then use `--continue`;
+- when a package waits for a human, or an exit check does not pass: `--continue` tries again;
+- when its branch cannot be created: remove what is in the way, then use `--continue`.
+
+A rejected or cancelled package rejects the phase. To cancel, use `botbattery cancel` with the
+task ID of the package. After the last package the exit checks run on its commit; if all pass,
+the branch `botbattery/<phase>` is created there.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | accepted |
+| 1 | rejected |
+| 2 | error |
+| 3 | waiting for you |
+| 4 | another harness is running |
+| 130 | stopped |
+
+Each time the phase stops or ends, `report.md` and `report.json` are written to
+`.botbattery/phases/<phase>/`: each package with its outcome, changed tests, the worker's
+decisions, runs, checks, tokens and cost, and whether the transcripts are whole. A cost or count
+that is not known is shown as unknown or incomplete.
+
+### Approving a phase
+
+```bash
+botbattery show approval     # read what the finished phase would bring
+botbattery approve approval  # read it, type yes, and it is merged
+```
+
+`show` prints the phase's commits, the changed files and the whole diff. Changed tests come first:
+the checks of the phase ran with them, so a weakened test can make wrong work pass.
+
+`approve` prints the same and merges with `--no-ff` into the checked-out branch, only after a typed
+`yes`. The merge commit has your own name. No hook of the repository runs and nothing is pushed.
+It refuses, before the text and again after the `yes`:
+
+- input that is not a terminal, a detached `HEAD`, or no `user.name` or `user.email`;
+- a phase branch that is gone or not at the accepted commit, or a `HEAD` without the phase's base;
+- a tree that is not clean, or an unfinished merge;
+- files marked `assume-unchanged`, changed paths marked `skip-worktree`, or ignored files in the way;
+- a merge with conflicts.
+
+Exit codes: 0 merged, or merged already; 1 not merged, as the answer was not `yes`; 2 refused or
+an error.
+
+### Waiting for quota
+
+Before each run, the harness reads the plan quota. If too little is left, or it cannot be read,
+the task is parked in the state `waiting_quota`. The harness keeps running and reads again after
+each interval, without end. A run that hits the plan limit saves its work and is parked too; after
+`quota.plan_limit_rounds` such runs in a row the task waits for a human instead.
+You can stop a waiting harness with Ctrl-C and run the same command later, or use `cancel`.
+
+### Database upgrades
+
+A newer botbattery upgrades `.botbattery/harness.db` at the next `botbattery run`. It first
+writes a backup of the old database next to it, as `harness.db.v<old version>.bak`. `status` does not
+upgrade, and says so.
 
 ## Project Structure
 

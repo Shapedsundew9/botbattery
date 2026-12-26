@@ -1,0 +1,17 @@
+# Settings of this project for botbattery, read from the task's base commit.
+approval = "phase"  # or "package": a phase then stops after every package
+accept_token_risk = "the worker can read its own token"
+tests = ["tests/**"]  # the report of a phase names the changed ones
+
+[models]
+coder = "claude-sonnet-5-6"
+reviewer = "claude-sonnet-5-6"
+
+[repairs]
+checks = 1  # repairs after checks that fail
+review = 1  # repairs after a review that asks for changes
+
+[quota]
+five_hour = 20  # no run starts with this percentage or less left
+week = 10
+interval_seconds = 600

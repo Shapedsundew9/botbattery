@@ -113,6 +113,8 @@ def run_step(step):
         if '"accepted": false' in answer["content"][0]["text"]:
             for other in step.get("if_refused", []):
                 run_step(other)
+    elif "tools" in step:  # the tools as the server describes them
+        notes.append(mcp("tools/list", {})["tools"])
     elif "request" in step:
         notes.append(ask(step["request"], step.get("params", {})))
     elif "text" in step:
@@ -121,6 +123,18 @@ def run_step(step):
         update("tool_call", toolCallId=step["tool_call"], rawInput={})
     elif "usage" in step:
         state["usage"] = step["usage"]
+    elif "meta" in step:  # the `_meta` of this prompt's result
+        state["meta"] = step["meta"]
+    elif "fail" in step:  # answer this prompt with this error
+        state["error"] = step["fail"]
+    elif "notify" in step:
+        for _ in range(step.get("times", 1)):
+            send({"method": step["notify"], "params": step.get("params", {})})
+    elif "stream" in step:  # an event of the model's stream, as the adapter passes it on
+        message = {"type": "stream_event", "parent_tool_use_id": step.get("parent"),
+                   "event": step["stream"]}
+        send({"method": "_claude/sdkMessage", "params": {
+            "sessionId": step.get("session", state["session"]), "message": message}})
     elif "sleep" in step:
         pause(step["sleep"])
     elif "exit" in step:
@@ -173,11 +187,14 @@ def main():
         if method == "initialize":
             result = {"protocolVersion": 1, "agentCapabilities": {}}
         elif method == "session/new":
+            if line := os.environ.get("FAKE_STARTUP_LINE"):  # sent during the start-up
+                write(line.encode() + b"\n")
             state["server"] = params["mcpServers"][0]["serverId"]
             os.chdir(params["cwd"])
             result = {"sessionId": state["session"]}
         elif method == "session/prompt":
             state["cancelled"], state["notes"], state["prompt"] = False, [], message["id"]
+            state["meta"] = state["error"] = None
             for step in json.loads(params["prompt"][0]["text"]):
                 if state["cancelled"] and not state["ignore_cancel"]:
                     break
@@ -188,8 +205,13 @@ def main():
                 receive()
             stop = "cancelled" if state["cancelled"] else "end_turn"
             result = {"stopReason": stop, "usage": state["usage"]}
+            if state["meta"] is not None:
+                result["_meta"] = state["meta"]
         if "id" in message and method:
-            send({"id": message["id"], "result": result})
+            if method == "session/prompt" and state["error"] is not None:
+                send({"id": message["id"], "error": state["error"]})
+            else:
+                send({"id": message["id"], "result": result})
         for line in state.pop("after", []):
             write(line.encode() + b"\n")
 

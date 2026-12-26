@@ -48,6 +48,8 @@ def _pattern(value: str) -> str:
 
 
 Name = Annotated[str, Field(pattern=f"^{_NAME}$")]
+Pattern = Annotated[str, AfterValidator(_pattern)]
+Line = Annotated[str, Field(min_length=1), AfterValidator(_no_control_characters)]
 EnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 Text = Annotated[str, Field(min_length=1), AfterValidator(_no_nul)]
 Minutes = Annotated[int, Field(ge=1, le=30)]
@@ -55,11 +57,13 @@ Turns = Annotated[int, Field(ge=1, le=60)]
 Tokens = Annotated[int, Field(ge=1, le=10**12)]
 
 
-class _Strict(BaseModel):
+class Strict(BaseModel):
+    """A model of a TOML file: no other keys, no conversion of types."""
+
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
 
-class Limits(_Strict):
+class Limits(Strict):
     """What one run may use."""
 
     minutes: Minutes
@@ -67,7 +71,7 @@ class Limits(_Strict):
     tokens: Tokens
 
 
-class TaskLimits(_Strict):
+class TaskLimits(Strict):
     """Limits of a task file, which may only lower those of the contract."""
 
     minutes: Minutes | None = None
@@ -75,7 +79,7 @@ class TaskLimits(_Strict):
     tokens: Tokens | None = None
 
 
-class TaskFile(_Strict):
+class TaskFile(Strict):
     """A task as the user wrote it. ``base`` None means ``HEAD``."""
 
     id: Name
@@ -86,7 +90,7 @@ class TaskFile(_Strict):
     limits: TaskLimits = TaskLimits()
 
 
-class Check(_Strict):
+class Check(Strict):
     """One command the harness runs to judge the work."""
 
     name: Text
@@ -102,16 +106,20 @@ def _unique_names(checks: list[Check]) -> list[Check]:
     return checks
 
 
-class Contract(_Strict):
+Checks = Annotated[list[Check], Field(min_length=1), AfterValidator(_unique_names)]
+
+
+class Contract(Strict):
     """The rules of a repository for one kind of task."""
 
     version: Annotated[int, Field(ge=1, le=1)]
     limits: Limits
-    checks: Annotated[list[Check], Field(min_length=1), AfterValidator(_unique_names)]
-    protected: list[Annotated[str, AfterValidator(_pattern)]] = []
+    checks: Checks
+    protected: list[Pattern] = []
 
 
-def _parse[Model: _Strict](model: type[Model], data: bytes, source: str) -> Model:
+def parse_toml[Model: BaseModel](model: type[Model], data: bytes, source: str) -> Model:
+    """Read TOML into ``model``; ``source`` names it in the ContractError."""
     try:
         values: dict[str, Any] = tomllib.loads(data.decode())
     except (ValueError, RecursionError) as error:  # ValueError also for a huge integer
@@ -132,7 +140,7 @@ def load_task(path: Path) -> TaskFile:
         data = Path(path).read_bytes()
     except OSError as error:
         raise ContractError(f"cannot read the task file {path}: {error.strerror}") from error
-    return _parse(TaskFile, data, f"task file {path}")
+    return parse_toml(TaskFile, data, f"task file {path}")
 
 
 def load_contract(git_dir: Path, base: str, name: str) -> Contract:
@@ -143,17 +151,22 @@ def load_contract(git_dir: Path, base: str, name: str) -> Contract:
     if not re.fullmatch(_NAME, name):
         raise ContractError(f"not a contract name: {name!r}")
     path = f".harness/contracts/{name}.toml"
+    return parse_toml(Contract, read_committed(git_dir, base, path, "contract"), path)
+
+
+def read_committed(git_dir: Path, base: str, path: str, kind: str) -> bytes:
+    """Return the bytes of the file ``path`` of the commit ``base``. Raises ContractError."""
     try:
         entry = git(git_dir, "ls-tree", "-l", "--full-tree", "--end-of-options", base, "--", path)
         fields = entry.split(maxsplit=4)
         if not fields or fields[0] not in (b"100644", b"100755"):
-            raise ContractError(f"the base commit has no contract file {path}")
+            raise ContractError(f"the base commit has no {kind} file {path}")
         if int(fields[3]) > MAX_CONTRACT_BYTES:
             raise ContractError(f"{path} is over {MAX_CONTRACT_BYTES} bytes")
         data = git(git_dir, "cat-file", "blob", fields[2].decode())
     except WorkspaceError as error:
         raise ContractError(f"cannot read {path}: {error}") from error
-    return _parse(Contract, data, path)
+    return data
 
 
 def run_limits(task: TaskFile, contract: Contract) -> Limits:
@@ -168,8 +181,13 @@ def run_limits(task: TaskFile, contract: Contract) -> Limits:
 
 def protected_changes(contract: Contract, changed_files: Iterable[str]) -> list[str]:
     """Return the changed files the worker was not allowed to change."""
-    patterns = (*_ALWAYS_PROTECTED, *contract.protected)
+    return matching((*_ALWAYS_PROTECTED, *contract.protected), changed_files)
+
+
+def matching(patterns: Iterable[str], paths: Iterable[str]) -> list[str]:
+    """Return the paths that match one of the patterns."""
+    patterns = tuple(patterns)
     return [
-        path for path in changed_files
+        path for path in paths
         if any(PurePosixPath(path).full_match(p, case_sensitive=False) for p in patterns)
     ]

@@ -9,13 +9,14 @@ description = "Give one coding task to one AI worker, check the work, and commit
 requires-python = ">=3.14"
 dependencies = [
     "pydantic>=2.13,<3",
+    "agent-client-protocol==1.1.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest",
 ]
-spikes = ["agent-client-protocol==1.1.0", "mcp==2.4.1"]
+spikes = ["mcp==2.4.1"]
 
 [project.scripts]
 botbattery = "botbattery.cli:main"

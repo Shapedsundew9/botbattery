@@ -4,7 +4,6 @@ import contextlib
 import json
 import os
 import re
-import stat
 import subprocess
 import time
 import unicodedata
@@ -18,15 +17,12 @@ from botbattery.worker import Handlers, TurnResult, WorkerError, WorkerSpec
 LABEL = "botbattery.run=1"
 RUN_LABEL = "botbattery.run-id"
 RUN_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}")
-TOKEN_FILE = Path("~/.config/botbattery/worker-token")
 TOKEN_RISK = "the worker can read its own token"
-_TOKEN_NAME = "CLAUDE_CODE_OAUTH_TOKEN"
-_MAX_TOKEN_FILE = 4096
+_TOKEN_SOURCE = "BOTBATTERY_WORKER_TOKEN"  # in the harness's environment
+_TOKEN_NAME = "CLAUDE_CODE_OAUTH_TOKEN"  # in the worker's
 _DOCKER_TIMEOUT = 60.0  # seconds for one short Docker command
 _REMOVE_TRIES = 10
 _CONFIG_FOLDER = "botbattery-claude"  # below the clone's `.git`
-# Seconds a container may live beyond the worker's time, for the checks between turns.
-_LIFETIME_MARGIN = 3600
 _VOLUME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}")
 _ESCAPES = re.compile(
@@ -99,7 +95,7 @@ def stop(run_id: str, *, docker: str = "docker") -> None:
 
 
 def _unusable(text: str) -> bool:
-    """Say if a path could change the meaning of a `--mount` or `--env-file` value."""
+    """Say if a path could change the meaning of a `--mount` value."""
     return not text.isprintable() or bool(set(",\"'") & set(text))
 
 
@@ -152,13 +148,15 @@ def worker_command(
     *,
     seconds: int,
     volume: str = "botbattery",
-    token_file: Path | None = None,
+    with_token: bool = False,
     mountinfo: Path = Path("/proc/self/mountinfo"),
     docker: str = "docker",
 ) -> list[str]:
     """Return the `docker run` command of one worker. Raises DockerError.
 
     The only mount is the run's clone. ``seconds`` ends the container from inside.
+    ``with_token`` passes the token variable on by name: its value has to be in the
+    environment of the `docker run` client.
     """
     if not RUN_ID.fullmatch(run_id):
         raise DockerError(f"not a usable run ID: {run_id!r}")
@@ -167,11 +165,6 @@ def worker_command(
     if not agent_command or type(seconds) is not int or seconds <= 0:
         raise DockerError("a worker needs a command and a time limit")
     subpath = volume_subpath(clone, volume, mountinfo)
-    env_file = []
-    if token_file is not None:
-        if not Path(token_file).is_absolute() or _unusable(str(token_file)):
-            raise DockerError("unusable path of the token file")
-        env_file = ["--env-file", str(token_file)]
     return [
         docker, "run", "--rm", "--init", "--interactive",
         "--name", f"botbattery-worker-{run_id}",
@@ -189,7 +182,7 @@ def worker_command(
         "--mount", f"type=volume,src={volume},dst=/work,volume-subpath={subpath}",
         "--workdir", "/work",
         "--env", f"CLAUDE_CONFIG_DIR=/work/.git/{_CONFIG_FOLDER}",
-        *env_file,
+        *(["--env", _TOKEN_NAME] if with_token else []),
         image, "timeout", "--signal=KILL", str(seconds), *agent_command,
     ]
 
@@ -257,20 +250,19 @@ class ContainerWorker:
 
     def start(self, spec: WorkerSpec, handlers: Handlers) -> _ContainerSession:
         """Start the container and open a session. Raises WorkerError."""
-        return self._start(spec, handlers, None, [])
+        return self._start(spec, handlers, None)
 
     def _start(
         self,
         spec: WorkerSpec,
         handlers: Handlers,
-        token_file: Path | None,
-        secrets: list[str],
+        token: str | None,
     ) -> _ContainerSession:
         try:
             command = worker_command(
                 spec.run_id, spec.clone, self.image, self.agent_command,
-                seconds=spec.limits.minutes * 60 + _LIFETIME_MARGIN, volume=self.volume,
-                token_file=token_file, mountinfo=self.mountinfo, docker=self.docker,
+                seconds=spec.limits.minutes * 60 + spec.idle_seconds, volume=self.volume,
+                with_token=token is not None, mountinfo=self.mountinfo, docker=self.docker,
             )
             # `docker run` would try to pull a missing image from a public registry.
             run_docker(self.docker, "image", "inspect", "--format", "{{.Id}}", self.image)
@@ -278,9 +270,12 @@ class ContainerWorker:
             raise WorkerError(f"the worker cannot be started: {error}") from error
         _write_settings(spec.clone)
         log = self.log_folder and self.log_folder / f"{spec.run_id}.stderr.log"
+        env, secrets = client_env(), []
+        if token is not None:  # for this one client; no other Docker command gets it
+            env, secrets = env | {_TOKEN_NAME: token}, [token]
         try:
             session = AcpSession(
-                command, client_env(), spec, handlers,
+                command, env, spec, handlers,
                 timings=self.timings, stderr_path=log, secrets=secrets,
             )
         except BaseException:
@@ -298,46 +293,34 @@ class ClaudeContainerWorker(ContainerWorker):
         image: str,
         *,
         accept_token_risk: str | None = None,
-        token_file: Path = TOKEN_FILE,
         volume: str = "botbattery",
         docker: str = "docker",
         mountinfo: Path = Path("/proc/self/mountinfo"),
         log_folder: Path | None = None,
         timings: Timings = Timings(),
     ) -> None:
-        """``accept_token_risk`` must be `TOKEN_RISK`, from the user's configuration."""
+        """``accept_token_risk`` must be `TOKEN_RISK`, from the project's settings."""
         super().__init__(
             image, ["claude-agent-acp"], volume=volume, docker=docker,
             mountinfo=mountinfo, log_folder=log_folder, timings=timings,
         )
         self.accept_token_risk = accept_token_risk
-        self.token_file = Path(token_file).expanduser()
 
     def secrets(self) -> list[str]:
         """Return the token, to give to the `Recorder` as a secret. Raises WorkerError."""
         if self.accept_token_risk != TOKEN_RISK:
             raise WorkerError(
-                f"a Claude worker needs the accepted risk, exactly this text: {TOKEN_RISK!r}"
+                "a Claude worker needs the accepted risk in .harness/project.toml, "
+                f"exactly this text: {TOKEN_RISK!r}"
             )
-        path = self.token_file
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as file:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
-                    raise WorkerError(f"the token file is not a regular file: {path}")
-                if stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
-                    raise WorkerError(f"the token file must be ours and have mode 0600: {path}")
-                content = file.read(_MAX_TOKEN_FILE)
-        except OSError as error:
-            raise WorkerError(f"cannot read the token file {path}: {error.strerror}") from error
-        lines = content.decode("ascii", "replace").strip().split("\n")
-        name, _, value = lines[0].partition("=")
-        if len(lines) != 1 or name != _TOKEN_NAME or not value.strip():
-            raise WorkerError(f"the token file must hold one {_TOKEN_NAME}=... line: {path}")
+        value = os.environ.get(_TOKEN_SOURCE, "").strip()
+        if not value or not all("!" <= char <= "~" for char in value):
+            raise WorkerError(
+                f"set {_TOKEN_SOURCE} to the worker's token: printable ASCII without spaces"
+            )
         return [value]
 
     def start(self, spec: WorkerSpec, handlers: Handlers) -> _ContainerSession:
         """Start Claude Code. Raises WorkerError, first of all without the accepted risk."""
-        secrets = self.secrets()
-        return self._start(spec, handlers, self.token_file, secrets)
+        [token] = self.secrets()
+        return self._start(spec, handlers, token)

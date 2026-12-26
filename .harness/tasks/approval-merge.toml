@@ -1,0 +1,87 @@
+id = "approval-merge"
+title = "Add botbattery approve"
+contract = "coding"
+prompt = '''
+Add the command `botbattery approve <phase>`. It prints what `botbattery show <phase>` prints, asks the
+user, and merges the phase into the checked-out branch only if the user types `yes`.
+
+It is the second of three packages. The first added `show` and `src/botbattery/approve.py`. The next one
+adds the refusals: a phase branch that is not at the accepted commit, a `HEAD` without the phase's base,
+a tree with changes, files that the merge would overwrite, a conflict, an input that is no terminal,
+and things that change while the user reads. Do not build those here, and leave README.md alone. For a
+reviewer: their absence is not a defect of this package.
+
+What exists (in `src/botbattery/`, read only what you need):
+- `approve.py`: `ApproveError`, `finished_phase(store, phase_id)` and `describe(repo, phase)`.
+- `cli.py`: the handler of `show`; `main()`, whose keyword arguments let tests replace what talks to the
+  world; `EXIT_ACCEPTED` 0, `EXIT_REFUSED` 1. An exception becomes one line on standard error and exit
+  code 2.
+- `workspace.py`: `git(folder, *args, env=...)`, which drops inherited `GIT_*` variables and does not read the
+  user's global Git configuration; `create_branch`, a model for changing the user's repository; `_QUIET_REPO`
+  and `_disabled_hooks(repo)`, which keep hooks and maintenance from running.
+
+The command, in this order:
+1. Find the finished phase as `show` does. Its errors are the same.
+2. `HEAD` must be on a branch: `git symbolic-ref`. On a detached `HEAD` raise ApproveError and say so.
+3. If the phase's commit is in the history of `HEAD` already, print one line that says that it is
+   merged already, ask nothing, change nothing, and exit with 0.
+4. Read the user's identity, see below. Without one, raise ApproveError before anything is asked.
+5. Print the text of `describe`, exactly as `show` prints it, with the token removed.
+6. Ask on one line, naming the phase and the checked-out branch, and that only `yes` merges.
+7. Merge only if the answer is exactly `yes` once white space around it is removed. Everything else, `y`,
+   `YES`, an empty line and the end of the input (EOFError) included, prints `not merged`, changes
+   nothing and exits with 1.
+8. After the merge print one line with the branch and the new commit, and exit with 0.
+
+The question is asked through a new keyword argument of `main()`: `ask: Callable[[str], str] = input`.
+
+The merge is a function `merge_commit(repo, commit, message, identity) -> str` in `workspace.py`, which
+returns the ID of the merge commit:
+- It merges `phase.commit_id`, never the name of the branch, with `git merge --no-ff`, so there is a merge
+  commit even if a fast-forward were possible. Its first parent is the old `HEAD`, its second one the
+  phase's commit.
+- The repository's configuration must not change what the merge does. Also give `-s ort --commit --no-squash
+  --no-autostash --no-edit --no-gpg-sign --no-stat --no-log --no-verify-signatures`. With `merge.autostash` set, Git
+  would touch the user's stash, and with `pull.twohead=ours` and no `-s` it would drop the phase's work. Give
+  `-c merge.directoryRenames=conflict` before `merge`: it is Git's default, and with `true` Git could write
+  a file to a path that is not in the phase.
+- `branch.<name>.mergeOptions` of the checked-out branch can hold any option, `-s ours` too, and Git adds it to
+  ours. Set it to the empty value for this call. Do that with one more pair of `GIT_CONFIG_KEY_<n>` and
+  `GIT_CONFIG_VALUE_<n>` after those that `_disabled_hooks` returns, and raise `GIT_CONFIG_COUNT`: a branch name may
+  hold `=`, which `git -c` would misread.
+- No hook runs, as for everything the harness does in the user's repository: use `_QUIET_REPO` and
+  `_disabled_hooks`.
+- The message is `Merge phase <id>: <title>` with the title on one line.
+- `identity` is a dict of the variables `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and
+  `GIT_COMMITTER_EMAIL`, given to Git as environment.
+- The docstring at the top of `workspace.py` says what the user's repository gets. Add this case.
+
+The merge commit is the user's, not the harness's. Read `user.name` and `user.email` as the user's own Git
+sees them, global configuration included. `git()` cannot do that, so write a small function in
+`approve.py` that runs `git -C <repo> config --get <key>` with `subprocess.run`, a time limit, and the environment
+without the variables that start with `GIT_` and without `BOTBATTERY_WORKER_TOKEN`. If one of the two is
+missing or empty, the error says which, and how to set it.
+
+Nothing else in the repository changes: no other branch, no stash, no configuration, and no row of the
+database.
+
+Tests, in `tests/test_harness_approve.py`, which has a case class for finished phases:
+- Set `user.name` and `user.email` in the configuration of the test's repository. For the test without an
+  identity, use `mock.patch.dict(os.environ, ...)` to point `HOME` and `XDG_CONFIG_HOME` at an empty folder.
+- Test at least: `yes` (parents, author, message, files in the work tree, a clean status, branch name in
+  the question); a merge when the branch has moved on in another file; every other answer and the end
+  of the input leave `HEAD`, index, files and refs as they were; what is printed before the question
+  is what `show` prints; merged already; detached `HEAD`; no identity; hooks `pre-merge-commit`, `commit-msg`
+  and `post-merge` do not run; each of these in the
+  repository's configuration changes nothing: `merge.autostash=true`, `merge.log=true`,
+  `merge.verifySignatures=true`, `pull.twohead=ours`, `branch.<name>.mergeOptions` with
+  `--squash` and with `-s ours`; other branches, stash and configuration stay as they were.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the
+variables they need, as below. Tests about secrets use made-up values and compare to booleans, so that
+a failure does not print a value.
+
+You have about 60 tool calls and 15 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_approve tests.test_harness_cli`.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''

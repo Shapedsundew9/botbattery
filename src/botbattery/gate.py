@@ -2,17 +2,20 @@
 
 import secrets
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
 
 from botbattery.checks import CheckResult, CheckStatus
 from botbattery.contract import Contract, protected_changes
 from botbattery.permissions import SUBMIT_NAME
+from botbattery.store import Role
 from botbattery.workspace import Workspace, WorkspaceError, is_settings_path
 
 MAX_SUMMARY = 4000
 MAX_FILES = 100_000
+MAX_DECISIONS = 20
+MAX_DECISION = 500
 MAX_NAMED = 20  # paths, field names or checks listed in one message
 _MAX_PATH_SHOWN = 200
 _MAX_MESSAGE = 500
@@ -32,6 +35,7 @@ class Accepted:
     files: list[str]
     tree: str
     base: str
+    decisions: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -66,8 +70,12 @@ class HasTree(Protocol):
     def tree(self) -> str: ...
 
 
-def submit_schema() -> dict[str, Any]:
-    """Return name, description and JSON schema of the submit tool."""
+def submit_schema(role: Role = Role.CODER) -> dict[str, Any]:
+    """Return name, description and JSON schema of the submit tool of ``role``."""
+    if role == Role.REVIEWER:
+        from botbattery import review  # imported here: `review` imports this module
+
+        return review.submit_schema()
     return {
         "name": SUBMIT_NAME,
         "description": (
@@ -95,6 +103,12 @@ def submit_schema() -> dict[str, Any]:
                 "contract_version": {
                     "type": "integer",
                     "description": "The `version` of the contract of your task.",
+                },
+                "decisions": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": MAX_DECISION},
+                    "maxItems": MAX_DECISIONS,
+                    "description": "Choices the task did not settle, each with its reason.",
                 },
             },
             "required": list(_FIELDS),
@@ -129,7 +143,8 @@ def _workspace_message(error: WorkspaceError, workspace: Workspace) -> str:
 
 def _argument_violations(arguments: dict[str, Any], contract: Contract) -> list[str]:
     violations = []
-    unknown = sorted(str(name) for name in arguments if name not in _FIELDS)
+    known = (*_FIELDS, "decisions")
+    unknown = sorted(str(name) for name in arguments if name not in known)
     if unknown:
         violations.append(f"unknown fields, leave them out: {_listed(unknown)}")
     if arguments.get("outcome") not in _OUTCOMES:
@@ -142,6 +157,19 @@ def _argument_violations(arguments: dict[str, Any], contract: Contract) -> list[
     version = arguments.get("contract_version")
     if type(version) is not int or version != contract.version:
         violations.append(f"contract_version must be the number {contract.version}")
+    decisions = arguments.get("decisions", [])
+    if not (
+        isinstance(decisions, list)
+        and len(decisions) <= MAX_DECISIONS
+        and all(
+            isinstance(text, str) and text.strip() and len(text) <= MAX_DECISION
+            for text in decisions
+        )
+    ):
+        violations.append(
+            f"decisions must be a list of at most {MAX_DECISIONS} non-empty texts of up to "
+            f"{MAX_DECISION} characters"
+        )
     return violations
 
 
@@ -221,6 +249,7 @@ def submit(arguments: Any, workspace: Workspace, contract: Contract) -> Accepted
         files=sorted(files),
         tree=tree,
         base=workspace.base,
+        decisions=list(arguments.get("decisions", [])),
     )
 
 

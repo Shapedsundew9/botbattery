@@ -1,0 +1,181 @@
+# The gate phase of milestone 3 (WP-3.6 in docs/vision/phase3-plan.md): botbattery builds its own
+# approval step. Start it from a clean tree: botbattery phase .harness/phases/approval.toml
+id = "approval"
+title = "Show and approve a finished phase"
+tasks = [
+    ".harness/tasks/approval-show.toml",
+    ".harness/tasks/approval-merge.toml",
+    ".harness/tasks/approval-refusals.toml",
+]
+
+# The exit checks run on the last commit. The first is the check of .harness/contracts/coding.toml,
+# which explains it. Only FEWEST_TESTS is higher: over 700 tests ran before this phase.
+[[checks]]
+name = "unit"
+command = ["sh", "-c", 'rm -f /tmp/all-tests-ran; python3 -P -c "$1" && test -e /tmp/all-tests-ran', "sh", """
+import os, site, sys, unittest
+from pathlib import Path
+
+LEFT_OUT = ("test_hooks_from_configuration_do_not_run", "test_every_push_fails")
+FEWEST_TESTS = 700
+
+packages = Path(site.getusersitepackages())
+packages.mkdir(parents=True, exist_ok=True)
+(packages / "tree.pth").write_text(os.getcwd() + "/src\\n")
+os.environ["PYTHONSAFEPATH"] = "1"
+sys.path += [os.getcwd() + "/src", os.getcwd()]
+
+def cases(suite):
+    for item in suite:
+        yield from cases(item) if isinstance(item, unittest.TestSuite) else [item]
+
+# By name and not by `discover`, which would put the tree's folder first on `sys.path`.
+names = sorted(f"tests.{path.stem}" for path in Path("tests").glob("test_*.py")
+               if not path.stem.startswith("test_spike_"))
+found = unittest.defaultTestLoader.loadTestsFromNames(names)
+suite = unittest.TestSuite(t for t in cases(found) if not t.id().endswith(LEFT_OUT))
+result = unittest.TextTestRunner().run(suite)
+if result.testsRun < FEWEST_TESTS:
+    print(f"only {result.testsRun} tests ran, at least {FEWEST_TESTS} are expected")
+elif result.wasSuccessful():
+    Path("/tmp/all-tests-ran").touch()
+"""]
+timeout_seconds = 900
+
+# The second uses both commands as a user would, on a terminal and on small repositories. It is not one
+# of the tests, so the workers cannot change it, and its own process imports nothing of the tree.
+[[checks]]
+name = "commands"
+command = ["python3", "-P", "-c", '''
+import os, pty, subprocess, sys, tempfile
+from pathlib import Path
+
+START = "import sys; sys.path.append(" + repr(os.getcwd() + "/src") + ")\n"
+MAIN = START + "from botbattery.cli import main; sys.exit(main(sys.argv[1:]))"
+SEED = START + """
+from pathlib import Path
+from botbattery.store import PhaseState as P, Store
+base, commit = sys.argv[1:]
+with Store.open(Path(".botbattery/harness.db")) as store:
+    store.create_phase("p", title="The phase", path=".harness/phases/p.toml", base_commit=base,
+                       approval="phase", branch="botbattery/p", task_ids=["one"])
+    store.phase_transition("p", P.RUNNING, P.FINISHING, "checked", commit=commit)
+    store.phase_transition("p", P.FINISHING, P.ACCEPTED, "done")
+"""
+wrong = []
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"git {args} failed: {done.stderr}")
+    return done.stdout.strip()
+
+def python(repo, code, *args, **more):
+    return subprocess.run([sys.executable, "-P", "-c", code, *args], cwd=repo, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, **more)
+
+def repository(folder):
+    # `main` with two commits, and a finished phase `p` that changes a file and a test and adds a file
+    # with an ignored name.
+    repo = Path(folder) / "repo"
+    for name, text in {".harness/project.toml": '[models]\ncoder = "c"\nreviewer = "r"\n',
+                       ".gitignore": ".botbattery/\nadded.txt\n", "a.txt": "old line\n",
+                       "tests/z.txt": "old test\n"}.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    git(repo, "init", "--quiet", "--initial-branch=main")
+    git(repo, "config", "user.name", "The User")
+    git(repo, "config", "user.email", "user@example.invalid")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "first")
+    git(repo, "commit", "--quiet", "--allow-empty", "-m", "base")
+    git(repo, "checkout", "--quiet", "-b", "botbattery/p")
+    (repo / "a.txt").write_text("new line\n")
+    (repo / "tests/z.txt").write_text("new test\n")
+    (repo / "added.txt").write_text("added\n")
+    git(repo, "add", "--force", "added.txt")
+    git(repo, "commit", "--quiet", "-a", "-m", "the work of one")
+    git(repo, "checkout", "--quiet", "main")
+    (repo / ".botbattery").mkdir()
+    ids = git(repo, "rev-parse", "main", "botbattery/p").split()
+    done = python(repo, SEED, *ids)
+    if done.returncode:
+        sys.exit(f"the store could not be filled: {done.stdout}")
+    return repo
+
+def state(repo):
+    files = {str(path): path.read_bytes() for path in repo.rglob("*") if path.is_file()
+             and path.relative_to(repo).parts[0] not in (".git", ".botbattery")}
+    return (files, git(repo, "symbolic-ref", "HEAD"), git(repo, "for-each-ref"),
+            git(repo, "ls-files", "--stage"), (repo / ".git/MERGE_HEAD").exists())
+
+def approve(repo, typed="yes\n"):
+    # Run `approve` with the answer waiting on a terminal.
+    ours, theirs = pty.openpty()
+    try:
+        os.write(ours, typed.encode())
+        return python(repo, MAIN, "approve", "p", stdin=theirs)
+    finally:
+        os.close(ours)
+        os.close(theirs)
+
+def show(repo):
+    return python(repo, MAIN, "show", "p")
+
+def expect(name, good, output):
+    print("right:" if good else "WRONG:", name)
+    if not good:
+        wrong.append(name)
+        print(output)
+
+def unchanged(name, code, prepare=lambda repo: None, run=approve):
+    with tempfile.TemporaryDirectory() as folder:
+        repo = repository(folder)
+        prepare(repo)
+        before = state(repo)
+        done = run(repo)
+        same = state(repo) == before
+        expect(name, done.returncode == code and same and "usage:" not in done.stdout,
+               f"exit code {done.returncode}, unchanged: {same}\n{done.stdout}")
+        return done.stdout
+
+shown = unchanged("show changes nothing", 0, run=show)
+places = [shown.find(text) for text in ("the work of one", "tests/z.txt", "a.txt", "+new test",
+                                        "+new line")]
+expect("show gives the commit, then tests first", -1 not in places and places == sorted(places),
+       shown)
+
+with tempfile.TemporaryDirectory() as folder:
+    repo = repository(folder)
+    git(repo, "config", "branch.main.mergeOptions", "-s ours")  # may not change the merge
+    git(repo, "config", "pull.twohead", "ours")
+    old, work = git(repo, "rev-parse", "main", "botbattery/p").split()
+    done = approve(repo)
+    parents = git(repo, "show", "-s", "--format=%P", "main").split()
+    author = git(repo, "show", "-s", "--format=%an", "main")
+    clean = not git(repo, "status", "--porcelain")
+    expect("yes merges", done.returncode == 0 and parents == [old, work] and clean
+           and author == "The User" and (repo / "a.txt").read_text() == "new line\n", done.stdout)
+    after = state(repo)
+    done = approve(repo)
+    expect("merged already", done.returncode == 0 and state(repo) == after, done.stdout)
+
+for typed in ("y\n", "YES\n", "no\n", "\n"):
+    unchanged(f"the answer {typed!r}", 1, run=lambda repo: approve(repo, typed))
+unchanged("a pipe", 2, run=lambda repo: python(repo, MAIN, "approve", "p", input="yes\n"))
+unchanged("a moved branch", 2, lambda repo: git(repo, "branch", "--force", "botbattery/p", "main"))
+unchanged("a deleted branch", 2, lambda repo: git(repo, "branch", "-D", "botbattery/p"))
+unchanged("another branch, without the base", 2,
+          lambda repo: git(repo, "checkout", "--quiet", "-b", "older", "main~1"))
+unchanged("a changed file", 2, lambda repo: (repo / "a.txt").write_text("mine\n"))
+unchanged("an untracked file", 2, lambda repo: (repo / "new.txt").write_text("mine\n"))
+unchanged("an ignored file in the way", 2, lambda repo: (repo / "added.txt").write_text("mine\n"))
+
+def conflict(repo):
+    (repo / "a.txt").write_text("another line\n")
+    git(repo, "commit", "--quiet", "-a", "-m", "in the way")
+
+unchanged("a conflict", 2, conflict)
+sys.exit(f"wrong: {', '.join(wrong)}" if wrong else 0)
+''']
+timeout_seconds = 300

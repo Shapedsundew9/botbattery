@@ -20,7 +20,7 @@ from pathlib import Path
 
 from tests import harness_child
 from botbattery.recorder import read_transcript
-from botbattery.store import State, Store, Verdict
+from botbattery.store import Role, State, Store, Verdict
 from botbattery.workspace import git
 
 IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
@@ -54,6 +54,15 @@ def submit(*files):
 GOOD = [[write("work.txt", "good"), submit("work.txt")]]
 
 
+def answer(value, *findings):
+    return [{"submit": {"answer": value, "findings": list(findings)}}]
+
+
+OBJECTION = answer(
+    "changes", {"severity": "must_fix", "file": "work.txt", "line": 1, "text": "add a file"}
+)
+
+
 class GateCase(unittest.TestCase):
     """A scratch repository with one task, and the means to run the harness on it."""
 
@@ -78,6 +87,9 @@ class GateCase(unittest.TestCase):
         )
         (self.repo / ".harness" / "contracts").mkdir(parents=True)
         (self.repo / ".harness" / "contracts" / "code.toml").write_text(self.contract)
+        (self.repo / ".harness" / "project.toml").write_text(
+            '[models]\ncoder = "fake"\nreviewer = "fake"\n'
+        )
         (self.repo / ".gitignore").write_text(".botbattery/\n")
         (self.repo / "a.txt").write_text("a\n")
         git(self.repo, "init", "--quiet", "--initial-branch=main", "--template=")
@@ -93,12 +105,12 @@ class GateCase(unittest.TestCase):
             except ProcessLookupError:
                 pass
 
-    def start(self, turns, hold=None):
+    def start(self, turns, hold=None, **more):
         """Start `botbattery run` as a process of its own."""
         plan = self.root / "plan.json"
         plan.write_text(json.dumps({
             "turns": turns, "hold": hold, "reached": str(self.reached),
-            "prompts": str(self.prompts),
+            "prompts": str(self.prompts), **more,
         }))
         environment = os.environ | {harness_child.MARK: self.mark, "TMPDIR": str(self.tmp)}
         with (self.root / "output").open("wb") as output:
@@ -143,9 +155,16 @@ class GateCase(unittest.TestCase):
         with self.store() as store:
             return store.task("t").state
 
-    def runs(self):
+    def all_runs(self):
         with self.store() as store:
             return store.runs("t")
+
+    def runs(self):
+        """Return the coder's runs."""
+        return [run for run in self.all_runs() if run.role == Role.CODER]
+
+    def reviews(self):
+        return [run for run in self.all_runs() if run.role == Role.REVIEWER]
 
     def reason(self):
         with self.store() as store:
@@ -154,11 +173,15 @@ class GateCase(unittest.TestCase):
     def transcript_path(self, run_id):
         return self.data / "runs" / run_id / "transcript.jsonl"
 
-    def prompted(self):
-        """Return the text of every prompt that the harness handed to the worker."""
-        if not self.prompts.exists():
+    def prompted(self, path=None):
+        """Return the text of every prompt that the harness handed to the coder."""
+        path = path or self.prompts
+        if not path.exists():
             return []
-        return [json.loads(line) for line in self.prompts.read_text().splitlines()]
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def review_prompts(self):
+        return self.prompted(self.root / "prompts.reviews")
 
     def left_in(self, kind):
         folder = self.data / kind
@@ -209,7 +232,7 @@ class Gate2KilledHarnessTests(GateCase):
         self.assertEqual(trailed.split(), [commit])
         self.assertEqual(self.output("show", "botbattery/t:work.txt"), "good")
 
-        for run in runs:
+        for run in self.all_runs():
             self.assertIsNotNone(run.ended_at)
             transcript = read_transcript(self.transcript_path(run.id))
             events = list(transcript)
@@ -312,6 +335,39 @@ class Gate2KilledHarnessTests(GateCase):
 
         self.assertEqual([r.id for r in runs], [run])
 
+    def test_killed_while_reviewing(self):
+        lingering = [{"tool_call": "the-review"}, {"linger": harness_child.HOLD_SECONDS}]
+        process = self.start(GOOD, reviews=[lingering])
+
+        def reviewer_is_in_its_turn():
+            found = self.data.glob("runs/*/transcript.jsonl")
+            return any(b"the-review" in path.read_bytes() for path in found)
+
+        self.wait_for(process, reviewer_is_in_its_turn)
+        self.assertEqual(self.state(), State.REVIEWING)
+        others = harness_child.marked(self.mark) - {process.pid}
+        process.send_signal(signal.SIGKILL)
+        self.assertEqual(process.wait(WAIT), -signal.SIGKILL)
+        (run,), (review,) = self.runs(), self.reviews()
+        self.assertIsNone(run.ended_at)
+        self.assertIsNone(review.ended_at)
+        self.assertTrue(
+            harness_child.marked(self.mark, review.id) & others, "the reviewer was not running"
+        )
+        before = self.transcript_path(run.id).read_bytes()
+        self.assertEqual(
+            self.states_recorded(before), ["preparing", "working", "checking", "reviewing"]
+        )
+
+        runs = self.restart(run.id, before)  # which finds the reviewer's process gone
+
+        self.assertEqual([r.id for r in runs], [run.id])
+        first, second = self.reviews()
+        self.assertEqual(
+            (first.verdict, second.verdict), (Verdict.INTERRUPTED, Verdict.ACCEPTED)
+        )
+        self.assertEqual(len(self.prompted()), 1)
+
     def test_killed_while_committing_before_the_commit_exists(self):
         process = self.start(GOOD, hold="before_commit")
         self.wait_for(process, self.reached.exists)
@@ -336,22 +392,68 @@ class Gate2KilledHarnessTests(GateCase):
         self.assertEqual(self.output("rev-parse", "botbattery/t"), commit)
 
 
+class ReviewGateTests(GateCase):
+    """A reviewer's objection is repaired once; a second one goes to a human."""
+
+    def test_changes_twice_wait_for_a_human(self):
+        turns = [*GOOD, [write("more.txt", "more"), submit("work.txt", "more.txt")]]
+        code = self.start(turns, reviews=[OBJECTION]).wait(WAIT)
+
+        output = (self.root / "output").read_text()
+        self.assertEqual(code, 3, output)
+        self.assertEqual(self.state(), State.WAITING_HUMAN)
+        self.assertIn("asks for changes still, after the repair", self.reason())
+        (run,) = self.runs()
+        self.assertEqual((run.verdict, run.review_repairs), (Verdict.REJECTED, 1))
+        self.assertEqual(
+            [review.verdict for review in self.reviews()], [Verdict.ACCEPTED] * 2
+        )
+        _, repair = self.prompted()
+        self.assertIn("add a file", repair)
+        self.assertIn("add a file", self.review_prompts()[1])
+        ref = f"refs/harness/rejected/{run.id}"
+        self.assertEqual(self.refs(), {"refs/heads/main", ref})
+        self.assertEqual(self.output("show", f"{ref}:more.txt"), "more")
+        self.assertEqual(self.user_repository(), self.before)
+        self.assertEqual(self.left_in("clones") + self.left_in("judges"), [])
+
+
+class ParkedHarnessTests(GateCase):
+    """A harness that is killed while it waits for quota goes on when it is started again."""
+
+    def test_killed_while_parked(self):
+        process = self.start(GOOD, hold="parked", readings=["pause"])
+        self.wait_for(process, self.reached.exists)
+        self.assertEqual(self.state(), State.WAITING_QUOTA)
+        process.send_signal(signal.SIGKILL)
+        self.assertEqual(process.wait(WAIT), -signal.SIGKILL)
+        self.assertEqual((self.state(), self.runs()), (State.WAITING_QUOTA, []))
+        self.assertEqual(self.prompted(), [])
+
+        code, output = self.run_harness(GOOD)
+        self.assertEqual(code, 0, output)
+        self.assertIn("accepted: branch botbattery/t", output)
+        (run,) = self.runs()
+        self.assertEqual(run.verdict, Verdict.ACCEPTED)
+
+
 class Gate3BadWorkRefusedTests(GateCase):
-    """Bad work gets one repair and is then rejected, with its cause, and no branch."""
+    """Bad work gets one repair and then waits for a human, with its cause and no branch."""
 
     def assert_refused(self, turns, *causes, saved):
         """Run ``turns``; ``saved`` are the files that the kept work must hold."""
         code, output = self.run_harness(turns)
 
-        self.assertEqual(code, 1, output)
-        self.assertEqual(self.state(), State.REJECTED)
+        self.assertEqual(code, 3, output)
+        self.assertIn("waiting for a human: ", output)
+        self.assertEqual(self.state(), State.WAITING_HUMAN)
         for cause in causes:
             self.assertIn(cause, self.reason())
         first, repair = self.prompted()  # the repair prompt was sent, and only once
         self.assertIn("Write good into work.txt.", first)
         self.assertTrue(repair.startswith("Your work was not accepted."), repair)
         (run,) = self.runs()
-        self.assertEqual((run.verdict, run.repair_used), (Verdict.REJECTED, True))
+        self.assertEqual((run.verdict, run.check_repairs), (Verdict.REJECTED, 1))
 
         expected = {"refs/heads/main"}
         if saved:

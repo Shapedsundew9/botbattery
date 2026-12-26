@@ -11,8 +11,8 @@ import json
 import os
 import secrets
 import sqlite3
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -26,12 +26,31 @@ class State(StrEnum):
     PREPARING = "preparing"
     WORKING = "working"
     CHECKING = "checking"
+    REVIEWING = "reviewing"
     COMMITTING = "committing"
     ACCEPTED = "accepted"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
     WAITING_HUMAN = "waiting_human"
-    WAITING_QUOTA = "waiting_quota"  # reserved: no transition leads to it
+    WAITING_QUOTA = "waiting_quota"  # parked until the plan has quota again
+
+
+class Role(StrEnum):
+    """What the worker of a run does."""
+
+    CODER = "coder"
+    REVIEWER = "reviewer"
+
+
+class PhaseState(StrEnum):
+    """State of a phase."""
+
+    RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
+    WAITING_HUMAN = "waiting_human"
+    FINISHING = "finishing"  # its branch is being created
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
 
 
 class Verdict(StrEnum):
@@ -44,24 +63,45 @@ class Verdict(StrEnum):
 
 
 TRANSITIONS: dict[State, frozenset[State]] = {
-    State.READY: frozenset({State.PREPARING, State.CANCELLED, State.WAITING_HUMAN}),
+    State.READY: frozenset(
+        {State.PREPARING, State.CANCELLED, State.WAITING_HUMAN, State.WAITING_QUOTA}
+    ),
     State.PREPARING: frozenset(
         {State.WORKING, State.READY, State.REJECTED, State.CANCELLED}
     ),
     State.WORKING: frozenset(
-        {State.CHECKING, State.READY, State.REJECTED, State.CANCELLED}
+        {
+            State.CHECKING,
+            State.READY,
+            State.CANCELLED,
+            State.WAITING_QUOTA,
+            State.WAITING_HUMAN,
+        }
     ),
     State.CHECKING: frozenset(
         {
-            State.COMMITTING,
-            State.WORKING,  # the one repair of a run
+            State.REVIEWING,  # nothing is committed without a review
+            State.WORKING,  # a repair
             State.READY,
             State.REJECTED,
             State.CANCELLED,
+            State.WAITING_HUMAN,
+        }
+    ),
+    State.REVIEWING: frozenset(
+        {
+            State.COMMITTING,
+            State.WORKING,  # a repair
+            State.READY,
+            State.REJECTED,
+            State.CANCELLED,
+            State.WAITING_HUMAN,
+            State.WAITING_QUOTA,
         }
     ),
     State.COMMITTING: frozenset({State.ACCEPTED, State.REJECTED}),
     State.WAITING_HUMAN: frozenset({State.READY, State.CANCELLED}),
+    State.WAITING_QUOTA: frozenset({State.READY, State.CANCELLED}),
 }
 FINAL_STATES = frozenset({State.ACCEPTED, State.REJECTED, State.CANCELLED})
 
@@ -74,12 +114,30 @@ _STATE_AFTER = {
 }
 _VERDICT_OF = {state: verdict for verdict, state in _STATE_AFTER.items()}
 
+# A run that is refused from one of these states waits for a human.
+_REFUSED_WAITS = frozenset({State.WORKING, State.CHECKING, State.REVIEWING})
+
+PHASE_TRANSITIONS: dict[PhaseState, frozenset[PhaseState]] = {
+    PhaseState.RUNNING: frozenset(
+        {
+            PhaseState.WAITING_APPROVAL,
+            PhaseState.WAITING_HUMAN,
+            PhaseState.FINISHING,
+            PhaseState.REJECTED,
+        }
+    ),
+    PhaseState.WAITING_APPROVAL: frozenset({PhaseState.RUNNING}),
+    PhaseState.WAITING_HUMAN: frozenset({PhaseState.RUNNING}),
+    PhaseState.FINISHING: frozenset({PhaseState.ACCEPTED, PhaseState.WAITING_HUMAN}),
+}
+
 _APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 4
 _BUSY_SECONDS = 5.0
 _CANCEL_BUSY_SECONDS = 2.0
 _HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
 
+# Version 1. Never change it: a change is a new step in `_STEPS`.
 _SCHEMA = (
     """CREATE TABLE tasks (
         id TEXT PRIMARY KEY,
@@ -145,7 +203,85 @@ _SCHEMA = (
         model TEXT NOT NULL
     )""",
     f"PRAGMA application_id = {_APPLICATION_ID}",
-    f"PRAGMA user_version = {_SCHEMA_VERSION}",
+    "PRAGMA user_version = 1",
+)
+
+# Step n, counted from 1, brings version n to n + 1.
+_STEPS: tuple[tuple[str, ...], ...] = (
+    (
+        "ALTER TABLE runs ADD COLUMN role TEXT NOT NULL DEFAULT 'coder'",
+        "ALTER TABLE runs ADD COLUMN model TEXT",
+        "UPDATE runs SET model = (SELECT model FROM usage WHERE usage.run_id = runs.id"
+        " ORDER BY usage.id DESC LIMIT 1)",
+        "ALTER TABLE runs RENAME COLUMN repair_used TO check_repairs",
+        "ALTER TABLE usage ADD COLUMN cost REAL",  # USD, null if unknown
+        "ALTER TABLE usage ADD COLUMN complete INTEGER NOT NULL DEFAULT 1",
+        "CREATE UNIQUE INDEX one_row_per_turn ON usage (run_id, turn)",
+    ),
+    (
+        # A coder's run and the review of its work are open together.
+        "DROP INDEX one_open_run",
+        "CREATE UNIQUE INDEX one_open_run ON runs (task_id, role) WHERE ended_at IS NULL",
+        "ALTER TABLE runs ADD COLUMN review_repairs INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE runs ADD COLUMN judged_run TEXT REFERENCES runs (id)",
+        """CREATE TABLE reviews (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs (id),
+            time TEXT NOT NULL,
+            tree TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            findings TEXT NOT NULL
+        )""",
+        """CREATE TRIGGER reviews_are_fixed BEFORE UPDATE ON reviews
+            BEGIN SELECT RAISE(ABORT, 'reviews are never changed'); END""",
+        """CREATE TRIGGER reviews_are_kept BEFORE DELETE ON reviews
+            BEGIN SELECT RAISE(ABORT, 'reviews are never deleted'); END""",
+    ),
+    (
+        "ALTER TABLE tasks ADD COLUMN commit_id TEXT",  # null until accepted
+        "ALTER TABLE receipts ADD COLUMN decisions TEXT NOT NULL DEFAULT '[]'",
+        """CREATE TABLE phases (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            path TEXT NOT NULL,
+            base_commit TEXT NOT NULL,
+            approval TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            state TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            approved INTEGER NOT NULL DEFAULT 0,
+            starts INTEGER NOT NULL DEFAULT 1,
+            continues INTEGER NOT NULL DEFAULT 0,
+            commit_id TEXT,
+            created_at TEXT NOT NULL
+        )""",
+        """CREATE TABLE phase_tasks (
+            phase_id TEXT NOT NULL REFERENCES phases (id),
+            position INTEGER NOT NULL,
+            task_id TEXT NOT NULL UNIQUE,
+            PRIMARY KEY (phase_id, position)
+        )""",
+        """CREATE TABLE phase_events (
+            id INTEGER PRIMARY KEY,
+            phase_id TEXT NOT NULL REFERENCES phases (id),
+            time TEXT NOT NULL,
+            from_state TEXT NOT NULL,
+            to_state TEXT NOT NULL,
+            reason TEXT NOT NULL
+        )""",
+        """CREATE TABLE phase_checks (
+            id INTEGER PRIMARY KEY,
+            phase_id TEXT NOT NULL REFERENCES phases (id),
+            round INTEGER NOT NULL,
+            commit_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            exit_code INTEGER,
+            seconds REAL NOT NULL,
+            summary TEXT NOT NULL,
+            time TEXT NOT NULL
+        )""",
+    ),
 )
 
 
@@ -166,7 +302,11 @@ class UnknownRun(StoreError):
 
 
 class TaskConflict(StoreError):
-    """A task with this ID exists with other content."""
+    """A task with this ID exists with other content, or the ID is taken."""
+
+
+class UnknownPhase(StoreError):
+    """There is no phase with this ID."""
 
 
 class WrongState(StoreError):
@@ -190,6 +330,40 @@ class Task:
     limits: dict[str, Any]
     state: State
     created_at: str
+    commit_id: str | None = None  # of the accepted work
+
+
+@dataclass(frozen=True)
+class Phase:
+    """A phase as stored."""
+
+    id: str
+    title: str
+    path: str  # of the phase file, from the repository root
+    base_commit: str
+    approval: str
+    branch: str
+    state: PhaseState
+    reason: str
+    approved: int  # packages the user let pass
+    starts: int
+    continues: int
+    commit_id: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class PhaseCheck:
+    """One exit check that ran."""
+
+    round: int
+    commit_id: str
+    name: str
+    status: str
+    exit_code: int | None
+    seconds: float
+    summary: str
+    time: str
 
 
 @dataclass(frozen=True)
@@ -202,8 +376,12 @@ class Run:
     ended_at: str | None
     verdict: Verdict | None
     reason: str | None
-    repair_used: bool
+    check_repairs: int
     turns: int
+    role: Role
+    model: str | None
+    review_repairs: int
+    judged_run: str | None  # of a review: the coder's run that it judges
 
 
 @dataclass(frozen=True)
@@ -229,16 +407,38 @@ class Receipt:
     summary: str
     files: list[str]
     contract_version: str
+    decisions: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Review:
+    """What one accepted submission of a reviewer held."""
+
+    run_id: str
+    time: str
+    tree: str
+    answer: str
+    findings: list[dict[str, Any]]
 
 
 @dataclass(frozen=True)
 class Usage:
-    """Token totals of a run."""
+    """Token totals and cost of a run.
+
+    ``cost`` is in USD, None when unknown. ``complete`` is False if counts may be missing.
+    """
 
     input_tokens: int
     output_tokens: int
     cache_read: int
     cache_write: int
+    cost: float | None = 0.0
+    complete: bool = True
+
+    @property
+    def total(self) -> int:
+        """Return the four token counts together."""
+        return self.input_tokens + self.output_tokens + self.cache_read + self.cache_write
 
 
 def _now() -> str:
@@ -284,36 +484,92 @@ def _connect(path: Path, mode: str, timeout: float = _BUSY_SECONDS) -> sqlite3.C
     return db
 
 
-def _has_schema(db: sqlite3.Connection, path: Path) -> bool:
-    """Return True for our database, False for a blank one; refuse anything else."""
+def _version(db: sqlite3.Connection, path: Path) -> int:
+    """Return the schema version of our database, 0 for a blank one; refuse all else."""
     with _database_errors():
         application = db.execute("PRAGMA application_id").fetchone()[0]
         version = db.execute("PRAGMA user_version").fetchone()[0]
         objects = db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
     if application == _APPLICATION_ID:
-        if version != _SCHEMA_VERSION:
+        if not 1 <= version <= _SCHEMA_VERSION:
             age = "newer" if version > _SCHEMA_VERSION else "older"
             raise StoreError(
                 f"{path} has schema version {version}, {age} than the supported"
                 f" version {_SCHEMA_VERSION}"
             )
-        return True
+        return version
     if application == 0 and version == 0 and objects == 0:
-        return False
+        return 0
     raise StoreError(f"{path} is not a harness database; it was left unchanged")
 
 
 def _open_existing(
     path: Path, mode: str, timeout: float = _BUSY_SECONDS
 ) -> sqlite3.Connection:
+    """Open a database of the current version; never create or upgrade one."""
     db = _connect(path, mode, timeout)
     try:
-        if not _has_schema(db, path):
+        version = _version(db, path)
+        if not version:
             raise StoreError(f"{path} holds no harness database yet")
+        if version < _SCHEMA_VERSION:
+            raise StoreError(
+                f"{path} has schema version {version}, older than the supported version"
+                f" {_SCHEMA_VERSION}; the next `botbattery run` upgrades it"
+            )
     except StoreError:
         db.close()
         raise
     return db
+
+
+def _sync(path: Path) -> None:
+    """Put a file, or the entries of a folder, on disk."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _backup(db: sqlite3.Connection, path: Path, version: int) -> None:
+    """Copy the database to `<name>.v<version>.bak`, which is always whole if there.
+
+    SQLite's backup interface also copies what is only in the WAL file so far.
+    """
+    target = path.with_name(f"{path.name}.v{version}.bak")
+    partial = path.with_name(f"{target.name}.part")
+    try:
+        for suffix in ("", "-journal", "-wal", "-shm"):  # of an earlier, killed backup
+            Path(f"{partial}{suffix}").unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(partial)) as copy:
+            db.backup(copy)
+            copy.execute("PRAGMA journal_mode = DELETE")  # one file, without a WAL
+        _sync(partial)
+        os.replace(partial, target)
+        _sync(path.parent)
+    except (sqlite3.Error, OSError) as error:
+        raise StoreError(
+            f"cannot write the backup {target}, so nothing is upgraded: {error}"
+        ) from error
+
+
+def _bring_up_to_date(db: sqlite3.Connection, path: Path) -> None:
+    """Create or upgrade the database, in one transaction. The caller holds the lock."""
+    with _database_errors():
+        version = _version(db, path)
+    if version == _SCHEMA_VERSION:
+        return
+    if version:
+        _backup(db, path, version)
+    with _transaction(db):
+        if not version:
+            for statement in _SCHEMA:
+                db.execute(statement)
+        for step in _STEPS[max(version, 1) - 1 :]:
+            for statement in step:
+                db.execute(statement)
+        db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 
 def _lock(path: Path) -> int:
@@ -368,7 +624,10 @@ class Store:
 
     @classmethod
     def open(cls, path: Path | str) -> Self:
-        """Open for the harness: take the lock and create the database if needed."""
+        """Open for the harness: take the lock, create or upgrade the database if needed.
+
+        An upgrade first writes a backup of the old database next to the file.
+        """
         path = Path(path).resolve()
         lock = _lock(path)
         try:
@@ -381,7 +640,7 @@ class Store:
             if size:
                 probe = _connect(path, "ro")
                 try:
-                    _has_schema(probe, path)
+                    _version(probe, path)
                 finally:
                     probe.close()
             db = _connect(path, "rwc")
@@ -392,10 +651,7 @@ class Store:
                     db.execute("PRAGMA journal_mode = WAL")
                     db.execute("PRAGMA synchronous = FULL")
                     db.execute("PRAGMA foreign_keys = ON")
-                with _transaction(db):
-                    if not _has_schema(db, path):
-                        for statement in _SCHEMA:
-                            db.execute(statement)
+                _bring_up_to_date(db, path)
             except BaseException:
                 db.close()
                 raise
@@ -446,11 +702,13 @@ class Store:
         prompt: str,
         branch: str,
         limits: dict[str, Any],
+        phase: str | None = None,
     ) -> Task:
         """Add a task in state ready.
 
         The same ID with the same content returns the existing task; other content
-        raises `TaskConflict`.
+        raises `TaskConflict`. So does a new ID that is a phase's, or that a phase
+        holds for one of its packages, unless ``phase`` names that phase.
         """
         content = (
             title,
@@ -467,6 +725,18 @@ class Store:
                 (task_id,),
             ).fetchone()
             if row is None:
+                if self._db.execute(
+                    "SELECT 1 FROM phases WHERE id = ?", (task_id,)
+                ).fetchone():
+                    raise TaskConflict(f"{task_id!r} is the ID of a phase")
+                held = self._db.execute(
+                    "SELECT phase_id FROM phase_tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                if held and held[0] != phase:
+                    raise TaskConflict(
+                        f"task {task_id!r} is a package of phase {held[0]!r}, which has"
+                        " not started it yet"
+                    )
                 self._db.execute(
                     "INSERT INTO tasks (id, title, base_commit, contract, prompt,"
                     " branch, limits, state, created_at)"
@@ -511,12 +781,20 @@ class Store:
         reason: str,
         *,
         turns: int | None = None,
+        repairs: int = 1,
+        model: str | None = None,
+        interrupted: bool = False,
+        commit: str | None = None,
     ) -> str | None:
-        """Change the state of a task, with its open run, in one transaction.
+        """Change the state of a task, with its open runs, in one transaction.
 
-        Moving to preparing starts a run. Moving to ready, accepted, rejected or
-        cancelled ends the open run, if there is one. Moving from checking back to
-        working uses the run's one repair. `turns` sets the turn count of the open run.
+        The run meant here is the coder's. Moving to preparing starts it, with
+        ``model``. Moving to ready, accepted, rejected, cancelled, waiting_quota or
+        waiting_human ends it, if there is one, and an open review with it. For
+        waiting_human its verdict is rejected, or interrupted if ``interrupted``.
+        Moving from checking or reviewing back to working uses one repair of that
+        cause; the run may have ``repairs`` of them. `turns` sets its turn count.
+        ``commit`` is stored as the commit of the task's work.
 
         Return the ID of the run concerned, or None if the task has no open run.
         Raise `WrongState` or `BadTransition` and change nothing otherwise.
@@ -535,23 +813,26 @@ class Store:
             if to_state not in TRANSITIONS.get(from_state, ()):
                 raise BadTransition(f"{from_state} to {to_state} is not allowed")
             run = self._db.execute(
-                "SELECT id, repair_used FROM runs"
-                " WHERE task_id = ? AND ended_at IS NULL",
-                (task_id,),
+                "SELECT id, check_repairs, review_repairs FROM runs"
+                " WHERE task_id = ? AND ended_at IS NULL AND role = ?",
+                (task_id, Role.CODER),
             ).fetchone()
             run_id = run["id"] if run else None
             now = _now()
             if to_state == State.PREPARING:
                 run_id = f"run-{secrets.token_hex(6)}"
                 self._db.execute(
-                    "INSERT INTO runs (id, task_id, started_at) VALUES (?, ?, ?)",
-                    (run_id, task_id, now),
+                    "INSERT INTO runs (id, task_id, started_at, model) VALUES (?, ?, ?, ?)",
+                    (run_id, task_id, now, None if model is None else _storable(model)),
                 )
-            if from_state == State.CHECKING and to_state == State.WORKING:
-                if run["repair_used"]:
-                    raise BadTransition(f"run {run_id} has already used its repair")
+            if to_state == State.WORKING and from_state != State.PREPARING:
+                column = (
+                    "review_repairs" if from_state == State.REVIEWING else "check_repairs"
+                )
+                if run[column] >= repairs:
+                    raise BadTransition(f"run {run_id} has already used its repairs")
                 self._db.execute(
-                    "UPDATE runs SET repair_used = 1 WHERE id = ?", (run_id,)
+                    f"UPDATE runs SET {column} = {column} + 1 WHERE id = ?", (run_id,)
                 )
             if turns is not None:
                 if run_id is None:
@@ -559,16 +840,27 @@ class Store:
                 self._db.execute(
                     "UPDATE runs SET turns = ? WHERE id = ?", (turns, run_id)
                 )
-            if to_state in _VERDICT_OF:
+            verdict = _VERDICT_OF.get(to_state)
+            if to_state == State.WAITING_QUOTA:
+                verdict = Verdict.INTERRUPTED  # a run that hit the plan limit
+            if to_state == State.WAITING_HUMAN:
+                verdict = Verdict.INTERRUPTED if interrupted else Verdict.REJECTED
+            if verdict:
+                review = (
+                    Verdict.CANCELLED if to_state == State.CANCELLED
+                    else Verdict.INTERRUPTED
+                )
                 self._db.execute(
-                    "UPDATE runs SET ended_at = ?, verdict = ?, reason = ?"
+                    "UPDATE runs SET ended_at = ?, reason = ?,"
+                    " verdict = CASE role WHEN ? THEN ? ELSE ? END"
                     " WHERE task_id = ? AND ended_at IS NULL",
-                    (now, _VERDICT_OF[to_state], reason, task_id),
+                    (now, reason, Role.CODER, verdict, review, task_id),
                 )
             self._db.execute(
                 "UPDATE tasks SET state = ?,"
-                " cancel_requested = cancel_requested AND ? WHERE id = ?",
-                (to_state, to_state not in FINAL_STATES, task_id),
+                " cancel_requested = cancel_requested AND ?,"
+                " commit_id = coalesce(?, commit_id) WHERE id = ?",
+                (to_state, to_state not in FINAL_STATES, commit, task_id),
             )
             self._db.execute(
                 "INSERT INTO events (task_id, run_id, time, from_state, to_state,"
@@ -577,17 +869,115 @@ class Store:
             )
         return run_id
 
-    def start_run(self, task_id: str, reason: str = "run started") -> str:
+    def start_run(
+        self, task_id: str, reason: str = "run started", *, model: str | None = None
+    ) -> str:
         """Start a run of a ready task (ready to preparing) and return its ID."""
-        return self.transition(task_id, State.READY, State.PREPARING, reason)
+        return self.transition(task_id, State.READY, State.PREPARING, reason, model=model)
 
     def end_run(self, run_id: str, verdict: Verdict, reason: str) -> None:
-        """End an open run and move its task to the state that fits the verdict."""
+        """End a coder's open run and move its task to the state that fits the verdict.
+
+        Work that is refused while worked on, checked or reviewed waits for a human.
+        """
         run = self.run(run_id)
+        if run.role != Role.CODER:
+            raise WrongState(f"run {run_id} is a review: it ends with end_review")
         if run.ended_at is not None:
             raise WrongState(f"run {run_id} has already ended")
         state = self.task(run.task_id).state
-        self.transition(run.task_id, state, _STATE_AFTER[verdict], reason)
+        to_state = _STATE_AFTER[verdict]
+        if verdict == Verdict.REJECTED and state in _REFUSED_WAITS:
+            to_state = State.WAITING_HUMAN
+        self.transition(run.task_id, state, to_state, reason)
+
+    def start_review(self, coder_run_id: str, *, model: str) -> str:
+        """Start a reviewer's run that judges a coder's open run and return its ID.
+
+        The task must be reviewing and have no open review.
+        """
+        run_id = f"run-{secrets.token_hex(6)}"
+        with _transaction(self._db):
+            row = self._db.execute(
+                "SELECT task_id, state FROM runs JOIN tasks ON tasks.id = task_id"
+                " WHERE runs.id = ? AND role = ? AND ended_at IS NULL",
+                (coder_run_id, Role.CODER),
+            ).fetchone()
+            if row is None or row["state"] != State.REVIEWING:
+                raise WrongState(f"run {coder_run_id} is not waiting for a review")
+            if self._db.execute(
+                "SELECT 1 FROM runs WHERE task_id = ? AND role = ? AND ended_at IS NULL",
+                (row["task_id"], Role.REVIEWER),
+            ).fetchone():
+                raise WrongState(f"run {coder_run_id} has an open review")
+            self._db.execute(
+                "INSERT INTO runs (id, task_id, started_at, role, model, judged_run)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, row["task_id"], _now(), Role.REVIEWER, _storable(model),
+                 coder_run_id),
+            )
+        return run_id
+
+    def _require_open_review(self, run_id: str) -> None:
+        """Raise unless ``run_id`` is an open reviewer's run; inside a transaction."""
+        if not self._db.execute(
+            "SELECT 1 FROM runs WHERE id = ? AND role = ? AND ended_at IS NULL",
+            (run_id, Role.REVIEWER),
+        ).fetchone():
+            raise WrongState(f"run {run_id} is not an open review")
+
+    def add_review(
+        self, run_id: str, *, tree: str, answer: str, findings: list[dict[str, Any]]
+    ) -> None:
+        """Record one submission of an open review. It is never changed."""
+        with _transaction(self._db):
+            self._require_open_review(run_id)
+            self._db.execute(
+                "INSERT INTO reviews (run_id, time, tree, answer, findings)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (run_id, _now(), tree, answer, json.dumps(findings)),
+            )
+
+    def end_review(
+        self, run_id: str, verdict: Verdict, reason: str, *, turns: int | None = None
+    ) -> None:
+        """End an open review. The state of its task does not change."""
+        with _transaction(self._db):
+            self._require_open_review(run_id)
+            self._db.execute(
+                "UPDATE runs SET ended_at = ?, verdict = ?, reason = ?,"
+                " turns = coalesce(?, turns) WHERE id = ?",
+                (_now(), verdict, _storable(reason), turns, run_id),
+            )
+
+    def latest_review(self, run_id: str) -> Review | None:
+        """Return the newest submission of a review, or None."""
+        rows = self._rows(
+            "SELECT run_id, time, tree, answer, findings FROM reviews"
+            " WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+            run_id,
+        )
+        return self._to_review(rows[0]) if rows else None
+
+    def last_answered_review(self, coder_run_id: str) -> Review | None:
+        """Return the newest request for changes that a finished review of a run made."""
+        rows = self._rows(
+            "SELECT run_id, time, tree, answer, findings FROM reviews"
+            # Of each review, only the newest submission counts.
+            " WHERE id IN (SELECT max(id) FROM reviews GROUP BY run_id)"
+            " AND answer = 'changes' AND run_id IN (SELECT id FROM runs"
+            " WHERE judged_run = ? AND ended_at IS NOT NULL AND verdict = ?)"
+            " ORDER BY id DESC LIMIT 1",
+            coder_run_id,
+            Verdict.ACCEPTED,
+        )
+        return self._to_review(rows[0]) if rows else None
+
+    @staticmethod
+    def _to_review(row: sqlite3.Row) -> Review:
+        fields = dict(row)
+        fields["findings"] = json.loads(fields["findings"])
+        return Review(**fields)
 
     def run(self, run_id: str) -> Run:
         """Return one run."""
@@ -604,7 +994,7 @@ class Store:
     @staticmethod
     def _to_run(row: sqlite3.Row) -> Run:
         fields = dict(row)
-        fields["repair_used"] = bool(fields["repair_used"])
+        fields["role"] = Role(fields["role"])
         if fields["verdict"] is not None:
             fields["verdict"] = Verdict(fields["verdict"])
         return Run(**fields)
@@ -645,11 +1035,12 @@ class Store:
         summary: str,
         files: list[str],
         contract_version: str,
+        decisions: Sequence[str] = (),
     ) -> None:
         """Record one submission. A receipt is never changed."""
         self._write(
             "INSERT INTO receipts (run_id, time, tree, base, outcome, summary, files,"
-            " contract_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " contract_version, decisions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             run_id,
             _now(),
             tree,
@@ -658,19 +1049,22 @@ class Store:
             _storable(summary),
             json.dumps(files),
             contract_version,
+            json.dumps([_storable(decision) for decision in decisions]),
         )
 
     def latest_receipt(self, run_id: str) -> Receipt | None:
         """Return the newest receipt of a run, or None."""
         rows = self._rows(
             "SELECT run_id, time, tree, base, outcome, summary, files,"
-            " contract_version FROM receipts WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+            " contract_version, decisions FROM receipts WHERE run_id = ?"
+            " ORDER BY id DESC LIMIT 1",
             run_id,
         )
         if not rows:
             return None
         fields = dict(rows[0])
         fields["files"] = json.loads(fields["files"])
+        fields["decisions"] = json.loads(fields["decisions"])
         return Receipt(**fields)
 
     def set_commit_plan(self, run_id: str, fields: dict[str, Any]) -> None:
@@ -697,11 +1091,18 @@ class Store:
         cache_read: int,
         cache_write: int,
         model: str,
+        cost: float | None = None,
+        complete: bool = True,
     ) -> None:
-        """Record the tokens used in one turn of a run."""
+        """Record what one turn of a run used; a row of the same turn is replaced."""
         self._write(
             "INSERT INTO usage (run_id, turn, input_tokens, output_tokens, cache_read,"
-            " cache_write, model) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " cache_write, model, cost, complete) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (run_id, turn) DO UPDATE SET"
+            " input_tokens = excluded.input_tokens,"
+            " output_tokens = excluded.output_tokens, cache_read = excluded.cache_read,"
+            " cache_write = excluded.cache_write, model = excluded.model,"
+            " cost = excluded.cost, complete = excluded.complete",
             run_id,
             turn,
             input_tokens,
@@ -709,14 +1110,154 @@ class Store:
             cache_read,
             cache_write,
             _storable(model),
+            cost,
+            complete,
         )
 
     def usage_totals(self, run_id: str) -> Usage:
-        """Return the token totals of a run."""
+        """Return the totals of a run. One unknown cost makes the total cost unknown."""
         row = self._rows(
             "SELECT coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0),"
-            " coalesce(sum(cache_read), 0), coalesce(sum(cache_write), 0)"
+            " coalesce(sum(cache_read), 0), coalesce(sum(cache_write), 0),"
+            " CASE WHEN count(cost) < count(*) THEN NULL"
+            " ELSE coalesce(sum(cost), 0.0) END, coalesce(min(complete), 1)"
             " FROM usage WHERE run_id = ?",
             run_id,
         )[0]
-        return Usage(*row)
+        return Usage(*row[:5], complete=bool(row[5]))
+
+    def known_cost(self, run_id: str) -> float:
+        """Return the sum of the costs of a run that are known."""
+        return self._rows(
+            "SELECT coalesce(sum(cost), 0.0) FROM usage WHERE run_id = ?", run_id
+        )[0][0]
+
+    # Phases.
+
+    def create_phase(
+        self,
+        phase_id: str,
+        *,
+        title: str,
+        path: str,
+        base_commit: str,
+        approval: str,
+        branch: str,
+        task_ids: Sequence[str],
+    ) -> Phase:
+        """Add a running phase and hold the IDs of its packages for it.
+
+        Raises `TaskConflict` if one of the IDs is used by a task, a phase or a phase's
+        package.
+        """
+        with _transaction(self._db):
+            for name in (phase_id, *task_ids):
+                if self._db.execute(
+                    "SELECT 1 FROM tasks WHERE id = ?1 UNION ALL"
+                    " SELECT 1 FROM phases WHERE id = ?1 UNION ALL"
+                    " SELECT 1 FROM phase_tasks WHERE task_id = ?1",
+                    (name,),
+                ).fetchone():
+                    raise TaskConflict(f"the ID {name!r} is taken: use a new one")
+            self._db.execute(
+                "INSERT INTO phases (id, title, path, base_commit, approval, branch, state,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (phase_id, _storable(title), path, base_commit, approval, branch,
+                 PhaseState.RUNNING, _now()),
+            )
+            self._db.executemany(
+                "INSERT INTO phase_tasks (phase_id, position, task_id) VALUES (?, ?, ?)",
+                [(phase_id, position, task) for position, task in enumerate(task_ids)],
+            )
+        return self.phase(phase_id)
+
+    def phase(self, phase_id: str) -> Phase:
+        """Return one phase."""
+        rows = self._rows("SELECT * FROM phases WHERE id = ?", phase_id)
+        if not rows:
+            raise UnknownPhase(f"no phase {phase_id!r}")
+        fields = dict(rows[0])
+        fields["state"] = PhaseState(fields["state"])
+        return Phase(**fields)
+
+    def phase_task_ids(self, phase_id: str) -> list[str]:
+        """Return the IDs of the packages of a phase, in order."""
+        rows = self._rows(
+            "SELECT task_id FROM phase_tasks WHERE phase_id = ? ORDER BY position", phase_id
+        )
+        return [row[0] for row in rows]
+
+    def phase_transition(
+        self,
+        phase_id: str,
+        from_state: PhaseState,
+        to_state: PhaseState,
+        reason: str,
+        *,
+        commit: str | None = None,
+        approve: bool = False,
+        continued: bool = False,
+    ) -> None:
+        """Change the state of a phase and record the event, in one transaction.
+
+        ``commit`` is stored as the commit of the phase, ``approve`` lets one more
+        package pass and ``continued`` counts a continuation.
+        """
+        reason = _storable(reason)
+        with _transaction(self._db):
+            row = self._db.execute(
+                "SELECT state FROM phases WHERE id = ?", (phase_id,)
+            ).fetchone()
+            if row is None:
+                raise UnknownPhase(f"no phase {phase_id!r}")
+            if row["state"] != from_state:
+                raise WrongState(f"phase {phase_id!r} is {row['state']}, not {from_state}")
+            if to_state not in PHASE_TRANSITIONS.get(from_state, ()):
+                raise BadTransition(f"{from_state} to {to_state} is not allowed")
+            self._db.execute(
+                "UPDATE phases SET state = ?, reason = ?,"
+                " commit_id = coalesce(?, commit_id), approved = approved + ?,"
+                " continues = continues + ? WHERE id = ?",
+                (to_state, reason, commit, approve, continued, phase_id),
+            )
+            self._db.execute(
+                "INSERT INTO phase_events (phase_id, time, from_state, to_state, reason)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (phase_id, _now(), from_state, to_state, reason),
+            )
+
+    def count_start(self, phase_id: str) -> None:
+        """Count one more start of a phase."""
+        self._write("UPDATE phases SET starts = starts + 1 WHERE id = ?", phase_id)
+
+    def add_phase_checks(
+        self, phase_id: str, commit: str, results: Sequence[dict[str, Any]]
+    ) -> None:
+        """Record one round of exit checks, numbered after the last one.
+
+        Each result has name, status, exit_code, seconds and summary.
+        """
+        with _transaction(self._db):
+            number = self._db.execute(
+                "SELECT coalesce(max(round), 0) + 1 FROM phase_checks WHERE phase_id = ?",
+                (phase_id,),
+            ).fetchone()[0]
+            now = _now()
+            self._db.executemany(
+                "INSERT INTO phase_checks (phase_id, round, commit_id, name, status,"
+                " exit_code, seconds, summary, time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (phase_id, number, commit, _storable(result["name"]), result["status"],
+                     result["exit_code"], result["seconds"], _storable(result["summary"]), now)
+                    for result in results
+                ],
+            )
+
+    def phase_checks(self, phase_id: str) -> list[PhaseCheck]:
+        """Return the exit checks of every round, in order."""
+        rows = self._rows(
+            "SELECT round, commit_id, name, status, exit_code, seconds, summary, time"
+            " FROM phase_checks WHERE phase_id = ? ORDER BY id",
+            phase_id,
+        )
+        return [PhaseCheck(**dict(row)) for row in rows]
