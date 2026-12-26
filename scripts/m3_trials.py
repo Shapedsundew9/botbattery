@@ -26,8 +26,9 @@ from m2_demo import AGENT, IMAGE, ScriptedSession, found_containers, output
 
 from botbattery import cli, containers
 from botbattery.adapters import claude
+from botbattery.adapters.claude_quota import take_reading
 from botbattery.containers import ContainerWorker, run_docker
-from botbattery.quota import format_reading, take_reading
+from botbattery.quota import format_reading
 from botbattery.recorder import read_transcript, redact
 from botbattery.store import Role, State, Store, StoreError, Verdict
 from botbattery.workspace import git

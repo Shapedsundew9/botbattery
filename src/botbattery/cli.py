@@ -13,13 +13,12 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
 from botbattery import compare, containers, explain, ledger
-from botbattery.adapters import claude
+from botbattery.adapters.registry import KINDS
 from botbattery.approve import (
     ApproveError,
     check_safe,
@@ -41,7 +40,7 @@ from botbattery.config import (
 )
 from botbattery.containers import clean_output
 from botbattery.contract import TaskFile, load_task, parse_toml
-from botbattery.engine import Built, Engine, EngineError, refuse_all
+from botbattery.engine import Built, Engine, EngineError
 from botbattery.phase import (
     FINAL,
     WAITING,
@@ -54,7 +53,6 @@ from botbattery.phase import (
     load_phase,
 )
 from botbattery.project import Project, load_project
-from botbattery.quota import Reading, take_reading
 from botbattery.recorder import redact
 from botbattery.report import write_report
 from botbattery.review import visible
@@ -73,7 +71,7 @@ from botbattery.store import (
     UnknownTask,
     request_cancel,
 )
-from botbattery.worker import Worker
+from botbattery.worker import Kind
 from botbattery.workspace import (
     BranchTaken,
     WorkspaceError,
@@ -111,21 +109,6 @@ class _VersionAction(argparse.Action):
             parser.exit(2, f"botbattery: the package {DISTRIBUTION} is not installed\n")
         print(f"botbattery {version}", flush=True)
         parser.exit()
-
-
-@dataclass(frozen=True)
-class Kind:
-    """A kind of worker that a project can name."""
-
-    build: Callable[[Config, Project, Path], Worker]
-    read_quota: Callable[[float, float], Reading]
-    decide: Callable[..., bool] = refuse_all  # if its tool calls are allowed
-    log_parts: Sequence[str] = ()  # the folder of the clone that its logs are in
-
-
-KINDS: Mapping[str, Kind] = {
-    "claude": Kind(claude.claude_worker, take_reading, claude.decide, claude.LOG_PARTS)
-}
 
 
 def _build_workers(

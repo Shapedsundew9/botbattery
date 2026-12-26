@@ -7,11 +7,13 @@ two folders below the data folder: `clones/<run-id>/`, which the worker writes a
 hostile afterwards, and `judges/<run-id>/`, a bare Git folder that only the harness writes.
 Once the worker has started, no Git command uses the clone's `.git`: the clone only gives files.
 
-The base's Claude settings and MCP configuration are withheld from the clone, because the
-worker's adapter would read them; the tree of the clone's work holds them as the base does.
+The base's files that an agent would take as its settings (`known.SETTINGS_PATHS`) are
+withheld from the clone, because the worker's adapter would read them; the tree of the
+clone's work holds them as the base does.
 """
 
 import contextlib
+import fnmatch
 import io
 import os
 import re
@@ -28,6 +30,7 @@ from pathlib import Path
 from typing import IO, Any, Self
 
 from botbattery import hostile
+from botbattery.adapters import known
 
 GIT_TIMEOUT = 60  # seconds for one Git call
 MAX_ENTRIES = 100_000  # files and folders in a clone, ignored ones included
@@ -732,38 +735,45 @@ def _short_lines(source: IO[bytes], most: int) -> Iterator[bytes]:
 
 
 def _settings_reason(path: str, *, folder: bool = False) -> str | None:
-    """Say what makes a path of a tree part of the worker's settings, or None."""
+    """Say what makes a path of a tree part of the worker's settings, or None.
+
+    `casefold` and not `lower`: some file systems take a long s for an s, and only
+    `casefold` sees that.
+    """
     top, _, rest = path.partition("/")
     folded = top.casefold()
     second = rest.partition("/")[0].casefold()
-    if folded == ".mcp.json":
-        return "an MCP configuration"
-    if folded != ".claude":
-        return None
-    if top != ".claude" or (not rest and not folder):
-        return "a .claude entry that is not a plain folder of that name"
-    if second.startswith("settings") and second.endswith(".json"):
-        return "Claude settings"
+    for entry in known.SETTINGS_PATHS:
+        if folded != entry.path.casefold():
+            continue
+        if entry.files is None:
+            return entry.reason
+        if top != entry.path or (not rest and not folder):
+            return f"a {entry.path} entry that is not a plain folder of that name"
+        if second and fnmatch.fnmatchcase(second, entry.files):
+            return entry.reason
     return None
 
 
 def is_settings_path(path: str) -> bool:
-    """Say if a file at ``path`` is Claude settings or an MCP configuration of the repository.
+    """Say if a file at ``path`` is among the settings of an agent in the repository.
 
-    That includes other letter cases, and a file or link in place of the `.claude` folder.
+    That includes other letter cases, and a file or link in place of a settings folder.
     """
     return _settings_reason(path) is not None
 
 
 def _is_withheld(path: str) -> bool:
     """Say if a regular file of the base at ``path`` is withheld from the clone."""
-    if path == ".mcp.json":
-        return True
     folder, _, name = path.partition("/")
-    return (
-        folder == ".claude" and "/" not in name
-        and name.startswith("settings") and name.endswith(".json")
-    )
+    for entry in known.SETTINGS_PATHS:
+        if entry.files is None:
+            if path == entry.path:
+                return True
+        elif (folder == entry.path and name and "/" not in name
+              and fnmatch.fnmatchcase(name, entry.files)):
+            return True
+    return False
 
 
 def _remove_locks(folder: Path) -> None:

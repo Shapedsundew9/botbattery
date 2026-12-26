@@ -17,17 +17,16 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from botbattery.quota import (
+from botbattery.adapters.claude_quota import (
     USAGE_COMMAND,
     USAGE_TIMEOUT,
     Limit,
-    Reading,
     Runner,
-    format_reading,
     parse_usage,
     run_command,
     take_reading,
 )
+from botbattery.quota import Reading, format_reading
 
 DEFAULT_LOG = Path(".botbattery/quota.jsonl")
 

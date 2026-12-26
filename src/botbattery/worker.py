@@ -1,14 +1,19 @@
 """What the harness asks of a worker: start a session, prompt it, stop it."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from botbattery.contract import Limits
+from botbattery.quota import Reading
 from botbattery.store import Role
+
+if TYPE_CHECKING:  # both import modules that import this one
+    from botbattery.config import Config
+    from botbattery.project import Project
 
 
 class WorkerError(Exception):
@@ -151,3 +156,14 @@ class Worker(Protocol):
     def start(self, spec: WorkerSpec, handlers: Handlers) -> WorkerSession:
         """Start a worker. Raises WorkerError."""
         ...
+
+
+@dataclass(frozen=True)
+class Kind:
+    """A kind of worker that a project can name."""
+
+    build: Callable[["Config", "Project", Path], Worker]
+    read_quota: Callable[[float, float], Reading]
+    # If its tool calls are allowed; a kind that says nothing of its own gets none.
+    decide: Callable[..., bool] = lambda tool_name, tool_input, **context: False
+    log_parts: Sequence[str] = ()  # the folder of the clone that its logs are in
