@@ -49,11 +49,46 @@ Only the next milestone has a detailed plan; later ones hold a goal, a gate and 
 
 ## Phase 4 (M4): Flight recorder
 
+- **State:** done and merged into `main`, 26 December 2026.
 - **Primary objective:** explain runs and compare models, using the transcripts saved since M2.
+- **Core deliverables:**
+  1. Cheaper building: higher limits for a run, `scripts/suite.py` and the rules for a brief.
+  2. The usage ledger, `botbattery import`.
+  3. `botbattery explain`: cost by role, what filled the context, and lost caches.
+  4. `botbattery rerun` and `compare`, and three re-runs that compare Haiku with Sonnet as the coder.
 - **Gate:** the five conditions of the plan, all met on 26 December 2026. One check holds only in part, see the record.
 - **Answered:** SQLite is enough. No notebook was needed. One lost cache in the phase gives no threshold. The coder stays Sonnet.
 - **Plan and record:** [phase4-plan.md](phase4-plan.md), [phase4-decisions.md](phase4-decisions.md)
-- **Waiting on the user:** the Antigravity adapter and its spikes, until Gemini use is allowed.
+
+## Phase 5 (M5): Any worker in any role
+
+- **State:** started, 26 December 2026.
+- **Plan:** [phase5-plan.md](phase5-plan.md), approved 26 December 2026
+- **Primary objective:** the vendor of a worker is a setting, and a Python script is a worker like any other.
+- **Core deliverables, in this order:**
+  1. A spike of Antigravity (`agy`) in a container: a credential that the worker cannot reach, permissions, `submit`, token counts
+     and quota.
+  2. Each role names its worker. What is Claude's own (quota windows, tool names, logs, settings files) moves behind its adapter.
+  3. A Python worker, which has no model, quota or tokens. Its task may end in a message without a changed file, if the contract allows it (D-14).
+  4. A message in the format of the project's contract, checked every time. The AI review becomes the project's choice.
+  5. The Antigravity adapter.
+- **Small, on the way:** TB-24 and TB-25 of the [technical backlog](technical-backlog.md).
+- **Gate:** in one real phase Gemini reviews Claude's work and a Python worker completes a task, and the engine names no vendor.
+- **If the spike fails:** deliverables 2 to 4 are still built, and the user decides on another vendor for the gate.
+- **Decided:** Sonnet stays the coder ([phase4-decisions.md](phase4-decisions.md)).
+- **Allowed by the user, 26 December 2026:** `agy` runs for this phase, if the Google credential is protected. A worker must not be able to
+  read it. Unattended sessions still refuse `agy` (`tools.command_guard`).
+- **Known so far:** [agy-first-look.md](../research/agy-first-look.md). Google's terms allow the use over ACP.
+
+## Phase 6 (M6) and later: The project defines the roles
+
+- **Primary objective:** the harness assumes nothing about what a project builds ([vision.md](vision.md) §2.1).
+- **Open questions:**
+  1. How does a project declare its roles, their order and the content of each message, without a general workflow engine?
+  2. Where do the prompts and the form of a review live, once they are no longer in the engine?
+  3. Does a role need a profile of its own: tools, effort, read-only, limits?
+- **Gate:** set when phase 5 is done. One candidate: a project with other roles than coder and reviewer runs without a change to the
+  harness.
 
 ## Backlog, not scheduled
 
@@ -61,6 +96,7 @@ Only the next milestone has a detailed plan; later ones hold a goal, a gate and 
 - Retrying a failed task with a stronger model.
 - Parallel workers, path locking and merge coordination.
 - Codex, Copilot and local-model adapters.
+- While a vendor's quota is used up, going on with tasks of Python workers, local models or another vendor.
 - Embedding and searching saved reasoning.
 - A terminal live view (`harness watch`).
 - Sharing contracts between repositories.

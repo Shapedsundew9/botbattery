@@ -3,8 +3,8 @@
 Gives one coding task to one AI worker in a container, checks the work itself, has a second worker review it, and commits
 it on a branch of its own.
 
-The design and the plans are in [docs/vision](docs/vision), and the result of the last milestone is in
-[run-report.md](docs/vision/run-report.md).
+The design and the plans are in [docs/vision](docs/vision). [plan.md](docs/vision/plan.md) says where the project is, and the
+result of the last milestone is in [phase4-decisions.md](docs/vision/phase4-decisions.md).
 
 ## Running a task with botbattery
 

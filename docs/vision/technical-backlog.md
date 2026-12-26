@@ -28,6 +28,8 @@ planned, and shrink to one line when done.
 | TB-21 | Remove or move a wrong period of the usage ledger | When one is wrong | Open |
 | TB-22 | Check `approve` for two nits: a symlink that the phase turns into a folder may be refused falsely; a failed merge may give no reason | Next change of `approve` | Open, from reading the code only |
 | TB-23 | Clean text before its secrets are removed also in `cli.py`, `engine.py` and `phase.py`, where the order is still the other way | Next change of them | Open: a suspicion of the WP-4.4 review, no route for worker text found |
+| TB-24 | Record the versions of the worker image and of botbattery with each run; `compare` lists both as not recorded | M5 | Open |
+| TB-25 | Take the prices of `botbattery.explain` out of `tools.usage_report`: the harness must not depend on the tools of this repository | M5 | Open |
 
 ## Notes
 
