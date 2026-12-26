@@ -1,0 +1,225 @@
+# WP-5.2 of docs/vision/phase5-plan.md. Start it from a clean tree:
+# botbattery phase .harness/phases/roles.toml
+id = "roles"
+title = "Each role names its worker"
+tasks = [
+    ".harness/tasks/role-workers.toml",
+]
+
+# The exit checks run on the last commit. The first is the check of .harness/contracts/coding.toml,
+# which explains it. Only FEWEST_TESTS is higher: 902 tests ran before WP-5.2.
+[[checks]]
+name = "unit"
+command = ["sh", "-c", 'rm -f /tmp/all-tests-ran; python3 -P -c "$1" && test -e /tmp/all-tests-ran', "sh", """
+import os, site, sys, unittest
+from pathlib import Path
+
+LEFT_OUT = ("test_hooks_from_configuration_do_not_run", "test_every_push_fails")
+FEWEST_TESTS = 900
+
+packages = Path(site.getusersitepackages())
+packages.mkdir(parents=True, exist_ok=True)
+(packages / "tree.pth").write_text(os.getcwd() + "/src\\n")
+os.environ["PYTHONSAFEPATH"] = "1"
+sys.path += [os.getcwd() + "/src", os.getcwd()]
+
+def cases(suite):
+    for item in suite:
+        yield from cases(item) if isinstance(item, unittest.TestSuite) else [item]
+
+# By name and not by `discover`, which would put the tree's folder first on `sys.path`.
+names = sorted(f"tests.{path.stem}" for path in Path("tests").glob("test_*.py")
+               if not path.stem.startswith("test_spike_"))
+found = unittest.defaultTestLoader.loadTestsFromNames(names)
+suite = unittest.TestSuite(t for t in cases(found) if not t.id().endswith(LEFT_OUT))
+result = unittest.TextTestRunner().run(suite)
+if result.testsRun < FEWEST_TESTS:
+    print(f"only {result.testsRun} tests ran, at least {FEWEST_TESTS} are expected")
+elif result.wasSuccessful():
+    Path("/tmp/all-tests-ran").touch()
+"""]
+timeout_seconds = 900
+
+# The second runs tasks through the command with two made-up kinds of worker. It is not one of the
+# tests, so the workers cannot change it.
+[[checks]]
+name = "roles"
+command = ["python3", "-P", "-c", '''
+import contextlib, functools, io, os, subprocess, sys, tempfile
+from pathlib import Path
+
+sys.path.append(os.getcwd() + "/src")
+from botbattery import cli
+from botbattery.checks import CheckResult, CheckStatus
+from botbattery.quota import Reading
+from botbattery.store import Role, Store
+from botbattery.worker import StopReason, TurnResult, Usage
+
+SECRETS = {"alpha": "made-up-secret-4711", "beta": "made-up-secret-4712"}
+now = [0.0]  # a wait takes no time
+cli.Engine = functools.partial(cli.Engine, clock=lambda: now[0])
+wrong = []
+
+def expect(name, good, output=""):
+    print("right:" if good else "WRONG:", name)
+    if not good:
+        wrong.append(name)
+        print(output)
+
+class Session:
+    def __init__(self, fake, spec, handlers):
+        self.fake, self.spec, self.handlers = fake, spec, handlers
+
+    def prompt(self, text, *, seconds, turns, tokens=None):
+        if self.spec.role == Role.REVIEWER:
+            self.handlers.submit({"answer": "approve", "findings": []})
+        else:
+            (self.spec.clone / "work.txt").write_text("good")
+            self.handlers.submit({"outcome": "done", "summary": f"did it {' '.join(SECRETS.values())}", "files_changed": ["work.txt"],
+                                  "contract_version": 1})
+        return TurnResult(StopReason.FINISHED, Usage(10, 5), turns=1)
+
+    def close(self):
+        pass
+
+class Fake:
+    """A kind of worker, its quota and what was asked of both."""
+    def __init__(self, name, log, statuses=("ok",), secret=None):
+        self.name, self.log, self.statuses = name, log, list(statuses)
+        if secret:
+            self.secrets = lambda: [secret]
+
+    def start(self, spec, handlers):
+        self.log.append(("start", self.name, str(spec.role), spec.model))
+        return Session(self, spec, handlers)
+
+    def build(self, config, project, data):
+        self.log.append(("build", self.name))
+        return self
+
+    def read(self, five_hour, week):
+        self.log.append(("quota", self.name, five_hour, week))
+        status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+        return Reading(status, 50, 50, reason="made up")
+
+class Checks:
+    def run(self, check, tree_tar, output_path):
+        output_path.write_text("fine")
+        return CheckResult(check.name, CheckStatus.PASSED, 0, 0.0, "fine", output_path)
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), "-c", "user.name=u", "-c", "user.email=u@example.invalid", *args],
+                          capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"git {args} failed: {done.stderr}")
+    return done.stdout.strip()
+
+def repository(folder, project):
+    repo = Path(folder).resolve() / "repo"
+    (repo / ".harness/contracts").mkdir(parents=True)
+    (repo / ".harness/contracts/code.toml").write_text(
+        'version = 1\nprotected = [".harness/**"]\n[limits]\nminutes = 5\nturns = 20\ntokens = 10000\n'
+        '[[checks]]\nname = "unit"\ncommand = ["true"]\ntimeout_seconds = 5\n')
+    (repo / ".harness/project.toml").write_text(project)
+    (repo / ".gitignore").write_text(".botbattery/\n")
+    (repo.parent / "task.toml").write_text('id = "t"\ntitle = "T"\ncontract = "code"\nprompt = "Do it."\n')
+    git(repo, "init", "--quiet", "--initial-branch=main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "x")
+    return repo
+
+def command(repo, log, kinds, *argv):
+    out = io.StringIO()
+    def sleep(seconds):
+        now[0] += seconds
+        log.append(("sleep",))
+    with contextlib.chdir(repo), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        code = cli.main(
+            [str(arg) for arg in argv], build_check_runner=lambda config, run_id: Checks(),
+            stop_containers=lambda run_id: None, sleep=sleep,
+            config_path=repo.parent / "none.toml",
+            **({"kinds": {name: cli.Kind(fake.build, fake.read) for name, fake in kinds.items()}} if kinds else {}))
+    return code, out.getvalue()
+
+def case(project, statuses=None, names=("alpha", "beta"), then=()):
+    """Run the task once in a new repository. Return code, output, log, repository."""
+    folder = tempfile.mkdtemp()
+    repo, log = repository(folder, project), []
+    kinds = {name: Fake(name, log, (statuses or {}).get(name, ("ok",)), SECRETS.get(name)) for name in names}
+    code, out = command(repo, log, kinds, "run", repo.parent / "task.toml")
+    for argv in then:
+        log.append(("then",))
+        code, more = command(repo, log, kinds, *argv)
+        out += more
+    return code, out, log, repo
+
+def of(log, what):
+    return [entry[1:] for entry in log if entry[0] == what]
+
+WORKERS = """
+[workers.one]
+kind = "alpha"
+model = "model-a"
+five_hour = 30
+week = 15
+[workers.two]
+kind = "beta"
+model = "model-b"
+five_hour = 7
+week = 3
+"""
+NEW = WORKERS + '[roles]\ncoder = "one"\nreviewer = "two"\n'
+OLD = '[models]\ncoder = "c"\nreviewer = "r"\n[quota]\nfive_hour = 25\n'
+
+code, out, log, repo = case(NEW)
+expect("two kinds: accepted", code == 0, out)
+expect("each role has its kind and model", of(log, "start") == [("alpha", "coder", "model-a"), ("beta", "reviewer", "model-b")], log)
+expect("each quota has its thresholds, before the coder",
+       log[2:4] == [("quota", "alpha", 30, 15), ("quota", "beta", 7, 3)] and len(of(log, "quota")) == 2, log)
+if code == 0:
+    files = b"".join(path.read_bytes() for path in (repo / ".botbattery").rglob("*") if path.is_file())
+    message = git(repo, "log", "-1", "--format=%B", "botbattery/t")
+    for kind, secret in SECRETS.items():
+        expect(f"the secret of {kind} is nowhere", secret.encode() not in files and secret not in out + message)
+    with Store.open_readonly(repo / ".botbattery/harness.db") as store:
+        expect("the models are in the runs", [run.model for run in store.runs("t")] == ["model-a", "model-b"])
+
+code, out, log, repo = case(NEW, {"beta": ("pause", "ok")})
+first = log.index(("start", "alpha", "coder", "model-a")) if of(log, "start") else 0
+expect("the reviewer's limit stops the coder from starting", code == 0 and ("sleep",) in log[:first]
+       and [entry[0] for entry in of(log[:first], "quota")] == ["alpha", "beta", "alpha", "beta"], log)
+expect("the wait names the kind", "beta: " in out, out)
+
+code, out, log, repo = case(WORKERS + '[roles]\ncoder = "one"\nreviewer = "one"\n')
+expect("one kind for both roles is built and read once, the other never",
+       code == 0 and of(log, "build") == [("alpha",)] and of(log, "quota") == [("alpha", 30, 15)]
+       and [entry[1:] for entry in of(log, "start")] == [("coder", "model-a"), ("reviewer", "model-a")], (out, log))
+
+code, out, log, repo = case(NEW, then=[("rerun", "t", "--coder", "other")])
+expect("a re-run changes the model and not the kind",
+       code == 0 and of(log[log.index(("then",)):], "start") == [("alpha", "coder", "other"), ("beta", "reviewer", "model-b")], (out, log))
+
+code, out, log, repo = case(OLD, names=("claude",))
+expect("the old form works", code == 0 and of(log, "quota") == [("claude", 25, 10)]
+       and of(log, "start") == [("claude", "coder", "c"), ("claude", "reviewer", "r")], (out, log))
+
+for name, project, text in (
+    ("an unknown kind", NEW.replace('"beta"', '"gamma"'), "workers.two: unknown kind 'gamma', known are: alpha, beta"),
+    ("an unknown kind without a role", NEW + '[workers.three]\nkind = "gamma"\nmodel = "m"\n', "workers.three: unknown kind 'gamma'"),
+    ("a worker that is not there", NEW.replace('reviewer = "two"', 'reviewer = "six"'), "roles.reviewer: there is no worker 'six'"),
+    ("an unknown role", NEW + 'tester = "one"\n', "roles.tester"),
+    ("both forms", '[models]\ncoder = "c"\nreviewer = "r"\n' + NEW, "models: cannot stand beside workers and roles"),
+    ("no form", 'approval = "phase"\n', "roles: missing"),
+    ("a threshold in [quota]", NEW + "[quota]\nweek = 10\n", "quota.week: belongs to a worker"),
+):
+    code, out, log, repo = case(project)
+    expect(f"refused: {name}", code == 2 and text in out and not log and not (repo / ".botbattery").exists(), (code, out, log))
+
+repo = repository(tempfile.mkdtemp(), OLD)
+code, out = command(repo, [], None, "run", repo.parent / "task.toml")
+expect("the real command knows claude and asks for the accepted risk",
+       sorted(cli.KINDS) == ["claude"] and code == 2 and "Q-5" in out and not (repo / ".botbattery").exists(), out)
+
+sys.exit(f"{len(wrong)} wrong: {wrong}" if wrong else 0)
+''']
+timeout_seconds = 300

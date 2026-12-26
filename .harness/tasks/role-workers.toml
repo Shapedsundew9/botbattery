@@ -1,0 +1,142 @@
+id = "role-workers"
+title = "Let each role name its worker"
+contract = "coding"
+prompt = '''
+A project says in `.harness/project.toml` which worker fills which role: the coder can be a worker of one kind and the reviewer one of another.
+Each has its own model and its own limits for the quota. Files in today's form go on working without a change.
+
+# Not in this package
+
+New kinds of worker (`claude` stays the only one that the command knows), new roles, a move of Claude's code to other modules, a kind in the database, a reading of the
+quota between the coder and the reviewer. For a reviewer: their absence is not a defect of this package.
+`.harness/` is protected: do not change the project file of this repository. It stays in the old form for now.
+
+Files you may change: `src/botbattery/project.py`, `src/botbattery/engine.py`, `src/botbattery/cli.py`, `tests/test_harness_project.py`,
+`tests/test_harness_engine.py`, `tests/test_harness_quota.py`, `tests/test_harness_cli.py`, `tests/test_harness_phase.py`, `tests/test_harness_compare.py`,
+`tests/harness_child.py`, other files in `tests/` only where a changed signature breaks them, `scripts/m2_demo.py`, `scripts/m3_trials.py`, `README.md`.
+
+# What exists (read only what you need)
+
+- `project.py`: `Project` with `models` (`coder`, `reviewer`) and `quota` (`five_hour`, `week`, `interval_seconds`, `plan_limit_rounds`). `load_project` reads it from a
+  commit. `contract.parse_toml` makes the error text, `<file>: <key>: <message>`; for an error of a validator of the whole model the key is empty.
+- `contract.py`: `Name` (`[a-z0-9-]{1,40}`), `Line`. `store.py`: `Role` with `CODER` and `REVIEWER`.
+- `engine.py`: `Engine(store, repo, data, worker, check_runner, *, stop_containers, read_quota, ...)`. `run_task` loads the project of the task's base commit and calls
+  `_wait_for_quota` before each `_attempt`. `self.worker` is used in `_work` (coder) and `_ask` (reviewer), the models in `_attempt` and `_one_review`.
+  `_recovery_steps` finishes a run that a killed harness left in checking or reviewing: in checking it runs the checks again, and in both it **starts a reviewer**, for any task in the
+  database, with the project of that task's base commit. It never starts a coder.
+- `cli.py`: `claude_worker(config, project, data)` builds the worker and refuses without the accepted risk. `main` hands `build_worker` and `read_quota` through `_run`,
+  `_rerun` and `_phase` to `_harness` and, a second time, to the code of `_phase`. A worker may have a method `secrets()`; not all have one.
+- `quota.py`: `Reading` with `status` (`ok`, `pause`, `unknown`), `format_reading`, `take_reading(five_hour, week)`.
+
+# The new form
+
+    [workers.writer]
+    kind = "claude"              # required
+    model = "claude-sonnet-5-6"  # required
+    five_hour = 20               # optional: 20
+    week = 10                    # optional: 10
+
+    [workers.judge]
+    kind = "claude"
+    model = "claude-opus-5-6"
+
+    [roles]                      # both required
+    coder = "writer"
+    reviewer = "judge"
+
+    [quota]                      # how to wait, for all workers
+    interval_seconds = 600
+    plan_limit_rounds = 3
+
+`five_hour` and `week` have the bounds they have now. The name of a worker is a `Name`, a kind too, a model is a `Line`. Unknown keys are errors, as everywhere.
+Both roles may name the same worker. A worker that fills no role is allowed: it lets a project change a role with one line.
+
+The old form is a file with `[models]`. It means two workers of the kind `claude` with those models and the thresholds of `[quota]`. `rerun` reads the project file of old
+commits, so this form stays.
+
+In `project.py`, for both forms:
+
+    class WorkerSettings(_Strict): kind: Name; model: Line; five_hour: ... = 20; week: ... = 10
+
+    Project.worker(role: Role) -> WorkerSettings
+    Project.kinds() -> list[str]        # of the workers that fill a role, each once, the coder's first
+
+Outside `project.py` nothing reads `project.models`, `quota.five_hour` or `quota.week` any more.
+
+Errors, each a ProjectError that names the file, with these texts in it:
+
+- `[models]` together with `[workers]` or `[roles]`: `models: cannot stand beside workers and roles`
+- neither `[models]` nor `[roles]`: `roles: missing`
+- a role with a worker that is not there: `roles.reviewer: there is no worker 'judge'`
+- `quota.five_hour` or `quota.week` written in the new form, also with the default value: `quota.five_hour: belongs to a worker, in [workers.<name>]`
+- a key that is wrong or missing in one table keeps the key in its text as today: `workers.writer.model:`, `roles.coder:`, `models.coder:`
+
+`load_project` does not know which kinds there are.
+
+# The kinds
+
+In `cli.py`:
+
+    @dataclass(frozen=True)
+    class Kind:
+        build: Callable[[Config, Project, Path], Worker]
+        read_quota: Callable[[float, float], Reading]
+
+    KINDS: Mapping[str, Kind] = {"claude": Kind(claude_worker, take_reading)}
+
+`main` gets the keyword argument `kinds: Mapping[str, Kind] = KINDS` in place of `build_worker` and `read_quota`, which go.
+
+In `engine.py`:
+
+    @dataclass(frozen=True)
+    class Built:
+        worker: Worker
+        read_quota: Callable[[float, float], Reading]
+
+`Engine(store, repo, data, workers, check_runner, *, stop_containers, sleep, secrets, report, clock)`: `workers: Mapping[str, Built]`, by kind, takes the place of `worker` and `read_quota`.
+
+# Behaviour
+
+1. Before anything is created, the command builds the worker of each kind that fills a role of the project, each kind once, also if both roles use it. Workers that fill no role
+   are not built, so `accept_token_risk` is needed only if a `claude` worker fills a role. But the kind of every worker in the file must be known, as a wrong name would otherwise
+   show only on the day it is used: ConfigError `workers.<name>: unknown kind '<kind>', known are: <kinds, sorted, with ", " between>`, exit code 2, no data folder.
+   All kinds are looked up before the first worker is built.
+2. The secrets of all built workers are removed from everything, whoever writes it: the coder's text can hold the secret of the reviewer's worker.
+   Use one function for this in `_harness` and `_phase`. `cli` goes on constructing the engine by the name `cli.Engine`, which tests replace.
+3. The coder's session is started by the worker of the coder's kind with the coder's model, or with `task.coder_model` if the task is a re-run, which changes the model and not the
+   kind. The reviewer's session is started by the worker of the reviewer's kind with its model. The line of `rerun` that names the models stays as it is.
+4. Before an attempt the quota is read for all kinds that fill a role, the coder's first: a run needs both, and coder's work is lost if the reviewer then meets its limit.
+   A kind is read once with the higher of the two values for each threshold if both roles use it. The first reading that is not `ok` parks the task and the next kind is not
+   read. After the interval all are read again, from the first on.
+   With one kind, all texts and events are as today. With two, `format_reading` is preceded by `<kind>: `, and the parts for "there is quota again" are joined with `; `.
+   A cancel during a reading works as today.
+5. `run_task` raises EngineError `task <id> needs a worker of kind '<kind>', which was not built` before anything is changed, if one is missing.
+6. Recovery starts a reviewer only if its kind was built. The command can have been started for another task, with another project file. Otherwise the run ends as interrupted, the task is
+   ready, and the reason is `the harness stopped while <state>, and no worker of kind '<kind>' was built`. The coder's kind does not matter here. Look at this before the checks run again. Nothing is raised, and other tasks go on.
+
+# Tests
+
+A test method for each case, not a subTest. A test of an error has everything else valid, and checks the text. Keep the tests that exist; change only how they hand over the
+worker and the quota. In the helpers (`Case.restart`, `CliCase.command`, `harness_child.py`) that is one place each.
+
+- `test_harness_project.py`: the new form with all values and with the defaults; the old form gives the same through `worker()`, with its thresholds; `kinds()` for one kind, two
+  kinds, and with a worker without a role; each error above; both thresholds in the new form's `[quota]`; a worker's name with a capital letter. `test_the_file_of_this_repository_is_valid` must pass
+  for the file in either form: ask `worker()`.
+- `test_harness_engine.py`, with two fake workers of the kinds `alpha` and `beta`: each role is started by its worker with its model; the runs in the store hold these models; a repair after a
+  review goes to the same coder's session, and a second reviewer is of `beta`; a re-run with `coder_model` is still of `alpha`; a missing kind raises and changes no table; recovery of
+  a run in checking and of one in reviewing whose reviewer's kind was not built ends as in 6, the one in checking without a check, and a second task is recovered; with only `beta` built and not the coder's `alpha`, recovery of each starts the reviewer.
+- `test_harness_quota.py`: both kinds are read in order, with their own thresholds; `beta` at its limit parks the task before the coder starts, and it goes on later; `alpha` at its limit: `beta` is not
+  read; two workers of one kind: one reading with the higher values, also if each is higher in one of them; the texts with one and with two kinds; a cancel during the second reading.
+- `test_harness_cli.py`: two kinds from the task file to the commit; an unknown kind, also of a worker without a role, creates no data folder and builds no worker; a kind without a role is not built; both roles of one kind build it
+  once; both workers have a secret of their own, the coder's summary holds both, and neither is in the database, the logs or the output, once through `run` and once through `phase`; a worker without `secrets()`; no `accept_token_risk` with only `alpha` and `beta`;
+  a `claude` worker in a role, with the real `KINDS` and without the accepted risk, is refused.
+
+`README.md`: the table of the project settings shows the new form, with one sentence on the old one.
+`scripts/m2_demo.py` and `scripts/m3_trials.py` use the changed signatures. Nothing tests them: check with `python3 -m py_compile`, and read the calls again.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the variables they need. You have about 40 tool calls and 35 minutes.
+Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_project tests.test_harness_quota`, and single classes of `tests.test_harness_engine`,
+`tests.test_harness_cli`, `tests.test_harness_phase` and `tests.test_harness_compare`, which are slow as a whole.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''
