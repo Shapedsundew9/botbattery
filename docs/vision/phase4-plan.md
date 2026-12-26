@@ -1,6 +1,6 @@
 # Phase 4 Execution Plan: Flight Recorder
 
-Status: **proposed**, 26 December 2026. The user chose the goal, step 0, the lead models and the cost gate (§6). All costs are API list prices.
+Status: **approved** by the user, 26 December 2026. The user chose the goal, step 0, the lead models and the cost gate (§6). All costs are API list prices.
 
 ## 1. Executive Summary & Deliverables Mapping
 
