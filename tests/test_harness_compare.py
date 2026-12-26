@@ -32,6 +32,7 @@ def bad_turn(number, session):
 class RerunCase(cli_tests.CliCase):
     def setUp(self):
         super().setUp()
+        self.task_file.write_text(f"{cli_tests.TASK}\n[limits]\nturns = 7\n")
         self.assertEqual(self.run_command()[0], 0)
         self.worker.sessions.clear()
         self.worker.reviews.clear()
@@ -77,6 +78,8 @@ class RerunTests(RerunCase):
         first, new = before[0], self.stored("t-rerun-1")[0]
         for name in ("title", "base_commit", "contract", "prompt", "limits"):
             self.assertEqual(getattr(new, name), getattr(first, name), name)
+        self.assertEqual(new.limits, {"turns": 7})
+        self.assertEqual([s.spec.limits.turns for s in self.worker.sessions], [7])
         self.assertEqual(
             (new.branch, new.rerun_of, new.coder_model),
             ("botbattery/t-rerun-1", "t", "other"),
@@ -168,6 +171,17 @@ class RerunTests(RerunCase):
         self.assertIn("rerun t-rerun-2:", self.rerun()[1])
 
     def test_a_rerun_that_is_rejected_exits_1(self):
+        def turn(number, session):
+            git(self.repo, "branch", "botbattery/t-rerun-1")  # taken before the commit
+            engine_tests.good_turn(number, session)
+
+        self.worker.turn = turn
+        code, out, _ = self.rerun()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.stored("t-rerun-1")[0].state, State.REJECTED)
+        self.assertRegex(out, r"(?m)^rejected: .*botbattery/t-rerun-1")
+
+    def test_a_rerun_that_is_cancelled_exits_1(self):
         with mock.patch.object(cli.Engine, "run_task", autospec=True) as run_task:
             run_task.side_effect = lambda engine, task_id: engine.store.transition(
                 task_id, State.READY, State.CANCELLED, "by hand"
