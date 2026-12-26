@@ -3,9 +3,9 @@ version = 1
 protected = [".harness/**", ".shared/**", ".devcontainer/**", ".github/**", ".claude/**"]
 
 [limits]
-minutes = 30
+minutes = 60
 turns = 60
-tokens = 5000000  # all four counts together, cache reads included
+tokens = 10000000  # all four counts together, cache reads included
 
 # The whole suite, in the worker image and without network. The package is not installed
 # there: it is imported from `src`. Tests that need Docker skip themselves, as does the

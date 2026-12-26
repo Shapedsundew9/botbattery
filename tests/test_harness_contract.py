@@ -64,7 +64,7 @@ class ContractTests(Base):
         cases = (
             ("version = 1", "version = 2", "version"),
             ("version = 1", "version = true", "version"),
-            ("minutes = 10", "minutes = 31", "limits.minutes"),
+            ("minutes = 10", "minutes = 61", "limits.minutes"),
             ("turns = 20", "turns = 61", "limits.turns"),
             ("tokens = 1000", 'tokens = "1000"', "limits.tokens"),
             ("tokens = 1000", "tokens = 1000\nmoney = 1", "limits.money"),
@@ -123,6 +123,14 @@ class ContractTests(Base):
 
     def test_longest_timeout_is_allowed(self):
         self.contract(CONTRACT.replace("timeout_seconds = 60", "timeout_seconds = 1800"))
+
+    def test_longest_minutes_are_allowed_in_contract_and_task(self):
+        contract = self.contract(CONTRACT.replace("minutes = 10", "minutes = 60"))
+        self.assertEqual(contract.limits.minutes, 60)
+        task = self.task(TASK + "[limits]\nminutes = 60\n")
+        self.assertEqual(run_limits(task, contract).minutes, 60)
+        with self.assertRaisesRegex(ContractError, "limits.minutes"):
+            run_limits(self.task(TASK + "[limits]\nminutes = 61\n"), contract)
 
     def test_link_is_not_a_contract(self):
         self.path.symlink_to("x")
