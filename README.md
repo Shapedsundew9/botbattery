@@ -58,6 +58,38 @@ botbattery status                                  # show all tasks
 botbattery cancel version-option                   # cancel a task
 ```
 
+A contract can also declare a message: fields that the worker of a task must hand in with its submission.
+
+```toml
+[message.duration_ms]
+type = "number"
+description = "How long the slowest query took."
+
+[message.sources]
+type = "texts"
+description = "Where each figure comes from."
+required = false
+pattern = "https://.+"
+max_length = 300
+max_items = 10
+```
+
+There are at most 20 fields. A name is a lower-case letter and up to 39 more of `a-z`, `0-9` and `_`.
+
+- `type`: `text`, `integer` (at most 2**53 in size), `number` (finite), `boolean` or `texts` (a list of texts).
+- `description`: one line of at most 500 characters. It is all that the worker learns of the meaning.
+- `required`: default `true`. It applies when the worker says that it is done; a blocked worker may leave all out.
+- `pattern`: a Python regular expression of at most 500 characters that the whole text, or each text of a list, must
+  match. Only for `text` and `texts`.
+- `max_length`: characters of one text, 1 to 20000, default 1000. Only for `text` and `texts`.
+- `max_items`: texts of a list, 1 to 100, default 20. Only for `texts`.
+
+A text may not be blank, `null` is never a value (leave an optional field out) and unknown fields are refused. As JSON
+the whole message has at most 50,000 characters. The patterns of one submission get 5 seconds together; a text that
+is not decided by then is refused. A violation goes back to the worker, which can repair it. The accepted message is
+stored with the receipt, without the secrets, and the reviewer is asked to judge it. The harness checks the form of a
+message, not whether it is true.
+
 Work that passed its checks is judged by a fresh reviewer: a second worker with its own container, its own clone and the
 reviewer's model. It approves or asks for changes. The worker of the task then gets the findings, its repair passes the
 checks again, and a new reviewer judges it. A reviewer that gives no answer is replaced once.

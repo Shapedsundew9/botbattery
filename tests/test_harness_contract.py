@@ -157,6 +157,107 @@ class ContractTests(Base):
                           ".harness/contracts/default.toml", ".HARNESS"])
 
 
+MESSAGE = """
+[message.duration_ms]
+type = "number"
+description = "How long the slowest query took."
+
+[message.sources]
+type = "texts"
+description = "Where each figure comes from."
+required = false
+pattern = "https://.+"
+max_length = 300
+max_items = 10
+"""
+
+
+class MessageTests(Base):
+    def field(self, *lines, name="f"):
+        return self.contract(CONTRACT + f"[message.{name}]\n" + "\n".join(lines) + "\n")
+
+    def refused(self, text, *lines, **options):
+        with self.assertRaisesRegex(ContractError, text):
+            self.field(*lines, **options)
+
+    def test_the_example(self):
+        fields = self.contract(CONTRACT + MESSAGE).message
+        self.assertEqual(list(fields), ["duration_ms", "sources"])
+        number, sources = fields.values()
+        self.assertEqual(
+            (number.type, number.required, number.pattern), ("number", True, None)
+        )
+        self.assertEqual(
+            (sources.required, sources.pattern, sources.max_length, sources.max_items),
+            (False, "https://.+", 300, 10),
+        )
+
+    def test_the_defaults_and_no_message(self):
+        field = self.field('type = "texts"', 'description = "d"').message["f"]
+        self.assertEqual((field.max_length, field.max_items, field.required), (1000, 20, True))
+        self.assertEqual(self.contract().message, {})
+
+    def test_type(self):
+        self.refused("type", 'type = "float"', 'description = "d"')
+        self.refused("type", 'description = "d"')
+
+    def test_description(self):
+        for line in ("", 'description = ""', 'description = "a\\nb"',
+                     f'description = "{"d" * 501}"'):
+            with self.subTest(line=line[:30]):
+                self.refused("description", 'type = "text"', line)
+
+    def test_required_and_unknown_keys(self):
+        self.refused("required", 'type = "text"', 'description = "d"', 'required = "no"')
+        self.refused("other", 'type = "text"', 'description = "d"', "other = 1")
+
+    def test_limits(self):
+        for key, values in (
+            ("pattern", ('""', f'"{"a" * 501}"')),
+            ("max_length", (0, 20001)),
+            ("max_items", (0, 101)),
+        ):
+            for value in values:
+                with self.subTest(key=key, value=str(value)[:10]):
+                    self.refused(key, 'type = "texts"', 'description = "d"', f"{key} = {value}")
+
+    def test_keys_of_other_types_even_with_the_default(self):
+        for type, line in (
+            ("integer", 'pattern = "a"'), ("boolean", "max_length = 1000"),
+            ("number", "max_length = 1000"), ("text", "max_items = 20"),
+        ):
+            with self.subTest(type=type, line=line):
+                self.refused(
+                    f"{line.split()[0]} is only for", f'type = "{type}"', 'description = "d"',
+                    line,
+                )
+
+    def test_a_pattern_that_is_no_regular_expression_or_overflows(self):
+        for pattern in ("(", "a{99999999999}", "(" * 400 + ")" * 100):
+            with self.subTest(pattern=pattern[:20]):
+                self.refused(
+                    "not a Python regular expression", 'type = "text"', 'description = "d"',
+                    f"pattern = '{pattern}'",
+                )
+
+    def test_names(self):
+        for name in ("A", "1a", "a-b", '"a\\n"', "a" * 41):
+            with self.subTest(name=name):
+                self.refused("message", 'type = "text"', 'description = "d"', name=name)
+        self.field('type = "text"', 'description = "d"', name="a" * 40)
+
+    def test_at_most_twenty_fields(self):
+        def fields(count):
+            return CONTRACT + "".join(
+                f'[message.f{number}]\ntype = "text"\ndescription = "d"\n'
+                for number in range(count)
+            )
+
+        self.assertEqual(len(self.contract(fields(20)).message), 20)
+        with self.assertRaisesRegex(ContractError, "message"):
+            self.contract(fields(21))
+
+
 class TaskTests(Base):
     def test_valid_and_defaults(self):
         task = self.task()

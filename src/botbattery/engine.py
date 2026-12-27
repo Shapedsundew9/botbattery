@@ -370,7 +370,7 @@ class Engine:
         run.deadline = self.clock() + run.limits.minutes * 60
         spec = WorkerSpec(
             run.id, run.workspace.clone, WORK_DIR, run.model, run.limits,
-            idle_seconds=self._idle_seconds(run),
+            idle_seconds=self._idle_seconds(run), message=run.contract.message,
         )
         try:
             worker = self.workers[run.project.worker(Role.CODER).kind].worker
@@ -604,7 +604,18 @@ class Engine:
             summary=clean(run.checked.summary),
             findings=findings,
             since=since,
+            message=self._redacted_message(run.checked.message),
         )
+
+    def _redacted_message(self, message: dict[str, Any]) -> dict[str, Any]:
+        """Return the message without secrets in its texts, those of lists included."""
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, list):
+                return [clean(item) for item in value]
+            return redact(value, self.secrets) if isinstance(value, str) else value
+
+        return {name: clean(value) for name, value in message.items()}
 
     def _redacted(self, finding: dict[str, Any]) -> dict[str, Any]:
         return finding | {
@@ -831,6 +842,10 @@ class Engine:
             f"- {check.name}: {' '.join(check.command)}" for check in contract.checks
         )
         protected = ", ".join([".harness/**", *contract.protected])
+        message = (
+            "- In `message` of submit, give the fields that its schema describes.\n"
+            if contract.message else ""
+        )
         return (
             f"{run.task.title}\n\n{run.task.prompt}\n\n"
             "Rules:\n"
@@ -840,6 +855,7 @@ class Engine:
             "- When you are done, or cannot do the task, call the submit tool with "
             f"contract_version {contract.version}.\n"
             "- In `decisions` of submit, name each choice the task did not settle, and why.\n"
+            f"{message}"
             "- The harness then runs these checks, which must pass:\n"
             f"{checks}"
         )
@@ -974,6 +990,7 @@ class Engine:
             fields["summary"] = redact(result.summary, self.secrets)
             fields["files"] = [redact(name, self.secrets) for name in result.files]
             fields["decisions"] = [redact(text, self.secrets) for text in result.decisions]
+            fields["message"] = self._redacted_message(result.message)
             self.store.add_receipt(run.id, **fields)
         return result
 

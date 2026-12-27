@@ -9,9 +9,16 @@ import re
 import tomllib
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 
 from botbattery.workspace import WorkspaceError, git
 
@@ -45,6 +52,14 @@ def _pattern(value: str) -> str:
     ):
         raise ValueError(f"bad path pattern {value!r}")
     return _no_control_characters(value)
+
+
+def _regex(value: str) -> str:
+    try:
+        re.compile(value)
+    except (re.error, OverflowError, RecursionError) as error:
+        raise ValueError(f"not a Python regular expression: {error}") from error
+    return value
 
 
 Name = Annotated[str, Field(pattern=f"^{_NAME}$")]
@@ -108,6 +123,31 @@ def _unique_names(checks: list[Check]) -> list[Check]:
 
 Checks = Annotated[list[Check], Field(min_length=1), AfterValidator(_unique_names)]
 
+FieldName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")]
+Regex = Annotated[str, Field(min_length=1, max_length=500), AfterValidator(_regex)]
+
+
+class MessageField(Strict):
+    """One field of the message that a coder hands in."""
+
+    type: Literal["text", "integer", "number", "boolean", "texts"]
+    description: Annotated[Line, Field(max_length=500)]
+    required: bool = True
+    pattern: Regex | None = None
+    max_length: Annotated[int, Field(ge=1, le=20_000)] = 1000  # characters of one text
+    max_items: Annotated[int, Field(ge=1, le=100)] = 20
+
+    @model_validator(mode="after")
+    def _only_for_its_types(self) -> Self:
+        for key, types in (
+            ("pattern", ("text", "texts")),
+            ("max_length", ("text", "texts")),
+            ("max_items", ("texts",)),
+        ):
+            if key in self.model_fields_set and self.type not in types:
+                raise ValueError(f"{key} is only for {' and '.join(types)}")
+        return self
+
 
 class Contract(Strict):
     """The rules of a repository for one kind of task."""
@@ -116,6 +156,7 @@ class Contract(Strict):
     limits: Limits
     checks: Checks
     protected: list[Pattern] = []
+    message: Annotated[dict[FieldName, MessageField], Field(max_length=20)] = {}
 
 
 def parse_toml[Model: BaseModel](model: type[Model], data: bytes, source: str) -> Model:

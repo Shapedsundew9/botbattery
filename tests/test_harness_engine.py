@@ -2063,5 +2063,84 @@ class RanOnTests(TwoKindsCase):
         self.assertIn(session.spec.run_id, self.stopped)
 
 
+MESSAGE = """[message.note]
+type = "text"
+description = "A note."
+pattern = "n .*"
+[message.sources]
+type = "texts"
+description = "Sources."
+"""
+
+
+class MessageTests(Case):
+    def declare(self):
+        """Commit a contract with a message and run the task `u` on it."""
+        path = self.repo / ".harness" / "contracts" / "code.toml"
+        path.write_text(CONTRACT + MESSAGE)
+        git(self.repo, *IDENTITY, "commit", "--quiet", "-am", "message")
+        self.base = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.store.add_task(
+            "u", title="T", base_commit=self.base, contract="code", prompt="p",
+            branch="botbattery/u", limits={},
+        )
+
+    def run_with(self, *messages):
+        """Let the coder submit these messages in turn, in one turn."""
+        self.answers = []
+
+        def turn(number, session):
+            session.write("work.txt", "good")
+            for message in messages:
+                self.answers.append(session.submit(submission() | {"message": message}))
+
+        self.declare()
+        self.worker.turn = turn
+        return self.engine.run_task("u")
+
+    def test_a_wrong_message_is_repaired_in_the_same_turn_and_reviewed(self):
+        good = {"note": "n ok", "sources": ["a"]}
+        self.assertEqual(self.run_with({"note": "bad", "sources": []}, good), State.ACCEPTED)
+        self.assertEqual(self.answers, [
+            {"accepted": False, "violations": [
+                "message.note must match as a whole this Python regular expression: n .*"
+            ]},
+            {"accepted": True},
+        ])
+        (session,), (reviewer,) = self.worker.sessions, self.worker.reviews
+        self.assertEqual(list(session.spec.message), ["note", "sources"])
+        self.assertEqual(reviewer.spec.message, {})
+        self.assertEqual(len(session.prompts), 1)
+        self.assertIn(
+            "why.\n- In `message` of submit, give the fields that its schema describes.\n",
+            session.prompts[0],
+        )
+        self.assertIn('note: n ok\nsources: ["a"]', reviewer.prompts[0])
+        run_id = session.spec.run_id
+        self.assertEqual(self.store.latest_receipt(run_id).message, good)
+
+    def test_without_a_right_message_there_is_no_receipt(self):
+        state = self.run_with({"note": "bad"})
+        self.assertNotEqual(state, State.ACCEPTED)
+        self.assertEqual(self.worker.reviews, [])
+        self.assertIsNone(self.store.latest_receipt(self.worker.sessions[0].spec.run_id))
+
+    def test_a_secret_in_the_message_is_in_no_file(self):
+        message = {"note": "n s3cret", "sources": ["a s3cret b"]}
+        self.assertEqual(self.run_with(message), State.ACCEPTED)
+        self.assertNotIn("s3cret", self.worker.reviews[0].prompts[0])
+        self.store.close()
+        for path in self.data.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"s3cret", path.read_bytes(), path)
+
+    def test_a_contract_without_fields_gives_the_prompts_of_today(self):
+        self.run_task()
+        (session,) = self.worker.sessions
+        self.assertEqual(session.spec.message, {})
+        self.assertNotIn("message", session.prompts[0])
+        self.assertNotIn("message", self.worker.reviews[0].prompts[0])
+
+
 if __name__ == "__main__":
     unittest.main()

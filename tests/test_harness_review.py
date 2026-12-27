@@ -202,5 +202,35 @@ class RepairPromptTests(unittest.TestCase):
         self.assertLess(max(len(line) for line in text.split("\n")), 2100)
 
 
+class MessagePromptTests(unittest.TestCase):
+    TITLE = "The message of the one who made the change"
+
+    def test_the_block_follows_the_summary_and_is_announced(self):
+        text = prompt(message={"duration_ms": 1.5, "ok": True, "note": "é", "s": ["a", "é"]})
+        self.assertEqual(
+            blocks(text)[self.TITLE], 'duration_ms: 1.5\nok: true\nnote: é\ns: ["a", "é"]'
+        )
+        self.assertLess(text.index("came with a message"), text.index("The blocks <"))
+        self.assertLess(text.index("The summary of"), text.index(self.TITLE))
+
+    def test_a_text_cannot_pretend_to_be_a_field(self):
+        text = prompt(message={"note": "x\nduration_ms: 1"})
+        self.assertEqual(blocks(text)[self.TITLE], "note: x\n   duration_ms: 1")
+
+    def test_control_characters_are_visible(self):
+        text = prompt(message={"note": "a\x1b\r\ud800", "s": ["\u2028"]})
+        self.assertEqual(
+            blocks(text)[self.TITLE], 'note: a\\u001b\\r\\ud800\ns: ["\\u2028"]'
+        )
+
+    def test_without_a_message_the_prompt_is_as_before(self):
+        def same(**changed):
+            return re.sub("data-[0-9a-f]{16}", "mark", prompt(**changed))
+
+        self.assertEqual(same(message=None), same())
+        self.assertEqual(same(message={}), same())
+        self.assertNotIn("message", same())
+
+
 if __name__ == "__main__":
     unittest.main()
