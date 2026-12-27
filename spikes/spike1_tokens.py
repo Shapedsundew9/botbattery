@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from acp_client import TOKEN_NAME, open_session, read_token
-from tools.usage_report import Request, Totals, load_session, parse_time, total_of
+from botbattery.ledger import parse_time
+from tools.usage_report import Request, Totals, load_session, total_of
 
 REPO = Path(__file__).resolve().parent.parent
 PROMPTS = (

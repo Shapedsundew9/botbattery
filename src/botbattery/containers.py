@@ -20,6 +20,7 @@ _DOCKER_TIMEOUT = 60.0  # seconds for one short Docker command
 _REMOVE_TRIES = 10
 _VOLUME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}")
+_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")  # as `docker image inspect` says it
 _ESCAPES = re.compile(
     r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\n]*(\x07|\x1b\\)?|[ -/]*[0-~])?"
 )
@@ -229,8 +230,11 @@ def _write_settings(clone: Path, config: ConfigFolder) -> None:
 class _ContainerSession:
     """An ACP session whose container is removed when it closes."""
 
-    def __init__(self, session: AcpSession, run_id: str, docker: str) -> None:
+    def __init__(
+        self, session: AcpSession, run_id: str, docker: str, image: str | None
+    ) -> None:
         self._session, self._run_id, self._docker = session, run_id, docker
+        self.image = image  # the ID of the container's image, if docker told it
         self._removed = False
 
     def prompt(
@@ -289,9 +293,16 @@ class ContainerWorker:
                 docker=self.docker,
             )
             # `docker run` would try to pull a missing image from a public registry.
-            run_docker(self.docker, "image", "inspect", "--format", "{{.Id}}", self.image)
+            found = run_docker(
+                self.docker, "image", "inspect", "--format", "{{.Id}}", self.image
+            ).strip()
         except (DockerError, OSError) as error:
             raise WorkerError(f"the worker cannot be started: {error}") from error
+        image = found if _IMAGE_ID.fullmatch(found) else None
+        if image:
+            # By ID, or the name could be given to a new image after it was looked up.
+            # `worker_command` puts the image before `timeout`, its signal and seconds.
+            command[-len(self.agent_command) - 4] = image
         if config:
             _write_settings(spec.clone, config)
         log = self.log_folder and self.log_folder / f"{spec.run_id}.stderr.log"
@@ -306,4 +317,4 @@ class ContainerWorker:
             with contextlib.suppress(DockerError):
                 stop(spec.run_id, docker=self.docker)
             raise
-        return _ContainerSession(session, spec.run_id, self.docker)
+        return _ContainerSession(session, spec.run_id, self.docker, image)

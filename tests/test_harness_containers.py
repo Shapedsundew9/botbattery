@@ -51,6 +51,9 @@ if args[0] == "run":
     os.execv("@PYTHON@", ["python", "@AGENT@"])
 if mode == "broken":
     sys.exit("Cannot connect to the Docker daemon")
+if args[0] == "image" and os.path.exists(os.path.join(here, "image")):
+    with open(os.path.join(here, "image")) as source:
+        sys.stdout.write(source.read())
 if args[0] == "ps" and mode in ("found", "going"):
     print("abc")
     if mode == "going":
@@ -231,6 +234,29 @@ class ContainerWorkerTests(FakeCase):
             self.assertEqual(set(entry["env"]) - {"LC_CTYPE"}, {"PATH", "DOCKER_CONFIG"})
         self.assertEqual(self.settings().read_text(), "{}")
         self.assertTrue((self.root / "logs" / "run-1.stderr.log").exists())
+
+    def started_image(self, output):
+        """Start where `image inspect` prints ``output``; return the run's image and the session's."""
+        (self.root / "image").write_text(output)
+        session = self.worker().start(spec(self.clone), handlers())
+        self.addCleanup(session.close)
+        session.prompt('[{"text": "hi"}]', seconds=10, turns=5)
+        (args,) = [entry["args"] for entry in self.log() if entry["args"][0] == "run"]
+        return args[args.index("timeout") - 1], session.image
+
+    def test_the_container_is_started_from_the_id_of_the_image(self):
+        found = "sha256:" + "0a" * 32
+        self.assertEqual(self.started_image(f"{found}\n"), (found, found))
+
+    def test_no_output_of_inspect_leaves_the_name(self):
+        self.assertEqual(self.started_image(""), ("img", None))
+
+    def test_two_lines_of_inspect_leave_the_name(self):
+        line = "sha256:" + "0a" * 32 + "\n"
+        self.assertEqual(self.started_image(line * 2), ("img", None))
+
+    def test_output_that_is_no_id_leaves_the_name(self):
+        self.assertEqual(self.started_image("sha256:abc\n"), ("img", None))
 
     def test_the_lifetime_follows_the_idle_seconds(self):
         for idle, seconds in ((None, "3660"), (10, "70"), (9000, "9060")):

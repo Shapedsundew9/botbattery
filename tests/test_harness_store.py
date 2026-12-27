@@ -459,7 +459,7 @@ class FailureTests(StoreTestCase):
 
         def newer() -> None:
             Store.open(self.path).close()
-            database("PRAGMA user_version = 7")
+            database("PRAGMA user_version = 8")
 
         def older() -> None:
             Store.open(self.path).close()
@@ -651,7 +651,7 @@ class UpgradeTests(StoreTestCase):
                     [sys.executable, "-c", code, str(self.path), text or ""], timeout=30
                 )
                 self.assertEqual(done.returncode, -signal.SIGKILL)
-                self.assertEqual(schema(self.path)[2], (6,) if name == "after" else (1,))
+                self.assertEqual(schema(self.path)[2], (7,) if name == "after" else (1,))
                 if name != "after":
                     self.assertEqual(contents(self.path), self.old)
                 self.assert_old(self.backup)
@@ -687,7 +687,7 @@ class SecondUpgradeTests(StoreTestCase):
         )
         store.close()
         new = contents(self.path)
-        self.assertEqual(new.pop("runs"), [(*row, 0, None) for row in old.pop("runs")])
+        self.assertEqual(new.pop("runs"), [(*row, 0, None, None, None, None) for row in old.pop("runs")])
         self.assertEqual(new.pop("tasks"), [(*row, None, None, None) for row in old.pop("tasks")])
         self.assertEqual(new.pop("receipts"), [(*row, "[]") for row in old.pop("receipts")])
         self.assertEqual(new, old)
@@ -728,6 +728,7 @@ class ThirdUpgradeTests(StoreTestCase):
         self.assertEqual(store.latest_review("run-1").answer, "approve")
         store.close()
         new = contents(self.path)
+        self.assertEqual(new.pop("runs"), [(*row, None, None, None) for row in old.pop("runs")])
         self.assertEqual(new.pop("tasks"), [(*row, None, None, None) for row in old.pop("tasks")])
         self.assertEqual(new.pop("receipts"), [(*row, "[]") for row in old.pop("receipts")])
         self.assertEqual(new, old)
@@ -786,7 +787,10 @@ class FourthUpgradeTests(StoreTestCase):
         store.close()
         new = values(self.path)
         self.assertEqual(new.pop("tasks"), [(*row, None, None) for row in old["tasks"]])
-        self.assertEqual(new, {name: rows for name, rows in old.items() if name != "tasks"})
+        self.assertEqual(new.pop("runs"), [(*row, None, None, None) for row in old["runs"]])
+        self.assertEqual(
+            new, {name: rows for name, rows in old.items() if name not in ("tasks", "runs")}
+        )
         backup = self.folder / "state.db.v4.bak"
         self.assertEqual(schema(backup)[2], (4,))
         self.assertEqual(values(backup), old)
@@ -843,7 +847,10 @@ class FifthUpgradeTests(StoreTestCase):
         store.close()
         new = values(self.path)
         self.assertEqual(new.pop("tasks"), [(*row, None, None) for row in old["tasks"]])
-        self.assertEqual(new, {name: rows for name, rows in old.items() if name != "tasks"})
+        self.assertEqual(new.pop("runs"), [(*row, None, None, None) for row in old["runs"]])
+        self.assertEqual(
+            new, {name: rows for name, rows in old.items() if name not in ("tasks", "runs")}
+        )
         backup = self.folder / "state.db.v5.bak"
         self.assertEqual(schema(backup)[2], (5,))
         self.assertEqual(values(backup), old)
@@ -1190,6 +1197,89 @@ class ProcessTests(StoreTestCase):
                     idle = store.task("a").state in (State.READY, State.ACCEPTED)
                     self.assertEqual(len(is_open), 0 if idle else 1)
                     self.assertEqual(len(runs), 0 if count == 1 else 1)
+
+
+def make_version_6(path: Path) -> None:
+    """A database of version 6: version 5 and the fifth step, written out."""
+    make_version_5(path)
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("""
+            ALTER TABLE tasks ADD COLUMN rerun_of TEXT REFERENCES tasks (id);
+            ALTER TABLE tasks ADD COLUMN coder_model TEXT;
+            PRAGMA user_version = 6;
+        """)
+
+
+class SixthUpgradeTests(StoreTestCase):
+    def test_version_6_keeps_every_value_and_gets_the_schema_of_a_new_file(self):
+        make_version_6(self.path)
+        tables = (
+            *TABLES, "reviews", "phases", "phase_tasks", "phase_events", "phase_checks",
+            "sources", "shares", "requests", "outputs",
+        )
+
+        def values(path):
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                return {name: db.execute(f"SELECT * FROM {name}").fetchall() for name in tables}
+
+        old = values(self.path)
+        store = self.open_store()
+        self.assertEqual(
+            [(run.kind, run.image, run.botbattery) for run in store.runs("a")],
+            [(None, None, None)],
+        )
+        store.close()
+        new = values(self.path)
+        self.assertEqual(new.pop("runs"), [(*row, None, None, None) for row in old["runs"]])
+        self.assertEqual(new, {name: rows for name, rows in old.items() if name != "runs"})
+        backup = self.folder / "state.db.v6.bak"
+        self.assertEqual(schema(backup)[2], (6,))
+        self.assertEqual(values(backup), old)
+        Store.open(self.folder / "new.db").close()
+        self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+class RanOnStoreTests(StoreTestCase):
+    def reviewing(self, **values):
+        store = self.store_with_task()
+        run_id = store.start_run("a", **values)
+        for state in (State.WORKING, State.CHECKING, State.REVIEWING):
+            store.transition("a", store.task("a").state, state, "r")
+        return store, run_id
+
+    def recorded(self, store, run_id):
+        run = store.run(run_id)
+        return run.kind, run.image, run.botbattery
+
+    def test_both_runs_with_the_new_values(self):
+        store, run_id = self.reviewing(kind="k", botbattery="1+a")
+        review_id = store.start_review(run_id, model="r", kind="l", botbattery="1+b")
+        self.assertEqual(self.recorded(store, run_id), ("k", None, "1+a"))
+        self.assertEqual(self.recorded(store, review_id), ("l", None, "1+b"))
+
+    def test_both_runs_without_them(self):
+        store, run_id = self.reviewing()
+        review_id = store.start_review(run_id, model="r")
+        self.assertEqual(self.recorded(store, run_id), (None, None, None))
+        self.assertEqual(self.recorded(store, review_id), (None, None, None))
+
+    def test_set_image_of_an_open_run(self):
+        store, run_id = self.reviewing()
+        review_id = store.start_review(run_id, model="r")
+        store.set_image(review_id, "sha256:1")
+        self.assertEqual(store.run(review_id).image, "sha256:1")
+        self.assertIsNone(store.run(run_id).image)
+
+    def test_set_image_of_an_ended_run(self):
+        store, run_id = self.reviewing()
+        store.end_run(run_id, Verdict.CANCELLED, "r")
+        with self.assertRaisesRegex(store_module.WrongState, "has already ended"):
+            store.set_image(run_id, "sha256:1")
+        self.assertIsNone(store.run(run_id).image)
+
+    def test_set_image_of_an_unknown_run(self):
+        with self.assertRaises(store_module.UnknownRun):
+            self.open_store().set_image("run-none", "sha256:1")
 
 
 if __name__ == "__main__":

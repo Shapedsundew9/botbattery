@@ -1,5 +1,6 @@
 """Tests for what is known of all vendors before any is run, and for the list of them."""
 
+import ast
 import os
 import re
 import shutil
@@ -22,11 +23,6 @@ from botbattery.workspace import UnsuitableBase, is_settings_path
 SOURCE = Path(__file__).resolve().parent.parent / "src"
 NOT_A_FOLDER = "a .claude entry that is not a plain folder of that name"
 THIRD = known.SettingsPath(".other", "other settings", files="*")
-NEUTRAL = (
-    "acp_worker", "approve", "checks", "config", "containers", "contract", "engine", "gate",
-    "hostile", "permissions", "phase", "project", "quota", "recorder", "report", "review",
-    "store", "worker", "workspace",
-)
 VENDOR_WORDS = re.compile("claude|anthropic|opus|sonnet|haiku", re.IGNORECASE)
 
 
@@ -163,14 +159,34 @@ class KindTests(unittest.TestCase):
 
 class NeutralTests(unittest.TestCase):
     def test_no_vendor_is_named_outside_the_adapters(self):
+        package = SOURCE / "botbattery"
+        files = [
+            path for path in sorted(package.rglob("*.py"))
+            if path.relative_to(package).parts[0] != "adapters"
+        ]
+        self.assertGreaterEqual(len(files), 20)
         found = [
-            f"{name}.py:{number}: {line.strip()}"
-            for name in NEUTRAL
-            for number, line in enumerate(
-                (SOURCE / "botbattery" / f"{name}.py").read_text("utf-8").splitlines(), 1
-            )
+            f"{path.relative_to(package)}:{number}: {line.strip()}"
+            for path in files
+            for number, line in enumerate(path.read_text("utf-8").splitlines(), 1)
             if VENDOR_WORDS.search(line)
         ]
+        self.assertEqual(found, [], "\n".join(found))
+
+    def test_no_module_imports_the_tools_of_this_repository(self):
+        found = []
+        for path in sorted((SOURCE / "botbattery").rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text("utf-8"))):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names = [node.module]
+                else:
+                    continue
+                found += [
+                    f"{path.name}:{node.lineno}: {name}"
+                    for name in names if name.split(".")[0] == "tools"
+                ]
         self.assertEqual(found, [], "\n".join(found))
 
 

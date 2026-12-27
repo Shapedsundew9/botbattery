@@ -9,25 +9,15 @@ logs, never message content.
 import argparse
 import json
 import os
-import re
 import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-# US dollars per million tokens at API list price:
-# (input, 5-minute write, 1-hour write, cache read, output).
-# https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-24.
-PRICES = {
-    "claude-opus-5-6": (4.0, 5.0, 8.0, 0.20, 20.0),
-    "claude-sonnet-5-6": (2.0, 2.50, 4.0, 0.10, 10.0),
-    "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
-}
-# Haiku costs more for a request whose input is larger than this.
-HAIKU_LONG_LIMIT = 100_000
-HAIKU_LONG_PRICES = (0.50, 0.625, 1.0, 0.05, 2.50)
-
+from botbattery.adapters.claude_logs import project_log_dir
+from botbattery.adapters.prices import prices_of
+from botbattery.ledger import parse_time
 
 @dataclass
 class Request:
@@ -93,13 +83,9 @@ class Row:
 
 def request_cost(request: Request) -> float | None:
     """Return the API-equivalent cost in dollars, or None for an unknown model."""
-    for prefix, prices in PRICES.items():
-        if request.model.startswith(prefix):
-            break
-    else:
+    prices = prices_of(request.model, request.total_input)
+    if prices is None:
         return None
-    if prefix == "claude-haiku-5-5" and request.total_input > HAIKU_LONG_LIMIT:
-        prices = HAIKU_LONG_PRICES
     tokens = (
         request.input,
         request.write_5m,
@@ -107,18 +93,10 @@ def request_cost(request: Request) -> float | None:
         request.cache_read,
         request.output,
     )
-    return sum(count * price for count, price in zip(tokens, prices)) / 1_000_000
-
-
-def parse_time(text: object) -> datetime | None:
-    """Parse an ISO-8601 timestamp (UTC if it names no zone), or return None."""
-    if not isinstance(text, str):
-        return None
-    try:
-        time = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return time if time.tzinfo else time.replace(tzinfo=UTC)
+    per_million = (
+        prices.input, prices.write_5m, prices.write_1h, prices.cache_read, prices.output
+    )
+    return sum(count * price for count, price in zip(tokens, per_million)) / 1_000_000
 
 
 def _clean(text: object) -> str | None:
@@ -190,14 +168,6 @@ def read_log(path: Path) -> tuple[dict[object, Request], int]:
                 key = (path, number)
             requests[key] = _to_request(record)
     return requests, unreadable
-
-
-def project_log_dir(project_dir: str) -> Path:
-    """Return where Claude Code keeps the logs for a working directory."""
-    config = os.environ.get("CLAUDE_CONFIG_DIR")
-    base = Path(config) if config else Path.home() / ".claude"
-    name = re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(project_dir))
-    return base / "projects" / name
 
 
 def find_session(log_dir: Path, session: str | None) -> str | None:

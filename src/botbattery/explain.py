@@ -4,9 +4,9 @@ caches cost. It only reads the store."""
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 
+from botbattery.adapters.prices import prices_of
 from botbattery.review import visible
 from botbattery.store import LedgerRequest, Source, Store, UnknownRun, Verdict
-from tools.usage_report import HAIKU_LONG_LIMIT, HAIKU_LONG_PRICES, PRICES
 
 ROLES = ("lead", "coder", "reviewer", "other")
 NO_PACKAGE = "(no package)"
@@ -30,14 +30,13 @@ def _prices(request: LedgerRequest) -> tuple[float, ...] | None:
     """Return the prices per token of a request, or None if it has no price."""
     if request.cost is None:
         return None
-    for prefix, prices in PRICES.items():
-        if request.model.startswith(prefix):
-            break
-    else:
+    prices = prices_of(request.model, _input(request))
+    if prices is None:
         return None
-    if prefix == "claude-haiku-5-5" and _input(request) > HAIKU_LONG_LIMIT:
-        prices = HAIKU_LONG_PRICES
-    return tuple(price / 1_000_000 for price in prices)
+    ordered = (
+        prices.input, prices.write_5m, prices.write_1h, prices.cache_read, prices.output
+    )
+    return tuple(price / 1_000_000 for price in ordered)
 
 
 def _tally() -> dict:

@@ -132,7 +132,7 @@ PHASE_TRANSITIONS: dict[PhaseState, frozenset[PhaseState]] = {
 }
 
 _APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 _BUSY_SECONDS = 5.0
 _CANCEL_BUSY_SECONDS = 2.0
 _HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
@@ -327,6 +327,12 @@ _STEPS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE tasks ADD COLUMN rerun_of TEXT REFERENCES tasks (id)",
         "ALTER TABLE tasks ADD COLUMN coder_model TEXT",
     ),
+    (
+        # What a run ran on. NULL: not recorded, as for all runs before this step.
+        "ALTER TABLE runs ADD COLUMN kind TEXT",
+        "ALTER TABLE runs ADD COLUMN image TEXT",
+        "ALTER TABLE runs ADD COLUMN botbattery TEXT",
+    ),
 )
 
 
@@ -429,6 +435,9 @@ class Run:
     model: str | None
     review_repairs: int
     judged_run: str | None  # of a review: the coder's run that it judges
+    kind: str | None  # of the worker
+    image: str | None  # the ID of the image of its container
+    botbattery: str | None  # the version of the code that ran it
 
 
 @dataclass(frozen=True)
@@ -882,13 +891,15 @@ class Store:
         turns: int | None = None,
         repairs: int = 1,
         model: str | None = None,
+        kind: str | None = None,
+        botbattery: str | None = None,
         interrupted: bool = False,
         commit: str | None = None,
     ) -> str | None:
         """Change the state of a task, with its open runs, in one transaction.
 
         The run meant here is the coder's. Moving to preparing starts it, with
-        ``model``. Moving to ready, accepted, rejected, cancelled, waiting_quota or
+        ``model``, ``kind`` and ``botbattery``. Moving to ready, accepted, rejected, cancelled, waiting_quota or
         waiting_human ends it, if there is one, and an open review with it. For
         waiting_human its verdict is rejected, or interrupted if ``interrupted``.
         Moving from checking or reviewing back to working uses one repair of that
@@ -921,8 +932,12 @@ class Store:
             if to_state == State.PREPARING:
                 run_id = f"run-{secrets.token_hex(6)}"
                 self._db.execute(
-                    "INSERT INTO runs (id, task_id, started_at, model) VALUES (?, ?, ?, ?)",
-                    (run_id, task_id, now, None if model is None else _storable(model)),
+                    "INSERT INTO runs (id, task_id, started_at, model, kind, botbattery)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (run_id, task_id, now, *(
+                        None if value is None else _storable(value)
+                        for value in (model, kind, botbattery)
+                    )),
                 )
             if to_state == State.WORKING and from_state != State.PREPARING:
                 column = (
@@ -969,10 +984,33 @@ class Store:
         return run_id
 
     def start_run(
-        self, task_id: str, reason: str = "run started", *, model: str | None = None
+        self,
+        task_id: str,
+        reason: str = "run started",
+        *,
+        model: str | None = None,
+        kind: str | None = None,
+        botbattery: str | None = None,
     ) -> str:
         """Start a run of a ready task (ready to preparing) and return its ID."""
-        return self.transition(task_id, State.READY, State.PREPARING, reason, model=model)
+        return self.transition(
+            task_id, State.READY, State.PREPARING, reason,
+            model=model, kind=kind, botbattery=botbattery,
+        )
+
+    def set_image(self, run_id: str, image: str) -> None:
+        """Record the image that the worker of an open run was started from."""
+        with _transaction(self._db):
+            row = self._db.execute(
+                "SELECT ended_at FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise UnknownRun(f"no run {run_id!r}")
+            if row["ended_at"] is not None:
+                raise WrongState(f"run {run_id} has already ended")
+            self._db.execute(
+                "UPDATE runs SET image = ? WHERE id = ?", (_storable(image), run_id)
+            )
 
     def end_run(self, run_id: str, verdict: Verdict, reason: str) -> None:
         """End a coder's open run and move its task to the state that fits the verdict.
@@ -990,7 +1028,14 @@ class Store:
             to_state = State.WAITING_HUMAN
         self.transition(run.task_id, state, to_state, reason)
 
-    def start_review(self, coder_run_id: str, *, model: str) -> str:
+    def start_review(
+        self,
+        coder_run_id: str,
+        *,
+        model: str,
+        kind: str | None = None,
+        botbattery: str | None = None,
+    ) -> str:
         """Start a reviewer's run that judges a coder's open run and return its ID.
 
         The task must be reviewing and have no open review.
@@ -1010,10 +1055,13 @@ class Store:
             ).fetchone():
                 raise WrongState(f"run {coder_run_id} has an open review")
             self._db.execute(
-                "INSERT INTO runs (id, task_id, started_at, role, model, judged_run)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO runs (id, task_id, started_at, role, model, judged_run,"
+                " kind, botbattery) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (run_id, row["task_id"], _now(), Role.REVIEWER, _storable(model),
-                 coder_run_id),
+                 coder_run_id, *(
+                     None if value is None else _storable(value)
+                     for value in (kind, botbattery)
+                 )),
             )
         return run_id
 
