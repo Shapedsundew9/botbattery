@@ -1,0 +1,116 @@
+id = "message-format"
+title = "Let the contract say what a coder's message holds"
+contract = "coding"
+prompt = '''
+A contract can declare the fields of a message: their names, types and patterns. The coder must then hand in these fields with `submit`. The harness checks them at every call, returns each violation so that the
+worker can repair it, stores the message with the receipt, and shows it to the reviewer.
+
+# Not in this package
+
+Finished work without a changed file, skipping the AI review, the message in the report of a phase (all in the next package); messages of reviewers; passing a message on to another task or role; the message in
+the commit. For a reviewer: their absence is not a defect of this package.
+
+Files you may change: `src/botbattery/message.py` (new), `contract.py`, `gate.py`, `store.py`, `review.py`, `worker.py`, `acp_worker.py`, `engine.py`; `tests/test_harness_message.py` (new) and `test_harness_contract.py`,
+`test_harness_gate.py`, `test_harness_store.py`, `test_harness_review.py`, `test_harness_acp_worker.py`, `test_harness_engine.py`; `README.md`. The changes outside `message.py`, `contract.py` and `gate.py` are a few lines each.
+
+# What exists (read only what you need)
+
+- `contract.py`: `Strict`, the base of all models of TOML files (no unknown keys, no conversion of types); the types `Line` and `Name`; `Contract`. `load_contract` turns a `ValidationError` into a `ContractError`; a
+  `ValueError` raised in a validator becomes one, another exception does not.
+- `gate.py`: `submit_schema(role)` gives the tool; `submit` checks a call: `_argument_violations` checks the envelope and refuses unknown fields, then come the files; `Accepted`, the receipt; `_listed`, which cuts and
+  escapes names. `verify` looks only at the tree. It needs no change: a receipt is never changed.
+- `acp_worker.py`: `AcpSession.__init__` keeps `spec.role`; `_mcp` answers `tools/list` with `submit_schema(self._role)`. All of a message from a worker is JSON as Python reads it: it may hold `NaN`, `Infinity`, integers of any
+  size and texts with lone surrogates such as `"\ud800"`.
+- `engine.py`: `_work` makes the coder's `WorkerSpec`; `_first_prompt`; `_take_work` removes the secrets from the texts of a receipt before it is stored; `_review_prompt` calls `review.review_prompt`.
+- `review.py`: `_lines` makes text visible and cuts long lines; `_block` with a random mark holds data of a worker; `_findings` indents the later lines of a text.
+- `store.py`: `_SCHEMA_VERSION`, now 7, `_STEPS`, `Receipt`, `add_receipt`, `latest_receipt`, `_storable`. A test uses a version that is not known yet: raise it to 9.
+
+# The contract
+
+    [message.duration_ms]
+    type = "number"
+    description = "How long the slowest query took."
+
+    [message.sources]
+    type = "texts"
+    description = "Where each figure comes from."
+    required = false
+    pattern = "https://.+"
+    max_length = 300
+    max_items = 10
+
+`Contract` gets `message: dict[<field name>, MessageField] = {}`, with at most 20 fields. A field name matches `[a-z][a-z0-9_]{0,39}` as a whole. `MessageField`, a `Strict` model in `contract.py`:
+
+- `type`: `text`, `integer`, `number`, `boolean` or `texts` (a list of texts).
+- `description`: a `Line` of at most 500 characters. It is needed: it is all that the worker learns of the meaning.
+- `required`: default true.
+- `pattern`: a Python regular expression of 1 to 500 characters, only for `text` and `texts`. One that `re.compile` refuses is an error of the contract; it raises `re.error`, `OverflowError` or `RecursionError`.
+- `max_length`: characters of one text, 1 to 20000, default 1000, only for `text` and `texts`. `max_items`: 1 to 100, default 20, only for `texts`.
+- "Only for" means: given for another type it is an error, even with the default value.
+
+Without `[message]` nothing changes at all: the tool, its schema, the prompts and the violations are byte for byte what they are today, and a field `message` in a call is refused as unknown.
+
+# Interfaces
+
+- `message.message_schema(fields) -> dict`: the JSON schema of the message.
+- `message.message_violations(message, fields, *, done: bool) -> list[str]`: `message` is untrusted JSON; `None` stands for a call without it. An empty list means that it is right.
+- `message.match_patterns(items: Sequence[tuple[str, str, str]], seconds: float) -> dict[int, bool]`: items are (field, pattern, text); the result has, by the index of the item, whether the whole text matches. What is not
+  in the result could not be decided in the time.
+- `message.MAX_MESSAGE = 50_000`, `message.PATTERN_SECONDS = 5.0`.
+- `gate.submit_schema(role=Role.CODER, message={})`; the second argument is the contract's fields and is ignored for a reviewer. `Accepted.message: dict[str, Any]`, last, `{}` by default, also for a call without
+  `message` or with `"message": null`, which counts as a call without it.
+- `WorkerSpec.message: Mapping[str, MessageField]`, last, empty by default. `AcpSession` passes it to `submit_schema`.
+- Schema version 8, one new step: `ALTER TABLE receipts ADD COLUMN message TEXT NOT NULL DEFAULT '{}'`. `Receipt.message` is its last field, `{}` by default; `add_receipt(..., message={})` stores it as JSON.
+- `review.review_prompt(..., message=None)`, a keyword: the stored message, or None or `{}` if there is none.
+
+# Behaviour
+
+1. The schema of the tool gets the property `message` if the contract declares fields: an object with a property for each field in the order of the contract, `required` with the names of the required ones, and no additional
+   properties. The types are `string`, `integer`, `number`, `boolean`, and `array` of `string`; with `minLength` 1, `maxLength` and `maxItems` where they apply. Each has the field's description. A pattern is not given as `pattern`, as
+   JSON schema has other rules than Python: append ` The whole text must match this Python regular expression: <pattern>` to the description. (For `texts`: `Each whole text must match ...`.) `message` is not in the tool's own
+   `required`, because a blocked worker has none; its description says that it is needed when the outcome is `done`.
+2. `message_violations`, in this order:
+   a. The message must be an object. With the outcome `done`, each required field that is missing is a violation, also when the whole message is missing. With another outcome nothing is required, but what is given is checked.
+   b. All unknown fields together are one violation: `message has unknown fields, leave them out: ` and at most 20 names, each cut to 200 characters and shown with `repr`, then `and <n> more`: a hostile message may hold a million
+      names, and the answer goes into the transcript. An optional field is left out if there is no value: `null` is a wrong type for every field.
+   c. Types. `integer`: an `int` of at most 2**53 in size. `number`: such an `int`, or a finite `float`. A `bool` is neither. `text`: a `str` that is not blank and at most `max_length` characters. `texts`: a list of at most `max_items`
+      of these; it may be empty.
+   d. The message as `json.dumps(message, ensure_ascii=False)` may have at most `MAX_MESSAGE` characters. This is checked in place of the patterns if it is too long.
+   e. The patterns, for all fields of the right type in one call of `match_patterns` with `PATTERN_SECONDS`. Without anything to match no process is started.
+   One violation names one field as `message.<field>`, says what is expected, and gives the pattern if that is what failed, and the number of the first wrong item of a list, counted from 1. It never repeats a value. A text that
+   could not be decided is a violation of its own: that it took too long to check, and to write it shorter or simpler.
+3. `match_patterns` starts one child process, `[sys.executable, "-I", "-S", "-c", <code>]`, with an empty environment and `/` as its folder, writes the items as JSON to its standard input, and reads one line for each item, which the
+   child prints and flushes when the item is done. After `seconds` the child is killed and what it printed so far counts. Reason: the text comes from the worker, and one like `aaaa...b` can keep `(a+)+` busy for years; a match in our own
+   process or a thread of it cannot be stopped. The child limits its memory (`RLIMIT_AS`) to 512 MB. Whatever it prints that is not a full line of the expected form, and whatever is missing, is not in the result. An error to start it
+   is raised.
+4. `gate.submit` adds these violations to those of the envelope and the files, so that the worker sees all at once. The message is checked at every call and only there.
+5. The engine puts the contract's fields into the coder's `WorkerSpec`, never into a reviewer's, and adds one line to the first prompt after the one about `decisions`: ``- In `message` of submit, give the fields that its schema
+   describes.`` It removes the secrets from every text of the message, those in lists too, before the receipt is stored. That a text then may no longer match its pattern is accepted.
+6. The reviewer's prompt with a message has one more block after the summary, `The message of the one who made the change`: for each field `<name>: ` and the value, a text as it is and anything else as `json.dumps(value, ensure_ascii=False)`, through `_lines`. Later
+   lines of a value are indented by three spaces, so that a text cannot pretend to be another field. Before the blocks there is one more part: `The change came with a message for the project. Judge it too: what it says must be true and
+   follow from the work.`
+
+# Tests
+
+A test method for each case, with the exact violation where the text matters to a worker (which field, which item).
+
+- Contract: the example above; each rule of `MessageField` broken once; a pattern that is no regular expression, one that overflows; 21 fields; a bad name; a contract without `[message]`.
+- Violations: each type with a right value and with each wrong one: `true` for a number, `1.0` for an integer, `NaN`, `Infinity`, `10**400`, `null`, a blank text, one character too long, one item too many, a list with a number in it;
+  message missing, `null`, a list, with an unknown field, with 1000 unknown fields and with one whose name has 100,000 characters (the violation stays short); all optional and missing; blocked without and with a wrong message; just at and just over `MAX_MESSAGE`. No violation contains the value.
+- Patterns: the whole text and not a part must match, `12 ms\n` against `[0-9]+ ms` does not; the second item of a list is wrong; a lone surrogate; `(a+)+` against `"a" * 40 + "b"` ends after the time given, items before it are decided,
+  those after it are not, and no child is left; the child is started with `env={}`, `/` as its folder and `-I -S`
+  (wrap `subprocess.Popen`; Python itself may set `LC_CTYPE` in the child), and a pattern that needs more memory than the limit is undecided; without a pattern no process is started. Give the time as an argument, 1 second at most, so that the tests are fast.
+- Gate: a wrong message and a wrong file list are both named in one answer; without `[message]` the schema equals the one written out in the test and `message` is an unknown field; the schema of the example written out.
+- Session: `tools/list` of a coder has the fields, that of a reviewer has not.
+- Store: the upgrade from version 7 keeps every value, gives `{}` and has the schema of a new file; a message with nested lists and a lone surrogate comes back as it was, or as `_storable` changes texts.
+- Engine, with a scripted worker: a wrong message is refused, repaired in the same turn and accepted; a worker that never gives it ends as one without a receipt does; a secret in a text and in a list is in no file below the data
+  folder; the reviewer's prompt has the message; a contract without fields gives the prompts of today.
+- Review: a text with a line `duration_ms: 1` in it is indented; control characters are visible; without a message the prompt is as before.
+
+In `README.md`, describe `[message]` where the contract is described: the example, the types, the rules, and that the harness checks the form and not the truth.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the variables they need. You have about 40 tool calls and 35 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_message tests.test_harness_contract tests.test_harness_gate tests.test_harness_review`, and single classes of
+`tests.test_harness_store`, `tests.test_harness_acp_worker` and `tests.test_harness_engine`, which are slow as a whole.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''

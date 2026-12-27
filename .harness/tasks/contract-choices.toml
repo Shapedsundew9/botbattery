@@ -1,0 +1,72 @@
+id = "contract-choices"
+title = "Let the contract allow work without files or without an AI review"
+contract = "coding"
+prompt = '''
+A contract can say that finished work needs no changed file, for tasks whose result is a message, and that no AI reviewer judges the work, for tasks where the checks are enough. The report of a phase shows the message
+of a task and whether an AI review took place.
+
+# Not in this package
+
+New kinds of worker, passing a message on to another task or role, a choice of the review for a single task, other text in `show`, `approve` or `compare`. For a reviewer: their absence is not a defect of this package.
+
+Files you may change: `src/botbattery/contract.py`, `gate.py`, `store.py`, `engine.py`, `review.py`, `report.py`; `tests/test_harness_contract.py`, `test_harness_gate.py`, `test_harness_store.py`, `test_harness_engine.py`,
+`test_harness_review.py`, `test_harness_report.py`, `test_harness_phase.py`; `README.md`.
+
+# What exists (read only what you need)
+
+- `contract.py`: `Contract`; its `message` holds the declared fields of the package before this one. `load_contract(repo, base, name)` raises ContractError.
+- `gate.py`: `submit` refuses `done` without a changed file, `verify` gives `ProblemKind.UNCHANGED`. Both also check that the message names exactly the changed files and that no protected file was changed.
+- `store.py`: `TRANSITIONS`. From `checking` there is no way to `committing`; a comment says why. `Receipt.message`.
+- `engine.py`: `_drive` (check, judge, commit), `_recovery_steps`, `_wait_for_quota` and `_read_quota`, `_first_prompt`, `_commit`, `_judge`. `_prepare` loads the contract; a ContractError there rejects the task.
+- `workspace.py`, which needs no change: `commit_plan` and `commit` work for a tree that equals the base. The result is a commit without changes, and `botbattery approve` merges it.
+- `report.py`: `_package` and `_not_started` give the data of a package, `_package_lines` its Markdown; `text` there escapes and cuts what comes from a worker.
+
+# The contract
+
+Two keys of `Contract`, both true by default, so that every contract of today means what it meant:
+
+    files_must_change = false
+    ai_review = false
+
+The two are independent of each other and of `[message]`: what makes a result good enough is the project's knowledge. The checks of the contract always run.
+
+# Behaviour
+
+1. With `files_must_change = false`, `submit` and `verify` accept `done` without a changed file. Nothing else gets weaker: a changed file that the message does not name, a named file that did not change, a protected file, and a tree that
+   changed after the submission are refused as before, and so is a worker that ends its turn without a submission.
+2. The first prompt then has one more line directly before the one about the checks: `- This task may be done without changing a file. If you change none, files_changed is an empty list.`
+3. The task is accepted with a commit on its branch as always. If no file changed, this commit has the tree of its base. It is made so that the next package of a phase, the report and `approve` need no other case.
+4. The review of such work: where there is no diff, `review_prompt` puts `nothing changed` into the block of the diff from the base, as it does for the diff since the last review, and `none` into the list of changed files.
+5. With `ai_review = false` the engine goes from `checking` directly to `committing` when nothing is wrong with the work and all checks passed. The reason of this change of state is `the checks passed; the contract asks for no AI review`.
+   No reviewer's run is made. The repair after failed checks is as always. `TRANSITIONS` allows it, and the comment there says who decides.
+6. A task without an AI review needs no quota of the reviewer: only the quota of the coder's kind is read, with the thresholds of the coder's worker, even if the reviewer has the same kind. For this the engine reads the contract from the
+   base commit before it waits. If the contract cannot be read, the quota of both is read as today, and the run then rejects the task as today. The rule that every kind of the project must have been built stays.
+7. Recovery of a run that was killed while `checking`: without an AI review it repeats the checks and commits, and needs no worker of the reviewer's kind. A run that was killed while `reviewing` has a contract with a review: no change.
+8. The report. Each package in `report.json` gets two more keys after `decisions`: `message`, that of the same receipt as the decisions, `{}` if there is none, and `ai_review`, what the contract of the task's base commit says, None if it
+   cannot be read or the task has not started. In Markdown, after the decisions: `- Message:` with one item `<field>: <value>` for each field, a text as it is and anything else as `json.dumps(value, ensure_ascii=False)`, each through `text`; no line at all if there is no
+   message. Then, only if `ai_review` is false: `- AI review: none, as the contract says`.
+
+# Tests
+
+A test method for each case.
+
+- Contract: both keys, their defaults, a value that is no boolean.
+- Gate: with `files_must_change = false`: nothing changed; a changed file that is not named; a named file that did not change; a protected file; a stale tree; no receipt. Then the first of these with the default.
+- Engine: a message without files is accepted: one commit on the branch whose tree is that of the base and whose message has the summary and the trailers, and the reviewer saw `nothing changed`; the next task on top of it works. A worker that
+  does nothing and does not submit is not accepted. Refused work without files ends without a saved ref and without an error.
+- Engine without a review: accepted, with one run and no review in the store, and the reason in the events; checks that fail are repaired once and then refused; a cancel during the last checks still wins; a kill while `checking` is recovered to
+  a commit, also with no worker of the reviewer's kind built, and with checks that fail then it is not; a kill while `committing`.
+- Engine, quota: two kinds, the reviewer's at its limit: without a review the task runs and the reviewer's quota is never read; with a review it waits. One kind for both with a higher threshold of the reviewer: only the coder's counts. A
+  contract that is missing rejects the task as today.
+- With the default contract, no work reaches `committing` without an approving review: run the scripted reviewer that asks for changes to the end, and assert that there is no commit.
+- Store: the table of allowed changes that the tests write out again.
+- Report: a message with a text, a list, a number and Markdown characters; no message; no review; a contract that cannot be read; a package that has not started.
+- Phase: two packages, the first with a message only and without a review, are accepted, and the phase's branch has both commits.
+
+In `README.md`, describe both keys next to `[message]`, and correct what it says about every task having a reviewer and a changed file. Say plainly what a contract gives up with each.
+
+Never print the environment: it holds a real token. Run tests and experiments with `env -i` and only the variables they need. You have about 40 tool calls and 35 minutes. Run only the tests you need:
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_contract tests.test_harness_gate tests.test_harness_review tests.test_harness_report`, and single classes of
+`tests.test_harness_store`, `tests.test_harness_engine` and `tests.test_harness_phase`, which are slow as a whole.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+'''

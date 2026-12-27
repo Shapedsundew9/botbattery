@@ -117,6 +117,8 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 
 ### WP-5.3: Claude Behind Its Adapter
 
+**Done, 26 December 2026,** by the phases `adapter` and `records`: all four packages accepted at the first try, $3.99.
+
 **Split into four briefs:** `claude-adapter` (session, container, permissions) and `claude-settings` (quota, settings files, known kinds) in the phase `adapter`, then
 `run-versions` and `claude-records` (logs, prices, the test for vendor names) in the phase `records`. `adapter` was accepted on 26 December 2026 for $2.20. A check compares the behaviour with a reference taken before the move.
 
@@ -132,6 +134,8 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 - **Verification & Proof Criteria:** a test fails if a vendor's name stands in a module outside the adapters; `explain` gives the same figures for phase 4 as before; the whole suite passes.
 
 ### WP-5.4a: Messages and the Mechanical Review
+
+**Split into two briefs:** `message-format` (fields, types and patterns in the contract) and `contract-choices` (work without changed files, no AI review), in the phase `messages`.
 
 - **Goal & Scope:** the project declares the format of a message, and the harness enforces it every time. Out of scope: passing messages between roles that a project defines (phase 6).
 - **Governing Directives & References:** D-14, INV-1, INV-3, INV-12.
