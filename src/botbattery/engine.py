@@ -191,8 +191,9 @@ class Engine:
         task = self.store.task(task_id)
         if task.state in FINAL_STATES or task.state == State.WAITING_HUMAN:
             return task.state
+        roles = self._quota_roles(task)
         limit_hit = False
-        while self._wait_for_quota(task_id, project, pause=limit_hit):
+        while self._wait_for_quota(task_id, project, roles, pause=limit_hit):
             self._attempt(task, project)
             self._settle(task_id)
             if self.store.task(task_id).state != State.WAITING_QUOTA:
@@ -214,7 +215,17 @@ class Engine:
                 self.report(f"{task.id}: {State.PREPARING}")
                 self._end(run, self._outcome(run, self._drive))
 
-    def _wait_for_quota(self, task_id: str, project: Project, *, pause: bool) -> bool:
+    def _quota_roles(self, task: Task) -> tuple[Role, ...]:
+        """Return the roles whose quota a run of the task needs."""
+        try:
+            contract = load_contract(self.repo, task.base_commit, task.contract)
+        except ContractError:  # the run rejects the task
+            return Role.CODER, Role.REVIEWER
+        return (Role.CODER, Role.REVIEWER) if contract.ai_review else (Role.CODER,)
+
+    def _wait_for_quota(
+        self, task_id: str, project: Project, roles: Sequence[Role], *, pause: bool
+    ) -> bool:
         """Wait until a run of the task may start and it is ready. False if cancelled.
 
         With ``pause``, one interval passes before the first reading.
@@ -223,7 +234,7 @@ class Engine:
         if pause:
             self._pause(task_id, interval)
         while not self.store.cancel_requested(task_id):
-            ok, text = self._read_quota(task_id, project)
+            ok, text = self._read_quota(task_id, project, roles)
             if self.store.cancel_requested(task_id):
                 break
             state = self.store.task(task_id).state
@@ -239,14 +250,16 @@ class Engine:
         self._settle(task_id)
         return False
 
-    def _read_quota(self, task_id: str, project: Project) -> tuple[bool, str]:
-        """Read the quota of each kind that a run needs, up to the first that is not ok.
+    def _read_quota(
+        self, task_id: str, project: Project, roles: Sequence[Role]
+    ) -> tuple[bool, str]:
+        """Read the quota of each kind that fills ``roles``, up to the first that is not ok.
 
         Return whether all are ok, and the text of the one that is not, or of all. A cancel
         ends the reading too.
         """
-        kinds = project.kinds()
-        filled = [project.worker(role) for role in (Role.CODER, Role.REVIEWER)]
+        filled = [project.worker(role) for role in roles]
+        kinds = list(dict.fromkeys(worker.kind for worker in filled))
         texts = []
         for kind in kinds:
             if texts and self.store.cancel_requested(task_id):
@@ -256,7 +269,7 @@ class Engine:
                 max(worker.five_hour for worker in same), max(worker.week for worker in same)
             )
             text = format_reading(reading)
-            if len(kinds) > 1:
+            if len(project.kinds()) > 1:
                 text = f"{kind}: {text}"
             if reading.status != "ok":
                 return False, text
@@ -346,6 +359,8 @@ class Engine:
             if problems or failing:
                 self._repair(run, problems, failing)
                 continue
+            if not run.contract.ai_review:
+                break
             answer = self._judge(run)
             if answer.answer == "approve":
                 break
@@ -449,7 +464,11 @@ class Engine:
             run.task.id,
         )
         self.store.set_commit_plan(run.id, plan)
-        self._move(run, State.COMMITTING, "the work passed")
+        reason = (
+            "the work passed" if run.contract.ai_review
+            else "the checks passed; the contract asks for no AI review"
+        )
+        self._move(run, State.COMMITTING, reason)
         self._publish(run)
 
     def _publish(self, run: _Run) -> None:
@@ -779,7 +798,8 @@ class Engine:
         except ProjectError as error:
             raise interrupted from error
         kind = run.project.worker(Role.REVIEWER).kind
-        if kind not in self.workers:  # built for another task, with another project file
+        # built for another task, with another project file
+        if run.contract.ai_review and kind not in self.workers:
             reason = f"{interrupted.reason}, and no worker of kind {kind!r} was built"
             raise _End(State.READY, reason)
         if run.state == State.CHECKING:
@@ -787,7 +807,7 @@ class Engine:
             self._stop_if_cancelled(run)
             if any(result.status != CheckStatus.PASSED for result in results):
                 raise interrupted
-        if self._judge(run).answer != "approve":
+        if run.contract.ai_review and self._judge(run).answer != "approve":
             raise _End(
                 State.READY,
                 "the reviewer asks for changes, and the coder's session is gone",
@@ -846,6 +866,11 @@ class Engine:
             "- In `message` of submit, give the fields that its schema describes.\n"
             if contract.message else ""
         )
+        no_change = (
+            "" if contract.files_must_change else
+            "- This task may be done without changing a file. If you change none, "
+            "files_changed is an empty list.\n"
+        )
         return (
             f"{run.task.title}\n\n{run.task.prompt}\n\n"
             "Rules:\n"
@@ -856,6 +881,7 @@ class Engine:
             f"contract_version {contract.version}.\n"
             "- In `decisions` of submit, name each choice the task did not settle, and why.\n"
             f"{message}"
+            f"{no_change}"
             "- The harness then runs these checks, which must pass:\n"
             f"{checks}"
         )

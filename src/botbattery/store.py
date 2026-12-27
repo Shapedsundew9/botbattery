@@ -80,7 +80,10 @@ TRANSITIONS: dict[State, frozenset[State]] = {
     ),
     State.CHECKING: frozenset(
         {
-            State.REVIEWING,  # nothing is committed without a review
+            State.REVIEWING,
+            # Without a review. The engine decides: only if the contract of the task's
+            # base commit says `ai_review = false`.
+            State.COMMITTING,
             State.WORKING,  # a repair
             State.READY,
             State.REJECTED,

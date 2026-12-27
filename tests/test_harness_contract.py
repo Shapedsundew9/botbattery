@@ -197,6 +197,23 @@ class MessageTests(Base):
         self.assertEqual((field.max_length, field.max_items, field.required), (1000, 20, True))
         self.assertEqual(self.contract().message, {})
 
+    def test_files_must_change_and_ai_review(self):
+        contract = self.contract(
+            "files_must_change = false\nai_review = false\n" + CONTRACT
+        )
+        self.assertEqual((contract.files_must_change, contract.ai_review), (False, False))
+
+    def test_files_must_change_and_ai_review_are_true_by_default(self):
+        contract = self.contract()
+        self.assertEqual((contract.files_must_change, contract.ai_review), (True, True))
+
+    def test_files_must_change_and_ai_review_are_booleans(self):
+        for key in ("files_must_change", "ai_review"):
+            for value in ('"false"', "0"):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaisesRegex(ContractError, key):
+                        self.contract(f"{key} = {value}\n" + CONTRACT)
+
     def test_type(self):
         self.refused("type", 'type = "float"', 'description = "d"')
         self.refused("type", 'description = "d"')

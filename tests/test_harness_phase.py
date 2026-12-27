@@ -166,6 +166,32 @@ class TwoKindsPhaseTests(PhaseCase):
             self.assertNotIn(b"beta-secret", content)
 
 
+class MessageOnlyPackageTests(PhaseCase):
+    def test_a_package_with_a_message_only_and_without_a_review(self):
+        (self.repo / ".harness" / "contracts" / "note.toml").write_text(
+            "files_must_change = false\nai_review = false\n" + engine_tests.CONTRACT
+            + '[message.note]\ntype = "text"\ndescription = "d"\n'
+        )
+        path = self.repo / ".harness" / "tasks" / "one.toml"
+        path.write_text(path.read_text().replace('"code"', '"note"'))
+        (self.repo / PHASE_PATH).write_text(phase_text(("one", "two")))
+        commit_all(self.repo)
+
+        def turn(number, session):
+            if "package-one" not in session.prompts[0]:
+                return package_turn(number, session)
+            session.submit(engine_tests.submission([]) | {"message": {"note": "found it"}})
+
+        self.worker.turn = turn
+        code, out, err = self.phase_command()
+        self.assertEqual((code, err), (0, ""), out)
+        commits = git(self.repo, "rev-list", "--reverse", "HEAD..botbattery/p").decode().split()
+        self.assertEqual(commits, [self.task(name).commit_id for name in ("one", "two")])
+        self.assertEqual(len(self.worker.reviews), 1)
+        one = self.report()["packages"][0]
+        self.assertEqual((one["message"], one["ai_review"]), ({"note": "found it"}, False))
+
+
 class RunPhaseTests(PhaseCase):
     def test_the_packages_build_on_each_other_and_the_branch_is_made(self):
         code, out, err = self.phase_command()

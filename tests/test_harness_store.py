@@ -66,7 +66,7 @@ ALLOWED = {
     "ready": "preparing cancelled waiting_human waiting_quota",
     "preparing": "working ready rejected cancelled",
     "working": "checking ready cancelled waiting_quota waiting_human",
-    "checking": "reviewing working ready rejected cancelled waiting_human",
+    "checking": "reviewing committing working ready rejected cancelled waiting_human",
     "reviewing": "committing working ready rejected cancelled waiting_human waiting_quota",
     "committing": "accepted rejected",
     "waiting_human": "ready cancelled",

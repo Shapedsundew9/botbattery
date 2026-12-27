@@ -33,6 +33,13 @@ def blocks(text):
     )
 
 
+class NoDiffTests(unittest.TestCase):
+    def test_work_without_a_change_says_so(self):
+        found = blocks(prompt(files=[], diff=("", False)))
+        self.assertEqual(found["Changed files"], "none")
+        self.assertEqual(found["The diff from the base"], "nothing changed")
+
+
 class SubmitTests(unittest.TestCase):
     def test_good_answers_are_parsed(self):
         cases = [

@@ -189,7 +189,8 @@ class ReportTests(phase_tests.PhaseCase):
                     "task": "one", "title": "Package one", "outcome": "accepted",
                     "reason": None, "base": self.head, "branch": "botbattery/one",
                     "commit": self.commit, "changed_tests": ["tests/test_x.py"],
-                    "decisions": [clean(HOSTILE)], "check_repairs": 1, "review_repairs": 1,
+                    "decisions": [clean(HOSTILE)], "message": {}, "ai_review": True,
+                    "check_repairs": 1, "review_repairs": 1,
                     "open_findings": [], "saved_work": None,
                     **sums(3, 1.0, 1.0),
                     "runs": [
@@ -215,7 +216,8 @@ class ReportTests(phase_tests.PhaseCase):
                 {
                     "task": "two", "title": "Package two", "outcome": "waiting_human",
                     "reason": clean(HOSTILE), "base": self.head, "branch": "botbattery/two",
-                    "commit": None, "changed_tests": [], "decisions": [], "check_repairs": 0,
+                    "commit": None, "changed_tests": [], "decisions": [], "message": {}, "ai_review": True,
+                    "check_repairs": 0,
                     "review_repairs": 0, "open_findings": [], "saved_work": None,
                     **sums(2, None, 0.125, complete=False),
                     "runs": [self.run_entry(
@@ -226,7 +228,8 @@ class ReportTests(phase_tests.PhaseCase):
                 {
                     "task": "three", "title": "Package three", "outcome": "not started",
                     "reason": None, "base": None, "branch": None, "commit": None,
-                    "changed_tests": [], "decisions": [], "check_repairs": 0,
+                    "changed_tests": [], "decisions": [], "message": {}, "ai_review": None,
+                    "check_repairs": 0,
                     "review_repairs": 0, "open_findings": [], "saved_work": None,
                     **sums(0, 0.0, 0.0), "runs": [],
                 },
@@ -292,6 +295,59 @@ class ReportTests(phase_tests.PhaseCase):
         self.assertIn("  - Summary: no image\n", markdown)
         self.assertIn("  - Output: .botbattery/phases/p/exit-checks-2/check-2.log\n", markdown)
         self.assertNotIn("all fine", markdown)
+
+    def receipt(self, message):
+        self.store.add_receipt(
+            self.coder, tree="t", base=self.head, outcome="done", summary="s", files=[],
+            contract_version="1", message=message,
+        )
+
+    def contract_at_head(self, content):
+        """Move the base of the task "one" to a commit with this contract."""
+        (self.repo / ".harness" / "contracts" / "code.toml").write_text(content)
+        phase_tests.commit_all(self.repo, "contract")
+        base = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.store._write("UPDATE tasks SET base_commit = ? WHERE id = 'one'", base)
+
+    def one(self):
+        text, markdown = self.write()
+        section = markdown.split("## Package 1: one")[1].split("## Package 2")[0]
+        return json.loads(text)["packages"][0], section
+
+    def test_a_message_with_a_text_a_list_a_number_and_markdown(self):
+        message = {"note": "# *x*\ny", "sources": ["ä", "[b]"], "duration_ms": 1.5}
+        self.receipt(message)
+        package, section = self.one()
+        self.assertEqual(package["message"], message)
+        self.assertIn(
+            "- Message:\n"
+            "  - note: \\# \\*x\\* y\n"
+            '  - sources: \\["ä", "\\[b\\]"\\]\n'
+            "  - duration\\_ms: 1\\.5\n",
+            section,
+        )
+
+    def test_no_message(self):
+        package, section = self.one()
+        self.assertEqual(package["message"], {})
+        self.assertNotIn("- Message", section)
+        self.assertNotIn("- AI review", section)
+
+    def test_no_ai_review(self):
+        self.contract_at_head("ai_review = false\n" + engine_tests.CONTRACT)
+        package, section = self.one()
+        self.assertIs(package["ai_review"], False)
+        self.assertIn("- AI review: none, as the contract says\n", section)
+
+    def test_a_contract_that_cannot_be_read(self):
+        self.contract_at_head("nonsense")
+        package, section = self.one()
+        self.assertIsNone(package["ai_review"])
+        self.assertNotIn("- AI review", section)
+
+    def test_a_package_that_has_not_started(self):
+        three = json.loads(self.write()[0])["packages"][2]
+        self.assertEqual((three["message"], three["ai_review"]), ({}, None))
 
     def test_writing_it_again_gives_the_same_files(self):
         self.assertEqual(self.write(), self.write())

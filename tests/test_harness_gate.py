@@ -288,6 +288,54 @@ class VerifyTests(GateCase):
         self.assertEqual(self.kinds(None), [ProblemKind.NO_RECEIPT, ProblemKind.UNREADABLE])
 
 
+class WithoutFilesTests(GateCase):
+    CONTRACT = CONTRACT.model_copy(update={"files_must_change": False})
+
+    def submit(self, arguments):
+        return submit(arguments, self.ws, self.CONTRACT)
+
+    def receipt(self):
+        result = self.submit(self.arguments(files=[]))
+        self.assertIsInstance(result, Accepted)
+        return result
+
+    def kinds(self, receipt):
+        return [problem.kind for problem in verify(receipt, self.ws, self.CONTRACT)]
+
+    def test_nothing_changed(self):
+        receipt = self.receipt()
+        self.assertEqual(receipt.files, [])
+        self.assertEqual(self.kinds(receipt), [])
+
+    def test_a_changed_file_that_is_not_named(self):
+        self.write("a.txt")
+        self.assertIn("lacks changed files", self.refusal(self.arguments(files=[])))
+
+    def test_a_named_file_that_did_not_change(self):
+        self.assertIn("did not change", self.refusal(self.arguments()))
+
+    def test_a_protected_file(self):
+        self.write("locked/key")
+        self.assertIn("protected", self.refusal(self.arguments(files=["locked/key"])))
+        self.assertIn(ProblemKind.PROTECTED, self.kinds(None))
+
+    def test_a_stale_tree(self):
+        receipt = self.receipt()
+        self.write("a.txt", "later\n")
+        self.assertEqual(self.kinds(receipt), [ProblemKind.STALE])
+
+    def test_no_receipt(self):
+        self.assertEqual(self.kinds(None), [ProblemKind.NO_RECEIPT])
+
+    def test_nothing_changed_with_the_default(self):
+        self.assertIn(
+            "nothing changed",
+            "\n".join(submit(self.arguments(files=[]), self.ws, CONTRACT).violations),
+        )
+        problems = verify(self.receipt(), self.ws, CONTRACT)
+        self.assertEqual([p.kind for p in problems], [ProblemKind.UNCHANGED])
+
+
 def result(name, status, summary="boom"):
     return CheckResult(name, status, 1, 1.0, summary, Path("/nowhere"))
 

@@ -722,6 +722,202 @@ class TwoKindsTests(TwoKindsCase):
         self.assertEqual((self.read, self.worker.sessions), ([], []))
 
 
+def message_only(number, session):
+    session.submit(submission([], summary="the answer"))
+
+
+def contract_case(case, content):
+    """Commit ``content`` as the contract and add the task "w" on that commit."""
+    (case.repo / ".harness" / "contracts" / "code.toml").write_text(content)
+    git(case.repo, *IDENTITY, "commit", "--quiet", "--allow-empty", "-am", "contract")
+    case.base = git(case.repo, "rev-parse", "HEAD").decode().strip()
+    case.store.add_task(
+        "w", title="Title", base_commit=case.base, contract="code", prompt="Do it.",
+        branch="botbattery/w", limits={},
+    )
+
+
+NO_FILES = "files_must_change = false\n"
+NO_REVIEW = "ai_review = false\n"
+PASS = CheckStatus.PASSED
+
+
+class WithoutFilesTests(Case):
+    def test_a_message_without_files_is_one_empty_commit_and_the_next_task_works(self):
+        contract_case(self, NO_FILES + CONTRACT)
+        self.worker.turn = message_only
+        self.runner.statuses = [PASS]
+        self.assertEqual(self.engine.run_task("w"), State.ACCEPTED)
+        commits = git(self.repo, "rev-list", f"{self.base}..botbattery/w").decode().split()
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(
+            git(self.repo, "rev-parse", "botbattery/w^{tree}"),
+            git(self.repo, "rev-parse", f"{self.base}^{{tree}}"),
+        )
+        said = git(self.repo, "log", "-1", "--format=%B", "botbattery/w").decode()
+        self.assertIn("the answer", said)
+        self.assertIn("Botbattery-Task: w", said)
+        (review,) = self.worker.reviews
+        self.assertIn("nothing changed", review.prompts[0])
+        self.assertIn(
+            "- This task may be done without changing a file. If you change none, "
+            "files_changed is an empty list.\n- The harness then runs these checks",
+            self.worker.sessions[0].prompts[0],
+        )
+        self.store.add_task(
+            "v", title="Next", base_commit=commits[0], contract="code", prompt="Do it.",
+            branch="botbattery/v", limits={},
+        )
+        self.worker.turn = good_turn
+        self.assertEqual(self.engine.run_task("v"), State.ACCEPTED)
+        self.assertEqual(git(self.repo, "show", "botbattery/v:work.txt"), b"good")
+
+    def test_the_default_prompt_has_no_such_line(self):
+        self.run_task()
+        self.assertNotIn("without changing a file", self.worker.sessions[0].prompts[0])
+
+    def test_a_worker_that_does_not_submit_is_not_accepted(self):
+        contract_case(self, NO_FILES + CONTRACT)
+        self.worker.turn = lambda number, session: None
+        self.assertEqual(self.engine.run_task("w"), State.WAITING_HUMAN)
+        self.assertNotIn("refs/heads/botbattery/w", self.refs())
+
+    def test_refused_work_without_files_saves_no_ref_and_is_no_error(self):
+        contract_case(self, NO_FILES + CONTRACT)
+        self.worker.turn = message_only
+        self.runner.statuses = [CheckStatus.FAILED, CheckStatus.FAILED]
+        self.assertEqual(self.engine.run_task("w"), State.WAITING_HUMAN)
+        self.assertFalse([ref for ref in self.refs() if "rejected" in ref])
+        self.assert_clean()
+
+
+class WithoutReviewTests(Case):
+    def setUp(self):
+        super().setUp()
+        contract_case(self, NO_REVIEW + CONTRACT)
+
+    def states(self):
+        return [event.to_state for event in self.store.events("w")]
+
+    def test_passed_checks_are_accepted_with_one_run_and_no_review(self):
+        self.assertEqual(self.engine.run_task("w"), State.ACCEPTED)
+        (run,) = self.store.runs("w")
+        self.assertEqual((run.role, self.worker.reviews), (Role.CODER, []))
+        self.assertIsNone(self.store.latest_review(run.id))
+        self.assertNotIn(State.REVIEWING, self.states())
+        self.assertIn(
+            "the checks passed; the contract asks for no AI review",
+            [event.reason for event in self.store.events("w")],
+        )
+
+    def test_failed_checks_are_repaired_once_and_then_refused(self):
+        self.worker.turn = lambda number, session: (
+            session.write("work.txt", "bad"), session.submit()
+        ) and None
+        self.assertEqual(self.engine.run_task("w"), State.WAITING_HUMAN)
+        self.assertEqual(len(self.worker.sessions[0].prompts), 2)
+        self.assertNotIn("refs/heads/botbattery/w", self.refs())
+
+    def test_a_cancel_during_the_last_checks_wins(self):
+        self.runner.during = lambda: request_cancel(self.database, "w")
+        self.assertEqual(self.engine.run_task("w"), State.CANCELLED)
+        self.assertNotIn("refs/heads/botbattery/w", self.refs())
+
+    def kill_in_checking(self):
+        def die():
+            raise Crash
+
+        self.runner.during = die
+        with self.assertRaises(Crash):
+            self.engine.run_task("w")
+        self.runner.during = lambda: None
+
+    def test_a_kill_while_checking_is_recovered_to_a_commit(self):
+        self.kill_in_checking()
+        self.restart().recover()
+        self.assertEqual(self.store.task("w").state, State.ACCEPTED)
+        self.assertEqual(self.worker.reviews, [])
+
+    def test_a_kill_while_checking_with_checks_that_fail_then_is_not_committed(self):
+        self.kill_in_checking()
+        self.runner.statuses = [CheckStatus.FAILED]
+        self.restart().recover()
+        self.assertEqual(self.store.task("w").state, State.READY)
+        self.assertNotIn("refs/heads/botbattery/w", self.refs())
+
+    def test_a_kill_while_committing_is_recovered(self):
+        with mock.patch.object(Workspace, "commit", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.engine.run_task("w")
+        self.restart()
+        self.assertEqual(self.store.task("w").state, State.COMMITTING)
+        self.engine.recover()
+        self.assertEqual(self.store.task("w").state, State.ACCEPTED)
+        self.assertIn("refs/heads/botbattery/w", self.refs())
+
+
+class NoCommitWithoutApprovalTests(Case):
+    def test_with_the_default_contract_refused_reviews_make_no_commit(self):
+        self.worker.turn = changed_turn
+        def refuse(number, session):
+            session.submit(verdict("changes", finding()))
+
+        self.worker.review = refuse
+        self.assertEqual(self.engine.run_task("t"), State.WAITING_HUMAN)
+        self.assertNotIn("refs/heads/botbattery/t", self.refs())
+        self.assertNotIn(State.COMMITTING, [e.to_state for e in self.store.events("t")])
+
+
+class QuotaWithoutReviewTests(TwoKindsCase):
+    def contract(self, content):
+        contract_case(self, content)
+
+    def test_without_a_review_the_reviewers_quota_is_never_read(self):
+        self.contract(NO_REVIEW + CONTRACT)
+        self.quotas["beta"] = Quota("low")
+        self.assertEqual(self.engine.run_task("w"), State.ACCEPTED)
+        self.assertEqual(self.read, [("alpha", 30, 15)])
+
+    def test_with_a_review_it_waits_for_the_reviewers_quota(self):
+        self.quotas["beta"] = Quota("low", "ok")
+        self.assertEqual(self.engine.run_task("t"), State.ACCEPTED)
+        self.assertIn(State.WAITING_QUOTA, [e.to_state for e in self.store.events("t")])
+
+    def test_one_kind_for_both_takes_only_the_coders_thresholds(self):
+        self.commit_project(
+            TWO_KINDS.replace('kind = "beta"', 'kind = "alpha"').replace(
+                'model = "b-model"', 'model = "b-model"\nfive_hour = 90\nweek = 80'
+            )
+        )
+        self.contract(NO_REVIEW + CONTRACT)
+        self.assertEqual(self.engine.run_task("w"), State.ACCEPTED)
+        self.assertEqual(self.read, [("alpha", 30, 15)])
+
+    def test_a_missing_contract_reads_both_and_rejects_the_task(self):
+        self.store.add_task(
+            "w", title="T", base_commit=self.base, contract="none", prompt="p",
+            branch="botbattery/w", limits={},
+        )
+        self.assertEqual(self.engine.run_task("w"), State.REJECTED)
+        self.assertEqual([kind for kind, *_ in self.read], ["alpha", "beta"])
+
+
+class TwoKindsRecoveryWithoutReviewTests(TwoKindsCase):
+    def test_a_kill_while_checking_needs_no_worker_of_the_reviewers_kind(self):
+        contract_case(self, NO_REVIEW + CONTRACT)
+
+        def die():
+            raise Crash
+
+        self.runner.during = die
+        with self.assertRaises(Crash):
+            self.engine.run_task("w")
+        self.runner.during = lambda: None
+        self.kinds = ("alpha",)
+        self.restart().recover()
+        self.assertEqual(self.store.task("w").state, State.ACCEPTED)
+
+
 class TwoKindsRecoveryTests(TwoKindsCase):
     def kill_in_checking(self, task="t"):
         def die():

@@ -15,7 +15,7 @@ from typing import Any
 
 from botbattery.checks import CheckStatus
 from botbattery.containers import clean_output
-from botbattery.contract import matching
+from botbattery.contract import ContractError, load_contract, matching
 from botbattery.phase import load_phase
 from botbattery.recorder import RecorderError, Transcript, redact
 from botbattery.review import MAX_FILE, MAX_TEXT, finding_line
@@ -131,6 +131,7 @@ def _not_started(task_id: str, title: str) -> dict[str, Any]:
     return {
         "task": task_id, "title": title, "outcome": "not started", "reason": None,
         "base": None, "branch": None, "commit": None, "changed_tests": [], "decisions": [],
+        "message": {}, "ai_review": None,
         "check_repairs": 0, "review_repairs": 0, "open_findings": [], "saved_work": None,
         **_sums([]), "runs": [],
     }
@@ -161,6 +162,8 @@ def _package(
         "commit": task.commit_id,
         "changed_tests": _changed_tests(repo, task, tests),
         "decisions": receipt.decisions if receipt else [],
+        "message": receipt.message if receipt else {},
+        "ai_review": _ai_review(repo, task) if stored else None,
         "check_repairs": sum(run.check_repairs for run in coders),
         "review_repairs": sum(run.review_repairs for run in coders),
         "open_findings": findings,
@@ -168,6 +171,14 @@ def _package(
         **_sums(runs),
         "runs": runs,
     }
+
+
+def _ai_review(repo: Path, task: Task) -> bool | None:
+    """Say what the contract of the task asks; None if it cannot be read."""
+    try:
+        return load_contract(repo, task.base_commit, task.contract).ai_review
+    except ContractError:
+        return None
 
 
 def _saved_work(repo: Path, run_id: str) -> str | None:
@@ -364,6 +375,11 @@ def _package_lines(
         + ("unknown" if tests is None else ", ".join(map(text, tests)) or "none"),
         "- Decisions:" + ("" if package["decisions"] else " none"),
         *(f"  - {text(decision)}" for decision in package["decisions"]),
+        *_message_lines(package["message"], text),
+        *(
+            ["- AI review: none, as the contract says"]
+            if package["ai_review"] is False else []
+        ),
         "",
         "| Run | Role | Model | Verdict | Turns | Input | Output | Cache read | Cache write "
         "| Total | Cost | Review | Transcript | Reason |",
@@ -395,6 +411,16 @@ def _package_lines(
                 for check in checks
             )
             lines += ["", f"Checks of {text(run['id'])}, round {round_number}: {said}"]
+    return lines
+
+
+def _message_lines(message: dict[str, Any], text: Callable[..., str]) -> list[str]:
+    if not message:
+        return []
+    lines = ["- Message:"]
+    for name, value in message.items():
+        shown = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        lines.append(f"  - {text(name)}: {text(shown)}")
     return lines
 
 

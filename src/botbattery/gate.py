@@ -248,7 +248,7 @@ def submit(arguments: Any, workspace: Workspace, contract: Contract) -> Accepted
     except WorkspaceError as error:
         return Refused([*violations, _workspace_message(error, workspace)])
     if outcome == "done":
-        if not changed:
+        if not changed and contract.files_must_change:
             violations.append(
                 "nothing changed since the start: do the task, or submit 'blocked' and say why"
             )
@@ -291,7 +291,7 @@ def verify(receipt: HasTree | None, workspace: Workspace, contract: Contract) ->
         problems.append(Problem(
             ProblemKind.STALE, "files changed after your submission: submit again"
         ))
-    if not changed:
+    if not changed and contract.files_must_change:
         problems.append(Problem(ProblemKind.UNCHANGED, "nothing changed since the start"))
     protected = _protected(contract, changed)
     if protected:

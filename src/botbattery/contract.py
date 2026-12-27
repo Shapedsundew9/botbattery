@@ -157,6 +157,8 @@ class Contract(Strict):
     checks: Checks
     protected: list[Pattern] = []
     message: Annotated[dict[FieldName, MessageField], Field(max_length=20)] = {}
+    files_must_change: bool = True  # else the result of a task may be its message
+    ai_review: bool = True  # else passed checks are enough to commit
 
 
 def parse_toml[Model: BaseModel](model: type[Model], data: bytes, source: str) -> Model:
