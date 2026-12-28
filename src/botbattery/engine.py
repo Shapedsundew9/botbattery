@@ -6,6 +6,7 @@ repeats or discards it.
 """
 
 import contextlib
+import json
 import shutil
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -24,6 +25,7 @@ from botbattery.contract import (
     TaskFile,
     TaskLimits,
     load_contract,
+    read_committed,
     run_limits,
 )
 from botbattery.project import Project, ProjectError, load_project
@@ -64,6 +66,7 @@ from botbattery.workspace import (
 MAX_INTERRUPTED = 3  # interrupted runs in a row after which a human must look
 MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024  # above this, session updates are dropped
 WORK_DIR = "/work"  # the clone as the worker sees it
+MAX_SCRIPT_BYTES = 1024 * 1024  # of a script that is a worker
 _MAX_REASON = 2000
 _WAIT_SLICE = 2.0  # seconds of one sleep while parked, so that a cancel is seen soon
 _IDLE_SECONDS = 3600  # a coder's session between turns, beyond checks and reviews
@@ -100,7 +103,7 @@ class Built:
     """What the engine has of one kind of worker."""
 
     worker: Worker
-    read_quota: Callable[[float, float], Reading]
+    read_quota: Callable[[float, float], Reading] | None  # None: it has no quota
     decide: Callable[..., bool] = refuse_all  # if its tool calls are allowed
 
 
@@ -128,6 +131,7 @@ class _Run:
     fatal: Exception | None = None  # a lost record inside a handler
     dropped: bool = False  # the transcript is full
     commit: str | None = None  # of the accepted work
+    script: str | None = None  # the script that does the coder's work, if one does
 
 
 class Engine:
@@ -181,7 +185,7 @@ class Engine:
         if task.state not in (*FINAL_STATES, State.WAITING_HUMAN):
             if task.state not in (State.READY, State.WAITING_QUOTA):
                 raise EngineError(f"task {task_id} is {task.state}: recover first")
-            project = load_project(self.repo, task.base_commit)
+            project = load_project(self.repo, task.base_commit).for_task(task.worker)
             for kind in project.kinds():
                 if kind not in self.workers:
                     raise EngineError(
@@ -203,13 +207,17 @@ class Engine:
 
     def _attempt(self, task: Task, project: Project) -> None:
         """Make one run of a ready task."""
-        model = task.coder_model or project.worker(Role.CODER).model
+        coder = project.worker(Role.CODER)
+        model = None if coder.script is not None else task.coder_model or coder.model
         run_id = self.store.start_run(
-            task.id, model=model, kind=project.worker(Role.CODER).kind,
-            botbattery=self.version,
+            task.id, model=model, kind=coder.kind, botbattery=self.version,
+            script=coder.script,
         )
         with self._recorder(run_id) as recorder:
-            run = _Run(task, run_id, State.PREPARING, recorder, model=model, project=project)
+            run = _Run(
+                task, run_id, State.PREPARING, recorder, model=model or "",
+                project=project, script=coder.script,
+            )
             with self._stopping_on_failure(run):
                 self._record(run, "state", {"from": State.READY, "to": State.PREPARING})
                 self.report(f"{task.id}: {State.PREPARING}")
@@ -256,7 +264,7 @@ class Engine:
         """Read the quota of each kind that fills ``roles``, up to the first that is not ok.
 
         Return whether all are ok, and the text of the one that is not, or of all. A cancel
-        ends the reading too.
+        ends the reading too. A kind without a quota is left out.
         """
         filled = [project.worker(role) for role in roles]
         kinds = list(dict.fromkeys(worker.kind for worker in filled))
@@ -264,8 +272,10 @@ class Engine:
         for kind in kinds:
             if texts and self.store.cancel_requested(task_id):
                 break
+            if (read_quota := self.workers[kind].read_quota) is None:
+                continue
             same = [worker for worker in filled if worker.kind == kind]
-            reading = self.workers[kind].read_quota(
+            reading = read_quota(
                 max(worker.five_hour for worker in same), max(worker.week for worker in same)
             )
             text = format_reading(reading)
@@ -378,6 +388,11 @@ class Engine:
             limits=limits,
         )
         run.limits = run_limits(asked, run.contract)
+        if run.script is not None:  # the clone holds the same file, and that one is run
+            read_committed(
+                run.workspace.judge, task.base_commit, run.script, "script",
+                limit=MAX_SCRIPT_BYTES,
+            )
 
     def _work(self, run: _Run) -> None:
         self._stop_if_cancelled(run)
@@ -386,6 +401,7 @@ class Engine:
         spec = WorkerSpec(
             run.id, run.workspace.clone, WORK_DIR, run.model, run.limits,
             idle_seconds=self._idle_seconds(run), message=run.contract.message,
+            script=run.script,
         )
         try:
             worker = self.workers[run.project.worker(Role.CODER).kind].worker
@@ -432,6 +448,8 @@ class Engine:
         wrong = [problem.text for problem in problems]
         wrong += [f"check {result.name!r} {result.status}" for result in failing]
         summary = "; ".join(wrong)
+        if run.script is not None:  # the same script on the same input would do the same
+            raise _End(State.REJECTED, f"not right, and a script makes no repair: {summary}")
         allowed = run.project.repairs.checks
         if self.store.run(run.id).check_repairs >= allowed:
             verdict = (
@@ -446,6 +464,8 @@ class Engine:
 
     def _repair_after_review(self, run: _Run, answer: Review) -> None:
         objection = f"review {answer.run_id} asks for changes"
+        if run.script is not None:
+            raise _End(State.REJECTED, f"{objection}, and a script makes no repair")
         allowed = run.project.repairs.review
         if self.store.run(run.id).review_repairs >= allowed:
             verdict = (
@@ -724,7 +744,7 @@ class Engine:
         project = run.project
         if project is None:  # in recovery: read only to learn the kind
             try:
-                project = load_project(self.repo, run.task.base_commit)
+                project = load_project(self.repo, run.task.base_commit).for_task(run.task.worker)
             except ProjectError as error:
                 self._record(run, "logs", {"skipped": str(error)})
                 return
@@ -764,7 +784,8 @@ class Engine:
         """Bring a run that has no end to one, according to the state it was left in."""
         with self._recorder(stored.id) as recorder:
             run = _Run(
-                task, stored.id, task.state, recorder, model=stored.model, turns=stored.turns
+                task, stored.id, task.state, recorder, model=stored.model or "",
+                turns=stored.turns, script=stored.script,
             )
             with self._stopping_on_failure(run):
                 self._record(run, "recovery", {"state": task.state})
@@ -794,7 +815,8 @@ class Engine:
         ):
             raise interrupted
         try:
-            run.project = load_project(run.workspace.judge, task.base_commit)
+            project = load_project(run.workspace.judge, task.base_commit)
+            run.project = project.for_task(task.worker)
         except ProjectError as error:
             raise interrupted from error
         kind = run.project.worker(Role.REVIEWER).kind
@@ -858,6 +880,12 @@ class Engine:
 
     def _first_prompt(self, run: _Run) -> str:
         contract = run.contract
+        if run.script is not None:
+            task = run.task
+            return json.dumps({
+                "version": 1, "task": task.id, "title": task.title, "prompt": task.prompt,
+                "contract": task.contract, "contract_version": contract.version,
+            })
         checks = "\n".join(
             f"- {check.name}: {' '.join(check.command)}" for check in contract.checks
         )
@@ -917,6 +945,8 @@ class Engine:
             raise self._plan_limit(run)
         if stop in _LIMIT_REASONS:
             raise _End(State.REJECTED, _LIMIT_REASONS[stop])
+        if stop == StopReason.FAILED:
+            raise _End(State.REJECTED, f"the worker failed: {result.text}")
         if stop == StopReason.DIED and not run.answered:
             raise _End(State.READY, "the worker died before it answered")
         if stop != StopReason.FINISHED:
@@ -946,9 +976,11 @@ class Engine:
             run.prompting = False
         self._raise_fatal(run)
         cut_off = result.stop_reason in (StopReason.DIED, StopReason.PROTOCOL_ERROR)
-        self._count(
-            run, result.usage, cost=result.cost, complete=result.complete and not cut_off
-        )
+        if result.usage is not None:
+            self._count(
+                run, result.usage, cost=result.cost,
+                complete=result.complete and not cut_off,
+            )
         run.turns = min(run.turns + result.turns, run.limits.turns)
         self._record(run, "turn", asdict(result))
         return result
@@ -957,6 +989,8 @@ class Engine:
         self, run: _Run, usage: Usage, *, cost: float | None = None, complete: bool
     ) -> None:
         """Store what the current turn has used so far, in place of what was stored."""
+        if run.script is not None:
+            return  # a script uses no tokens
         self.store.add_usage(
             run.id, turn=run.prompts, input_tokens=usage.input, output_tokens=usage.output,
             cache_read=usage.cache_read, cache_write=usage.cache_write,

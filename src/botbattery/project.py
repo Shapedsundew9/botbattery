@@ -39,12 +39,26 @@ class Models(_Strict):
 
 
 class WorkerSettings(_Strict):
-    """One worker; the thresholds are those of `Quota`, for the plan of this worker."""
+    """One worker; the thresholds are those of `Quota`, for the plan of this worker.
+
+    It has either a ``model`` or a ``script``, a path from the repository root.
+    """
 
     kind: Name
-    model: Line
+    model: Line | None = None
+    script: Pattern | None = None
     five_hour: _Threshold = 20
     week: _Threshold = 10
+
+    @model_validator(mode="after")
+    def _model_or_script(self) -> "WorkerSettings":
+        if (self.model is None) == (self.script is None):
+            raise ValueError("give either model or script")
+        if self.script is not None:
+            for key in ("five_hour", "week"):
+                if key in self.model_fields_set:
+                    raise ValueError(f"{key}: a script has no quota")
+        return self
 
 
 class Roles(_Strict):
@@ -100,10 +114,26 @@ class Project(_Strict):
         for role, name in self.roles:
             if name not in self.workers:
                 raise ValueError(f"roles.{role}: there is no worker {name!r}")
+        if self.workers[self.roles.reviewer].script is not None:
+            raise ValueError("roles.reviewer: a script cannot review")
         for key in ("five_hour", "week"):
             if key in self.quota.model_fields_set:
                 raise ValueError(f"quota.{key}: belongs to a worker, in [workers.<name>]")
         return self
+
+    def for_task(self, worker: str | None) -> "Project":
+        """Return this project with ``worker`` as its coder; itself for None.
+
+        Raises ProjectError for a name that no worker has.
+        """
+        if worker is None:
+            return self
+        if worker not in self.workers:  # the old form has none
+            raise ProjectError(
+                f"the task names the worker {worker!r}, but {PROJECT_PATH} has none of that name"
+            )
+        roles = self.roles.model_copy(update={"coder": worker})
+        return self.model_copy(update={"roles": roles})
 
     def declared(self) -> dict[str, WorkerSettings]:
         """Return all workers by name, also those without a role.

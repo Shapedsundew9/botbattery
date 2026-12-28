@@ -1,6 +1,7 @@
 """Tests for botbattery.engine: a scripted worker and check runner on real repositories."""
 
 import contextlib
+import json
 import multiprocessing
 import os
 import shutil
@@ -1166,6 +1167,290 @@ class BranchAndLockTests(Case):
         lock.unlink()
         self.restart().recover()
         self.assertEqual(self.store.task("t").state, State.ACCEPTED)
+
+
+ALPHA_AND_BETA = """[workers.alpha]
+kind = "alpha"
+model = "a-model"
+five_hour = 30
+week = 15
+[workers.beta]
+kind = "beta"
+model = "b-model"
+five_hour = 40
+week = 25
+[roles]
+coder = "alpha"
+reviewer = "alpha"
+"""
+
+
+class TaskWorkerTests(TwoKindsCase):
+    """`alpha`, in `self.worker`, fills both roles; the task `v` names `beta`."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit_project(ALPHA_AND_BETA)
+        self.beta.turn = good_turn
+        self.add_named("v", "beta")
+
+    def add_named(self, task_id, worker):
+        self.store.add_task(
+            task_id, title="Title", base_commit=self.base, contract="code", prompt="Do it.",
+            branch=f"botbattery/{task_id}", limits={}, worker=worker,
+        )
+
+    def test_the_named_worker_does_the_task_and_the_reviewer_stays(self):
+        self.assertEqual(self.engine.run_task("v"), State.ACCEPTED)
+        self.assertEqual([s.spec.model for s in self.beta.sessions], ["b-model"])
+        self.assertEqual([s.spec.model for s in self.worker.reviews], ["a-model"])
+        self.assertEqual((self.worker.sessions, self.beta.reviews), ([], []))
+        self.assertEqual(
+            [(run.kind, run.model) for run in self.store.runs("v")],
+            [("beta", "b-model"), ("alpha", "a-model")],
+        )
+
+    def test_the_named_workers_kind_decides_on_its_tool_calls(self):
+        asked = []
+
+        def decide(kind):
+            def answer(name, tool_input, **_):
+                asked.append(kind)
+                return True
+
+            return answer
+
+        built = self.engine.workers
+        for kind in built:
+            built[kind] = Built(built[kind].worker, built[kind].read_quota, decide(kind))
+
+        def turn(number, session):
+            session.handlers.permission("Bash", {"command": "ls"})
+            good_turn(number, session)
+
+        self.beta.turn = turn
+        self.assertEqual(self.engine.run_task("v"), State.ACCEPTED)
+        self.assertEqual(asked, ["beta"])
+
+    def test_the_quota_is_read_of_both_with_their_thresholds(self):
+        self.assertEqual(self.engine.run_task("v"), State.ACCEPTED)
+        self.assertEqual(self.read, [("beta", 40, 25), ("alpha", 30, 15)])
+
+    def test_an_unknown_name_raises_and_changes_nothing(self):
+        self.add_named("w", "nobody")
+        before = self.tables()
+        with self.assertRaisesRegex(
+            ProjectError,
+            "the task names the worker 'nobody', but .harness/project.toml has none",
+        ):
+            self.engine.run_task("w")
+        self.assertEqual(self.tables(), before)
+        self.assertEqual((self.read, self.worker.sessions, self.beta.sessions), ([], [], []))
+
+    def test_a_run_left_in_working_is_recovered_with_the_logs_of_its_kind(self):
+        def die(number, session):
+            session.write(".git/beta-logs/a.jsonl", "x\n")
+            raise Crash
+
+        self.beta.turn = die
+        with self.assertRaises(Crash):
+            self.engine.run_task("v")
+        self.restart()
+        self.engine.log_parts = {"beta": (".git", "beta-logs")}
+        self.engine.recover()
+        self.assertEqual(self.store.task("v").state, State.READY)
+        (run,) = self.store.runs("v")
+        copied = self.data / "runs" / run.id / "logs" / "a.jsonl"
+        self.assertEqual(copied.read_text(), "x\n")
+
+    def test_a_run_left_in_checking_goes_on_to_the_commit(self):
+        def die():
+            raise Crash
+
+        self.runner.during = die
+        with self.assertRaises(Crash):
+            self.engine.run_task("v")
+        self.runner.during = lambda: None
+        self.restart().recover()
+        self.assertEqual(self.store.task("v").state, State.ACCEPTED)
+        self.assertEqual(len(self.worker.reviews), 1)
+
+
+SCRIPT_AND_JUDGE = """[workers.measure]
+kind = "python"
+script = "tools/measure.py"
+[workers.judge]
+kind = "beta"
+model = "b-model"
+[roles]
+coder = "measure"
+reviewer = "judge"
+"""
+
+
+def script_turn(number, session):
+    session.write("work.txt", "good")
+    session.submit()
+    return TurnResult(StopReason.FINISHED, None, turns=1)
+
+
+class ScriptCase(Case):
+    """A script, in `self.worker`, does the task; `self.judge`, with a quota, reviews it."""
+
+    def setUp(self):
+        self.judge = Worker()
+        super().setUp()
+        self.worker.turn = script_turn
+        (self.repo / "tools").mkdir()
+        (self.repo / "tools" / "measure.py").write_text("pass\n")
+        self.commit()
+
+    def built(self):
+        read = lambda *thresholds: self.quota(*thresholds)
+        return {"python": Built(self.worker, None), "beta": Built(self.judge, read)}
+
+    def commit(self, contract=CONTRACT):
+        """Commit the settings and the contract, and add the task `s` on them."""
+        (self.repo / ".harness" / "project.toml").write_text(SCRIPT_AND_JUDGE)
+        (self.repo / ".harness" / "contracts" / "code.toml").write_text(contract)
+        git(self.repo, "add", "-A")
+        git(self.repo, *IDENTITY, "commit", "--quiet", "--allow-empty", "-m", "script")
+        self.base = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        self.task_id = f"s{len(self.store.tasks())}"
+        self.store.add_task(
+            self.task_id, title="Title", base_commit=self.base, contract="code",
+            prompt="Do it.", branch=f"botbattery/{self.task_id}", limits={},
+        )
+
+    def run_script(self, turn=None):
+        if turn:
+            self.worker.turn = turn
+        return self.engine.run_task(self.task_id)
+
+    def last_reason(self):
+        return self.store.events(self.task_id)[-1].reason
+
+    def coder_run(self):
+        (run,) = [r for r in self.store.runs(self.task_id) if r.role == Role.CODER]
+        return run
+
+    def usage_rows(self, run):
+        return self.store._rows("SELECT * FROM usage WHERE run_id = ?", run.id)
+
+    def assert_one_start(self, state, text):
+        self.assertEqual(state, State.WAITING_HUMAN)
+        self.assertEqual(self.last_reason().split("; the work is saved")[0], text)
+        self.assertEqual([len(s.prompts) for s in self.worker.sessions], [1])
+        self.assertEqual(self.coder_run().verdict, Verdict.REJECTED)
+
+
+class ScriptTests(ScriptCase):
+    def test_a_changed_file_is_accepted_after_its_review(self):
+        self.assertEqual(self.run_script(), State.ACCEPTED)
+        run = self.coder_run()
+        self.assertEqual(
+            (run.script, run.kind, run.model), ("tools/measure.py", "python", None)
+        )
+        (session,) = self.worker.sessions
+        self.assertEqual((session.spec.script, session.spec.model), ("tools/measure.py", ""))
+        self.assertEqual(json.loads(session.prompts[0]), {
+            "version": 1, "task": self.task_id, "title": "Title", "prompt": "Do it.",
+            "contract": "code", "contract_version": 1,
+        })
+        self.assertEqual(self.usage_rows(run), [])
+        (review,) = [r for r in self.store.runs(self.task_id) if r.role == Role.REVIEWER]
+        self.assertEqual(len(self.usage_rows(review)), 1)
+        self.assertEqual(len(self.judge.reviews), 1)
+        self.assertEqual(len(self.quota.calls), 1)
+
+    def test_a_message_only_is_accepted_after_its_review(self):
+        self.commit(
+            "files_must_change = false\n" + CONTRACT
+            + '[message.note]\ntype = "text"\ndescription = "d"\n'
+        )
+
+        def turn(number, session):
+            session.submit(submission(files=()) | {"message": {"note": "n"}})
+            return TurnResult(StopReason.FINISHED, None, turns=1)
+
+        self.runner.statuses = [CheckStatus.PASSED]  # there is no file for the check
+        self.assertEqual(self.run_script(turn), State.ACCEPTED)
+        self.assertEqual(len(self.judge.reviews), 1)
+
+    def test_without_ai_review_no_quota_is_read(self):
+        self.commit("ai_review = false\n" + CONTRACT)
+        self.assertEqual(self.run_script(), State.ACCEPTED)
+        self.assertEqual((self.quota.calls, self.judge.reviews), ([], []))
+
+    def test_a_failed_script(self):
+        def turn(number, session):
+            return TurnResult(StopReason.FAILED, None, "exit code 3", turns=1)
+
+        self.assert_one_start(self.run_script(turn), "the worker failed: exit code 3")
+
+    def test_a_failure_after_an_accepted_submission(self):
+        def turn(number, session):
+            script_turn(number, session)
+            return TurnResult(StopReason.FAILED, None, "late", turns=1)
+
+        self.assert_one_start(self.run_script(turn), "the worker failed: late")
+
+    def test_a_time_limit(self):
+        def turn(number, session):
+            return TurnResult(StopReason.TIME_LIMIT, None, turns=1)
+
+        self.assert_one_start(self.run_script(turn), "the run reached its time limit")
+
+    def test_checks_that_fail_bring_no_repair(self):
+        self.runner.statuses = [CheckStatus.FAILED]
+        self.assert_one_start(
+            self.run_script(),
+            "not right, and a script makes no repair: check 'unit' failed",
+        )
+
+    def test_a_review_that_asks_for_changes_brings_no_repair(self):
+        self.judge.review = changes_once
+        state = self.run_script()
+        review = self.store.runs(self.task_id)[-1]
+        self.assert_one_start(
+            state, f"review {review.id} asks for changes, and a script makes no repair"
+        )
+
+    def assert_no_script_file(self):
+        self.assertEqual(self.run_script(), State.REJECTED)
+        self.assertEqual(
+            self.last_reason(), "the base commit has no script file tools/measure.py"
+        )
+        self.assertEqual(self.worker.sessions, [])
+
+    def test_a_script_that_is_missing(self):
+        (self.repo / "tools" / "measure.py").unlink()
+        self.commit()
+        self.assert_no_script_file()
+
+    def test_a_script_that_is_a_link(self):
+        (self.repo / "tools" / "measure.py").unlink()
+        (self.repo / "tools" / "measure.py").symlink_to("../a.txt")
+        self.commit()
+        self.assert_no_script_file()
+
+    def test_a_script_over_64_kib_is_run(self):
+        (self.repo / "tools" / "measure.py").write_text("#" * 100_000)
+        self.commit()
+        self.assertEqual(self.run_script(), State.ACCEPTED)
+
+    def test_a_run_left_in_checking_is_recovered(self):
+        def die():
+            raise Crash
+
+        self.runner.during = die
+        with self.assertRaises(Crash):
+            self.run_script()
+        self.runner.during = lambda: None
+        self.restart().recover()
+        self.assertEqual(self.store.task(self.task_id).state, State.ACCEPTED)
+        self.assertEqual(len(self.worker.sessions), 1)
+        self.assertEqual(self.usage_rows(self.coder_run()), [])
 
 
 class LogCopyTests(Case):

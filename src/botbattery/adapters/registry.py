@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 
-from botbattery.adapters import claude, claude_logs, claude_quota
+from botbattery.adapters import claude, claude_logs, claude_quota, script
 from botbattery.ledger import SessionReader
 from botbattery.worker import Kind
 
@@ -10,7 +10,8 @@ KINDS: Mapping[str, Kind] = {
     "claude": Kind(
         claude.claude_worker, claude_quota.take_reading, claude.decide, claude.LOG_PARTS,
         claude_logs.read_run,
-    )
+    ),
+    "python": Kind(script.script_worker, None, runs_scripts=True),
 }
 # Of Claude Code, with which this work is led.
 LEAD = SessionReader(

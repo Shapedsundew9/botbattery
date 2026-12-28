@@ -13,7 +13,7 @@ from tests import test_harness_engine as engine_tests
 from botbattery import cli
 from botbattery.cli import main
 from botbattery.config import Config, ConfigError, load_config
-from botbattery.store import State, Store, request_cancel
+from botbattery.store import State, Store, Verdict, request_cancel
 from botbattery.worker import StopReason, TurnResult
 from botbattery.workspace import Workspace, WorkspaceError, git
 
@@ -494,6 +494,129 @@ class KindsTests(CliCase):
         self.assertFalse(self.data.exists())
 
 
+class TaskWorkerTests(CliCase):
+    """`alpha` fills `roles.coder`, `beta` the reviewer; the task names `extra`."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit_project(
+            engine_tests.TWO_KINDS
+            + '[workers.extra]\nkind = "beta"\nmodel = "x-model"\n'
+        )
+        self.task_file.write_text(TASK + 'worker = "extra"\n')
+        self.beta = engine_tests.Worker()
+        self.built = []
+
+    def kinds(self):
+        def kind(name, worker):
+            def build(config, project, data):
+                self.built.append(name)
+                return worker
+
+            return cli.Kind(build, self.quota)
+
+        return {"alpha": kind("alpha", self.worker), "beta": kind("beta", self.beta)}
+
+    def test_run_ends_in_a_commit_and_the_unused_kind_is_not_built(self):
+        code, out, err = self.run_command(kinds=self.kinds())
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(git(self.repo, "show", "botbattery/t:work.txt"), b"good")
+        self.assertEqual(self.built, ["beta"])
+        self.assertEqual([s.spec.model for s in self.beta.sessions], ["x-model"])
+        self.assertEqual(self.worker.sessions, [])
+
+    def test_an_unknown_name_creates_nothing(self):
+        self.task_file.write_text(TASK + 'worker = "nobody"\n')
+        code, _, err = self.run_command(kinds=self.kinds())
+        self.assertEqual(code, 2)
+        self.assertIn(
+            "the task names the worker 'nobody', but .harness/project.toml has none of that "
+            "name", err,
+        )
+        self.assertEqual(self.built, [])
+        self.assertFalse(self.data.exists())
+
+    def test_a_rerun_keeps_the_worker_with_the_given_model(self):
+        self.assertEqual(self.run_command(kinds=self.kinds())[0], 0)
+        self.built.clear()
+        code, out, err = self.command("rerun", "t", "--coder", "other", kinds=self.kinds())
+        self.assertEqual((code, err), (0, ""), out)
+        with Store.open_readonly(self.database) as store:
+            rerun = store.task("t-rerun-1")
+        self.assertEqual((rerun.worker, rerun.coder_model), ("extra", "other"))
+        self.assertEqual([s.spec.model for s in self.beta.sessions], ["x-model", "other"])
+        self.assertEqual(self.built, ["beta"])
+
+
+SCRIPT_CODER = (
+    '[workers.measure]\nkind = "python"\nscript = "a.txt"\n'
+    '[workers.judge]\nkind = "beta"\nmodel = "b"\n'
+    '[roles]\ncoder = "measure"\nreviewer = "judge"\n'
+)
+
+
+class ScriptCommandTests(CliCase):
+    def setUp(self):
+        super().setUp()
+        self.judge = engine_tests.Worker()
+        self.built = []
+        self.worker.turn = lambda number, session: (
+            engine_tests.good_turn(number, session)
+            or TurnResult(StopReason.FINISHED, None, turns=1)
+        )
+
+    def kinds(self):
+        def kind(name, worker, *args, **kwargs):
+            def build(config, project, data):
+                self.built.append(name)
+                return worker
+
+            return cli.Kind(build, *args, **kwargs)
+
+        return {
+            "python": kind("python", self.worker, None, runs_scripts=True),
+            "beta": kind("beta", self.judge, self.quota),
+        }
+
+    def refused(self, settings, message):
+        self.commit_project(settings)
+        code, _, err = self.run_command(kinds=self.kinds())
+        self.assertEqual(code, 2)
+        self.assertIn(message, err)
+        self.assertEqual(self.built, [])
+        self.assertFalse(self.data.exists())
+
+    def test_a_model_for_a_kind_that_runs_scripts(self):
+        self.refused(
+            SCRIPT_CODER + '[workers.x]\nkind = "python"\nmodel = "m"\n',
+            "workers.x: the kind 'python' needs a script, not a model",
+        )
+
+    def test_a_script_for_a_kind_that_needs_a_model(self):
+        self.refused(
+            SCRIPT_CODER + '[workers.x]\nkind = "beta"\nscript = "a.txt"\n',
+            "workers.x: the kind 'beta' needs a model, not a script",
+        )
+
+    def test_a_script_runs_with_a_reviewer_and_no_token(self):
+        self.commit_project(SCRIPT_CODER)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("BOTBATTERY_WORKER_TOKEN", None)
+            code, out, err = self.run_command(kinds=self.kinds())
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(sorted(self.built), ["beta", "python"])
+        self.assertEqual(len(self.judge.reviews), 1)
+
+    def test_a_rerun_of_a_scripts_task_is_refused_and_adds_no_task(self):
+        self.commit_project(SCRIPT_CODER)
+        self.assertEqual(self.run_command(kinds=self.kinds())[0], 0)
+        code, _, err = self.command("rerun", "t", "--coder", "other", kinds=self.kinds())
+        self.assertEqual(code, 2)
+        self.assertIn("t is done by a script, which has no model to change", err)
+        with Store.open_readonly(self.database) as store:
+            self.assertEqual([task.id for task in store.tasks()], ["t"])
+
+
 class VersionRecordTests(CliCase):
     def test_run_records_the_version_that_it_read_once_before_the_store(self):
         def read():
@@ -505,6 +628,69 @@ class VersionRecordTests(CliCase):
         version.assert_called_once_with()
         with Store.open_readonly(self.database) as store:
             self.assertEqual([run.botbattery for run in store.runs("t")], ["9+test"] * 2)
+
+
+class ScriptRecordTests(CliCase):
+    def make(self, script="s.py", model=None, review=False):
+        self.data.mkdir()
+        with Store.open(self.database) as store:
+            store.add_task("t", title="T", base_commit=self.base, contract="code",
+                           prompt="p", branch="botbattery/t", limits={})
+            run = store.start_run("t", script=script, model=model, kind="k")
+            store.transition("t", State.PREPARING, State.WORKING, "r")
+            if script is None:
+                self.use(store, run)
+            if review:
+                store.transition("t", State.WORKING, State.CHECKING, "r")
+                store.transition("t", State.CHECKING, State.REVIEWING, "r")
+                judge = store.start_review(run, model="j")
+                self.use(store, judge)
+                store.end_review(judge, Verdict.ACCEPTED, "done")
+
+    def use(self, store, run):
+        store.add_usage(run, turn=1, input_tokens=10, output_tokens=5, cache_read=0,
+                        cache_write=0, model="m", cost=0.5)
+
+    def tokens(self):
+        code, out, err = self.command("status")
+        self.assertEqual((code, err), (0, ""))
+        return out.splitlines()[1].split()[4]
+
+    def test_status_of_a_script_alone(self):
+        self.make()
+        self.assertEqual(self.tokens(), "none")
+
+    def test_status_of_a_script_with_a_reviewer(self):
+        self.make(review=True)
+        self.assertEqual(self.tokens(), "15")
+
+    def test_status_of_an_old_run_without_a_recorded_model(self):
+        self.make(script=None)
+        self.assertEqual(self.tokens(), "15")
+
+    def test_import_runs_passes_over_a_scripts_run(self):
+        self.make()
+        with Store.open(self.database) as store:
+            scripted = store.runs("t")[0].id
+            store.end_run(scripted, Verdict.INTERRUPTED, "r")
+            store.add_task("u", title="U", base_commit=self.base, contract="code",
+                           prompt="p", branch="botbattery/u", limits={})
+            agent = store.start_run("u", model="m", kind="k")
+            store.transition("u", State.PREPARING, State.WORKING, "r")
+            store.end_run(agent, Verdict.INTERRUPTED, "r")
+        kinds = {"k": cli.Kind(None, None, read_run=lambda *_: ([], []))}
+        code, out, err = self.command("import", "--runs", kinds=kinds)
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn(scripted, out)
+        self.assertIn("imported 1 runs", out)
+
+    def test_explain_when_only_scripts_have_run(self):
+        self.make()
+        with Store.open(self.database) as store:
+            store.end_run(store.runs("t")[0].id, Verdict.INTERRUPTED, "r")
+        code, out, err = self.command("explain")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("Scripts\n"), out)
 
 
 if __name__ == "__main__":

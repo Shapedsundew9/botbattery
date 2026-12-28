@@ -166,6 +166,67 @@ class TwoKindsPhaseTests(PhaseCase):
             self.assertNotIn(b"beta-secret", content)
 
 
+class TaskWorkerPhaseTests(PhaseCase):
+    def setUp(self):
+        super().setUp()
+        (self.repo / ".harness" / "project.toml").write_text(
+            engine_tests.TWO_KINDS.replace('reviewer = "judge"', 'reviewer = "writer"')
+        )
+        (self.repo / PHASE_PATH).write_text(phase_text(("one", "two")))
+        self.beta = engine_tests.Worker()
+        self.built = []
+
+    def kinds(self):
+        def kind(name, worker):
+            def build(config, project, data):
+                self.built.append(name)
+                return worker
+
+            return cli.Kind(build, self.quota)
+
+        return {"alpha": kind("alpha", self.worker), "beta": kind("beta", self.beta)}
+
+    def test_each_package_is_done_by_its_worker(self):
+        self.write_task("two", 'worker = "judge"\n')
+        commit_all(self.repo)
+
+        def turn(number, session):
+            name = re.search(r"package-(\w+)", session.prompts[0])[1]
+            session.write(f"{name}.txt", "good")
+            session.submit(engine_tests.submission(
+                [f"{name}.txt"], summary="alpha-secret and beta-secret"
+            ))
+
+        self.worker.turn = self.beta.turn = turn
+        self.worker.secrets = lambda: ["alpha-secret"]
+        self.beta.secrets = lambda: ["beta-secret"]
+        code, out, err = self.phase_command(kinds=self.kinds())
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.built, ["alpha", "beta"])
+        self.assertEqual([s.spec.model for s in self.worker.sessions], ["a-model"])
+        self.assertEqual([s.spec.model for s in self.beta.sessions], ["b-model"])
+        self.assertEqual((len(self.worker.reviews), self.beta.reviews), (2, []))
+        self.assertEqual((self.task("one").worker, self.task("two").worker), (None, "judge"))
+        kept = [p.read_bytes() for p in self.data.rglob("*") if p.is_file()]
+        kept += [(out + err).encode(), git(self.repo, "log", "--all", "--format=%B")]
+        self.assertIn(b"[redacted] and [redacted]", kept[-1])
+        for content in kept:
+            self.assertNotIn(b"alpha-secret", content)
+            self.assertNotIn(b"beta-secret", content)
+
+    def test_an_unknown_name_in_the_second_task_starts_nothing(self):
+        self.write_task("two", 'worker = "nobody"\n')
+        commit_all(self.repo)
+        code, _, err = self.phase_command(kinds=self.kinds())
+        self.assertEqual(code, 2)
+        self.assertIn(
+            ".harness/tasks/two.toml: the task names the worker 'nobody', but "
+            ".harness/project.toml has none of that name", err,
+        )
+        self.assertEqual((self.built, self.worker.sessions), ([], []))
+        self.assertFalse(self.data.exists())
+
+
 class MessageOnlyPackageTests(PhaseCase):
     def test_a_package_with_a_message_only_and_without_a_review(self):
         (self.repo / ".harness" / "contracts" / "note.toml").write_text(

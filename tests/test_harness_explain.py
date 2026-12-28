@@ -141,7 +141,7 @@ class PackageTests(Case):
     def test_keys_of_the_document(self):
         document = self.document()
         tally = {"cost", "requests", "unpriced", "failed"}
-        self.assertEqual(set(document), {"since", "packages", "total", "context", "cache"})
+        self.assertEqual(set(document), {"since", "packages", "total", "context", "cache", "scripts"})
         self.assertIsNone(document["since"])
         package = document["packages"][0]
         self.assertEqual(set(package), tally | {"package", "roles"})
@@ -436,6 +436,92 @@ class EmptyTests(Case):
         self.assertEqual(code, 2)
         self.assertIn("older than the supported version", stderr)
         self.assertIn("the next `botbattery run` upgrades it", stderr)
+
+
+class ScriptTests(Case):
+    def script(self, task="T", verdict=Verdict.ACCEPTED, started=at(10).replace("Z", "+00:00"),
+               path="s.py"):
+        with self.store() as store:
+            if task not in [t.id for t in store.tasks()]:
+                store.add_task(task, title="t", base_commit="c", contract="c", prompt="p",
+                               branch=f"b/{task}", limits={})
+            run = store.start_run(task, script=path)
+            store.transition(task, State.PREPARING, State.WORKING, "r")
+            steps = {
+                None: (),
+                Verdict.ACCEPTED: (State.CHECKING, State.COMMITTING, State.ACCEPTED),
+                Verdict.INTERRUPTED: (State.READY,),
+            }[verdict]
+            for state in steps:
+                store.transition(task, store.task(task).state, state, "r")
+        with contextlib.closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE runs SET started_at = ? WHERE id = ?", (started, run))
+
+    def row(self, task="T", runs=1, not_accepted=0):
+        return {"package": task, "script": "s.py", "runs": runs, "not_accepted": not_accepted}
+
+    def test_only_scripts(self):
+        self.script("T2")
+        self.script("T1")
+        document = self.document()
+        self.assertEqual(document["scripts"], [self.row("T1"), self.row("T2")])
+        self.assertEqual(list(document)[-1], "scripts")
+        out = self.command()[1]
+        self.assertTrue(out.startswith("Scripts\npackage"), out)
+        self.assertTrue(out.endswith("a script has no model, tokens or cost\n"), out)
+        self.assertNotIn("Cost\n", out)
+
+    def test_scripts_and_requests(self):
+        self.put("s", [req(1, at(10), 2.0, input=M)])
+        self.script()
+        self.assertEqual(self.document()["scripts"], [self.row()])
+        out = self.command()[1]
+        self.assertTrue(out.startswith("Cost\n"), out)
+        self.assertLess(out.index("\nCache\n"), out.index("\nScripts\n"))
+
+    def test_without_scripts_all_is_as_before(self):
+        self.put("s", [req(1, at(10), 2.0, input=M)])
+        self.assertEqual(self.document()["scripts"], [])
+        self.assertNotIn("Scripts", self.command()[1])
+
+    def test_a_scripts_package_by_name(self):
+        self.put("s", [req(1, at(10), 2.0, input=M)])
+        self.script("T1")
+        self.script("T2")
+        document = self.document("T1")
+        self.assertEqual((document["scripts"], document["packages"]), ([self.row("T1")], []))
+
+    def since(self, time):
+        return self.document("T", "--since", time)["scripts"]
+
+    def test_since_before_the_start_of_a_run(self):
+        self.script()
+        self.assertEqual(self.since("2026-12-20T09:00:00Z"), [self.row()])
+
+    def test_since_after_the_start_of_a_run(self):
+        self.script()
+        self.assertEqual(self.since("2026-12-20T11:00:00Z"), [])
+
+    def test_since_in_the_same_second_as_the_start_of_a_run(self):
+        self.script(started="2026-12-20T10:00:00.500000+00:00")
+        self.assertEqual(self.since("2026-12-20T10:00:00Z"), [self.row()])
+        self.assertEqual(self.since("2026-12-20T10:00:00.700Z"), [])
+
+    def test_a_run_that_was_not_accepted(self):
+        self.script(verdict=Verdict.INTERRUPTED)
+        self.script()
+        self.assertEqual(self.document()["scripts"], [self.row(runs=2, not_accepted=1)])
+
+    def test_a_run_that_is_still_open(self):
+        self.script(verdict=None)
+        self.assertEqual(self.document()["scripts"], [])
+        self.assertEqual(self.command()[1], "nothing to explain\n")
+
+    def test_an_unknown_package(self):
+        self.script()
+        code, _, err = self.command("T", "nope")
+        self.assertEqual(code, 2)
+        self.assertIn("no package nope in the ledger", err)
 
 
 if __name__ == "__main__":

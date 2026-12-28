@@ -115,7 +115,15 @@ def _shown_path(path: Path, repo: Path) -> str:
 
 
 def _sums(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Return tokens and cost over ``runs``; a cost with an unknown part is None."""
+    """Return tokens and cost over the runs that are not a script's.
+
+    A cost with an unknown part is None. If there are runs and all are a script's, there are
+    no tokens and no cost, and all values are None.
+    """
+    others = [run for run in runs if run["script"] is None]
+    if runs and not others:
+        return dict.fromkeys(("tokens", "complete", "cost", "known_cost"))
+    runs = others
     tokens = {name: sum(run[name] for run in runs) for name in _COUNTS}
     unknown = any(run["cost"] is None for run in runs)
     known = float(sum(run["known_cost"] for run in runs))
@@ -129,7 +137,7 @@ def _sums(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 def _not_started(task_id: str, title: str) -> dict[str, Any]:
     return {
-        "task": task_id, "title": title, "outcome": "not started", "reason": None,
+        "task": task_id, "title": title, "worker": None, "outcome": "not started", "reason": None,
         "base": None, "branch": None, "commit": None, "changed_tests": [], "decisions": [],
         "message": {}, "ai_review": None,
         "check_repairs": 0, "review_repairs": 0, "open_findings": [], "saved_work": None,
@@ -155,6 +163,7 @@ def _package(
     return {
         "task": task.id,
         "title": task.title,
+        "worker": task.worker,
         "outcome": task.state,
         "reason": None if task.state == State.ACCEPTED else reason,
         "base": task.base_commit,
@@ -211,18 +220,24 @@ def _run(store: Store, repo: Path, data: Path, run: Run) -> dict[str, Any]:
     if run.role == Role.REVIEWER and (answer := store.latest_review(run.id)):
         found = Counter(finding["severity"] for finding in answer.findings)
         review = {"answer": answer.answer, "findings": dict(sorted(found.items()))}
-    return {
-        "id": run.id,
-        "role": run.role,
-        "model": run.model,
-        "verdict": run.verdict,
-        "reason": run.reason,
-        "turns": run.turns,
+    spent = {
         **{name: getattr(usage, name) for name in _COUNTS},
         "total_tokens": usage.total,
         "complete": usage.complete,
         "cost": usage.cost,
         "known_cost": store.known_cost(run.id),
+    }
+    if run.script is not None:
+        spent = dict.fromkeys(spent)
+    return {
+        "id": run.id,
+        "role": run.role,
+        "model": run.model,
+        "script": run.script,
+        "verdict": run.verdict,
+        "reason": run.reason,
+        "turns": run.turns,
+        **spent,
         "review": review,
         "checks": checks if run.role == Role.CODER else None,
         "transcript": {
@@ -304,7 +319,7 @@ def _markdown(report: dict[str, Any], secrets: Sequence[str]) -> str:
         f"- Base: {text(report['base'])}",
         f"- Approval: {text(report['approval'])}; starts: {report['starts']}; "
         f"continues: {report['continues']}",
-        f"- Tokens: {_tokens(report['tokens']['total'], report['complete'])}",
+        f"- Tokens: {_summed_tokens(report)}",
         f"- Cost: {_cost(report)}",
         "",
         "## Packages",
@@ -316,7 +331,7 @@ def _markdown(report: dict[str, Any], secrets: Sequence[str]) -> str:
         lines.append(
             f"| {number} | {text(package['task'])} | {text(package['title'])} | "
             f"{text(package['outcome'])} | {text((package['commit'] or 'none')[:12])} | "
-            f"{_tokens(package['tokens']['total'], package['complete'])} | {_cost(package)} |"
+            f"{_summed_tokens(package)} | {_cost(package)} |"
         )
     lines += ["", "## Exit checks", ""]
     for check in report["exit_checks"]:
@@ -353,6 +368,8 @@ def _package_lines(
         f"- Title: {text(package['title'])}",
         f"- Outcome: {text(package['outcome'])}",
     ]
+    if package["worker"] is not None:
+        lines.append(f"- Worker: {text(package['worker'])}")
     if package["reason"] is not None:
         lines.append(f"- Reason: {text(package['reason'])}")
     if package["open_findings"]:
@@ -395,12 +412,19 @@ def _package_lines(
             answer = f"{text(review['answer'])} ({found or 'no findings'})"
         transcript = run["transcript"]
         readable = "whole" if transcript["readable"] else text(transcript["reason"])
-        cost = "unknown" if run["cost"] is None else f"${run['cost']:.4f}"
+        if run["script"] is None:
+            model = run["model"] or "unknown"
+            counts = [str(run[name]) for name in _COUNTS]
+            total = _tokens(run["total_tokens"], run["complete"])
+            cost = "unknown" if run["cost"] is None else f"${run['cost']:.4f}"
+        else:
+            model = f"script {run['script']}"
+            counts = ["none"] * len(_COUNTS)
+            total = cost = "none"
         cells = [
-            text(run["id"]), text(run["role"]), text(run["model"] or "unknown"),
+            text(run["id"]), text(run["role"]), text(model),
             text(run["verdict"] or "open"), str(run["turns"]),
-            *(str(run[name]) for name in _COUNTS),
-            _tokens(run["total_tokens"], run["complete"]), cost, answer,
+            *counts, total, cost, answer,
             f"{text(transcript['path'])}: {readable}", text(run["reason"] or ""),
         ]
         lines.append(f"| {' | '.join(cells)} |")
@@ -432,7 +456,15 @@ def _tokens(total: int, complete: bool) -> str:
     return str(total) if complete else f"at least {total} (incomplete)"
 
 
+def _summed_tokens(sums: dict[str, Any]) -> str:
+    if sums["tokens"] is None:
+        return "none"
+    return _tokens(sums["tokens"]["total"], sums["complete"])
+
+
 def _cost(sums: dict[str, Any]) -> str:
+    if sums["known_cost"] is None:
+        return "none"
     if sums["cost"] is None:
         return f"unknown (at least ${sums['known_cost']:.4f})"
     return f"${sums['cost']:.4f}"

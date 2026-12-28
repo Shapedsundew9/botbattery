@@ -132,6 +132,12 @@ class CommandTests(Base):
         ])
         self.assertNotIn("--env", self.command())
 
+    def test_a_network_is_named_directly_before_the_mount(self):
+        given = self.command(network="none")
+        at = given.index("--mount")
+        self.assertEqual(given[at - 2:at], ["--network", "none"])
+        self.assertEqual(given[:at - 2] + given[at:], self.command())
+
     def test_bad_names_are_refused(self):
         for bad in ({"run_id": "a b"}, {"run_id": ""}, {"image": "--privileged"},
                     {"volume": "/"}, {"agent_command": []}):

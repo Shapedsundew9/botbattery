@@ -64,6 +64,12 @@ def run_docker(docker: str, *args: str) -> str:
     return done.stdout.decode(errors="replace")
 
 
+def image_id(docker: str, image: str) -> str | None:
+    """Return the ID of a local image, None if docker does not tell it. Raises DockerError."""
+    found = run_docker(docker, "image", "inspect", "--format", "{{.Id}}", image).strip()
+    return found if _IMAGE_ID.fullmatch(found) else None
+
+
 def stop(run_id: str, *, docker: str = "docker") -> None:
     """Remove all containers of a run, running or not. Raises DockerError."""
     if not RUN_ID.fullmatch(run_id):
@@ -148,12 +154,14 @@ def worker_command(
     secret_names: Sequence[str] = (),
     mountinfo: Path = Path("/proc/self/mountinfo"),
     docker: str = "docker",
+    network: str | None = None,
 ) -> list[str]:
     """Return the `docker run` command of one worker. Raises DockerError.
 
     The only mount is the run's clone. ``seconds`` ends the container from inside.
     ``variables`` are set to their values. ``secret_names`` are passed on by name: their
-    values have to be in the environment of the `docker run` client.
+    values have to be in the environment of the `docker run` client. ``network`` None
+    leaves Docker's default, which has one.
     """
     if not RUN_ID.fullmatch(run_id):
         raise DockerError(f"not a usable run ID: {run_id!r}")
@@ -176,6 +184,7 @@ def worker_command(
         "--log-driver", "none",  # or a flooding worker fills the host's disk
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
         "--tmpfs", "/home/worker:rw,nosuid,nodev,size=256m,mode=0700,uid=1000,gid=1000",
+        *(("--network", network) if network is not None else ()),
         "--mount", f"type=volume,src={volume},dst=/work,volume-subpath={subpath}",
         "--workdir", "/work",
         *(arg for name, value in variables.items() for arg in ("--env", f"{name}={value}")),
@@ -293,12 +302,9 @@ class ContainerWorker:
                 docker=self.docker,
             )
             # `docker run` would try to pull a missing image from a public registry.
-            found = run_docker(
-                self.docker, "image", "inspect", "--format", "{{.Id}}", self.image
-            ).strip()
+            image = image_id(self.docker, self.image)
         except (DockerError, OSError) as error:
             raise WorkerError(f"the worker cannot be started: {error}") from error
-        image = found if _IMAGE_ID.fullmatch(found) else None
         if image:
             # By ID, or the name could be given to a new image after it was looked up.
             # `worker_command` puts the image before `timeout`, its signal and seconds.

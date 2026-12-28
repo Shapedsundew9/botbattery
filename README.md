@@ -32,9 +32,10 @@ so commit it. Unknown keys are errors.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `workers.<name>.kind` | none, required | the kind of a worker; `claude` is the only one |
-| `workers.<name>.model` | none, required | the worker's model |
-| `workers.<name>.five_hour` | 20 | no run starts with this percentage or less of the five-hour limit left |
+| `workers.<name>.kind` | none, required | the kind of a worker: `claude`, an agent, or `python`, [a script](#a-script-as-a-worker) |
+| `workers.<name>.model` | none | the model of an agent; required for `claude`, not allowed for a script |
+| `workers.<name>.script` | none | the script, as a path from the repository root; required for `python`, not allowed otherwise |
+| `workers.<name>.five_hour` | 20 | no run starts with this percentage or less of the five-hour limit left; not for a script |
 | `workers.<name>.week` | 10 | the same for the week |
 | `roles.coder` | none, required | the name of the worker that does the work |
 | `roles.reviewer` | none, required | the name of the worker that reviews the work, where the contract asks for it |
@@ -56,6 +57,15 @@ The contract (`.harness/contracts/`) must be committed, as it is read from the b
 botbattery run .harness/tasks/version-option.toml  # run a task, or continue after a stop
 botbattery status                                  # show all tasks
 botbattery cancel version-option                   # cancel a task
+```
+
+A task file can name the worker that does the task, in place of the one of `roles.coder`, so that the tasks of one
+phase can have different workers. The reviewer stays that of `roles.reviewer`, and the kinds of all workers in
+`.harness/project.toml` must still be known. The old form names no workers.
+
+```toml
+id = "version-option"
+worker = "writer"      # [workers.writer] of .harness/project.toml
 ```
 
 A contract can also declare a message: fields that the worker of a task must hand in with its submission.
@@ -120,6 +130,84 @@ That is a Git ref, not a folder: see the work with `git show refs/harness/reject
 Read the whole diff (`git log -p HEAD..botbattery/<task>`), tests included, before you merge
 with `git merge --no-ff botbattery/<task>`: the checks run tests the worker may have changed.
 
+### A script as a worker
+
+A worker can be a Python script of the repository instead of an agent. Its task goes through the same contract,
+checks, review and record. A script has no model and no quota, and it cannot review.
+
+`.harness/project.toml`:
+
+```toml
+[workers.measure]
+kind = "python"
+script = "tools/measure.py"
+
+[workers.judge]
+kind = "claude"
+model = "<model>"
+
+[roles]
+coder = "judge"       # tasks that name no worker
+reviewer = "judge"
+```
+
+(A `claude` worker also needs `accept_token_risk`. A script needs neither that nor a token; with
+`ai_review = false` in the contract no reviewer runs, but the kind of `roles.reviewer` is still built.)
+
+The task file, say `.harness/tasks/measure.toml`:
+
+```toml
+id = "measure"
+title = "Count the lines"
+contract = "code"
+prompt = "Write the number of lines of README.md to data/lines.csv."
+worker = "measure"
+```
+
+The script, `tools/measure.py`, committed, as it is read from the base commit:
+
+```python
+import json
+import sys
+from pathlib import Path
+
+task = json.load(sys.stdin)
+count = len(Path("README.md").read_text(encoding="utf-8").splitlines())
+Path("data").mkdir(exist_ok=True)
+Path("data/lines.csv").write_text(f"lines\n{count}\n")
+print(f"counted {count} lines", file=sys.stderr)  # notes go to standard error
+json.dump({
+    "outcome": "done",
+    "summary": f"README.md has {count} lines.",
+    "files_changed": ["data/lines.csv"],
+    "contract_version": task["contract_version"],
+}, sys.stdout)
+```
+
+**Input**, one JSON object on standard input: `version` (1), `task` (its id), `title`, `prompt`, `contract` (its name)
+and `contract_version`.
+
+**Output**, one JSON object on standard output, with nothing but white space around it: what an agent gives to
+`submit`, that is `outcome` (`done` or `blocked`), `summary`, `files_changed`, `contract_version`, and `decisions` and
+`message` where they apply. At most 4 MiB. So nothing else may be printed there: notes belong on standard error, of
+which the first 1 MiB is kept in `.botbattery/runs/<run>.stderr.log`.
+
+**The container** has the run's clone at `/work`, which is the working folder, so that the script can import the
+modules next to it. It runs `python3` of the worker's image. It has no network and no credential, only `/work`, `/tmp`
+and its home can be written, and Python writes no bytecode. The limit of time is that of the contract.
+
+**Failure.** The run is refused and the task waits for a human if the script ends with an exit code other than 0
+(what it printed is then not submitted; the reason has the last lines of standard error), prints nothing or no JSON
+object or too much, has its submission refused, or takes too long. If Docker cannot run it, the run is interrupted,
+as for an agent.
+
+**There is no repair.** A script is started once in a run, as it would do the same again. If the checks or the
+reviewer object, the run is refused, whatever `repairs` says. `botbattery rerun` does not apply to it, as there is no
+model to change.
+
+A script that a worker may not change belongs under a `protected` path of the contract, or an agent's task can
+rewrite what a later task runs.
+
 ### Running a phase
 
 A phase runs several tasks in order, each on the commit of the one before, without you in between.
@@ -172,6 +260,7 @@ Each time the phase stops or ends, `report.md` and `report.json` are written to
 `.botbattery/phases/<phase>/`: each package with its outcome, changed tests, the worker's decisions and message, whether
 an AI review was left out, runs, checks, tokens and cost, and whether the transcripts are whole. A cost or count that is
 not known is shown as unknown or incomplete.
+A run of a script has no model, tokens or cost: the report says `none`, and sums leave such runs out.
 
 ### Approving a phase
 
@@ -215,6 +304,7 @@ The second form takes the transcript of every run that has ended. Its cost count
 Stored are the time, model, token counts and cost of each request (cost at API list price), and for
 each result of a tool the tool's name, the length of the result and the files named in the call that
 Git tracks. Not stored are message content, the text of a command or a result, and any other path.
+Runs of a script are passed over, as they have no tokens.
 
 ### Explaining token use
 
@@ -225,6 +315,7 @@ botbattery explain WP-1 WP-2 --since 2026-12-26T09:00Z --json
 
 `explain` reads the ledger and changes nothing. A package gets an equal part of each request that
 it shares with others. Without names, requests of no package are listed as `(no package)`.
+The runs of scripts that have ended are counted in a section of their own, with or without an import.
 
 - **Cost:** what each package cost, by role (lead, coder, reviewer, other), split into cache
   writes, cache reads, input and output, and what went into runs that were not accepted.
@@ -256,6 +347,7 @@ those that are not recorded. Compared are the base commit, the contract and its 
 file, the prompt, the limits, the coder's and the reviewer's model, and, of all runs of a task, the
 worker kind, the worker image and botbattery (its version and a hash of its code). It changes nothing and names no winner. For the number of requests,
 run `botbattery import --runs` first.
+For a script, the coder is shown as `script <path>`, and tokens, cost and requests count the other runs only, or are `none`.
 
 One re-run is an indication and no proof: a model does not do the same twice.
 

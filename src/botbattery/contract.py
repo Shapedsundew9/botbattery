@@ -103,6 +103,7 @@ class TaskFile(Strict):
     prompt: Text
     base: Text | None = None
     limits: TaskLimits = TaskLimits()
+    worker: Name | None = None  # None: that of `roles.coder`
 
 
 class Check(Strict):
@@ -197,15 +198,17 @@ def load_contract(git_dir: Path, base: str, name: str) -> Contract:
     return parse_toml(Contract, read_committed(git_dir, base, path, "contract"), path)
 
 
-def read_committed(git_dir: Path, base: str, path: str, kind: str) -> bytes:
+def read_committed(
+    git_dir: Path, base: str, path: str, kind: str, *, limit: int = MAX_CONTRACT_BYTES
+) -> bytes:
     """Return the bytes of the file ``path`` of the commit ``base``. Raises ContractError."""
     try:
         entry = git(git_dir, "ls-tree", "-l", "--full-tree", "--end-of-options", base, "--", path)
         fields = entry.split(maxsplit=4)
         if not fields or fields[0] not in (b"100644", b"100755"):
             raise ContractError(f"the base commit has no {kind} file {path}")
-        if int(fields[3]) > MAX_CONTRACT_BYTES:
-            raise ContractError(f"{path} is over {MAX_CONTRACT_BYTES} bytes")
+        if int(fields[3]) > limit:
+            raise ContractError(f"{path} is over {limit} bytes")
         data = git(git_dir, "cat-file", "blob", fields[2].decode())
     except WorkspaceError as error:
         raise ContractError(f"cannot read {path}: {error}") from error
