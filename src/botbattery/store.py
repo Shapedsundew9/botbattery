@@ -11,7 +11,7 @@ import json
 import os
 import secrets
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import astuple, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -80,7 +80,10 @@ TRANSITIONS: dict[State, frozenset[State]] = {
     ),
     State.CHECKING: frozenset(
         {
-            State.REVIEWING,  # nothing is committed without a review
+            State.REVIEWING,
+            # Without a review. The engine decides: only if the contract of the task's
+            # base commit says `ai_review = false`.
+            State.COMMITTING,
             State.WORKING,  # a repair
             State.READY,
             State.REJECTED,
@@ -132,7 +135,7 @@ PHASE_TRANSITIONS: dict[PhaseState, frozenset[PhaseState]] = {
 }
 
 _APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
-_SCHEMA_VERSION = 7
+_SCHEMA_VERSION = 8
 _BUSY_SECONDS = 5.0
 _CANCEL_BUSY_SECONDS = 2.0
 _HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
@@ -333,6 +336,7 @@ _STEPS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE runs ADD COLUMN image TEXT",
         "ALTER TABLE runs ADD COLUMN botbattery TEXT",
     ),
+    ("ALTER TABLE receipts ADD COLUMN message TEXT NOT NULL DEFAULT '{}'",),
 )
 
 
@@ -464,6 +468,7 @@ class Receipt:
     files: list[str]
     contract_version: str
     decisions: list[str] = field(default_factory=list)
+    message: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1183,11 +1188,12 @@ class Store:
         files: list[str],
         contract_version: str,
         decisions: Sequence[str] = (),
+        message: Mapping[str, Any] = {},
     ) -> None:
         """Record one submission. A receipt is never changed."""
         self._write(
             "INSERT INTO receipts (run_id, time, tree, base, outcome, summary, files,"
-            " contract_version, decisions) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " contract_version, decisions, message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             run_id,
             _now(),
             tree,
@@ -1197,13 +1203,14 @@ class Store:
             json.dumps(files),
             contract_version,
             json.dumps([_storable(decision) for decision in decisions]),
+            json.dumps(dict(message)),  # ASCII, so lone surrogates are kept
         )
 
     def latest_receipt(self, run_id: str) -> Receipt | None:
         """Return the newest receipt of a run, or None."""
         rows = self._rows(
             "SELECT run_id, time, tree, base, outcome, summary, files,"
-            " contract_version, decisions FROM receipts WHERE run_id = ?"
+            " contract_version, decisions, message FROM receipts WHERE run_id = ?"
             " ORDER BY id DESC LIMIT 1",
             run_id,
         )
@@ -1212,6 +1219,7 @@ class Store:
         fields = dict(rows[0])
         fields["files"] = json.loads(fields["files"])
         fields["decisions"] = json.loads(fields["decisions"])
+        fields["message"] = json.loads(fields["message"])
         return Receipt(**fields)
 
     def set_commit_plan(self, run_id: str, fields: dict[str, Any]) -> None:

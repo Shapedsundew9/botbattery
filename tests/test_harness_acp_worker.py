@@ -17,7 +17,7 @@ from unittest import mock
 from botbattery import acp_worker as module
 from botbattery.acp_worker import AcpSession, Timings
 from botbattery.adapters.claude import DIALECT, worker_options
-from botbattery.contract import Limits
+from botbattery.contract import Limits, MessageField
 from botbattery.store import Role
 from botbattery.worker import (
     Handlers,
@@ -74,13 +74,14 @@ class SessionCase(unittest.TestCase):
             raise answer
         return answer
 
-    def session(self, role=Role.CODER, **kwargs):
+    def session(self, role=Role.CODER, message={}, **kwargs):
         handlers = Handlers(
             self.permission, self.submit,
             lambda kind, data: self.records.append((kind, data)), lambda: self.cancel,
         )
         spec = WorkerSpec("run-1", self.root, str(self.root), "some-model",
-                          Limits(minutes=1, turns=1, tokens=1), role=role)
+                          Limits(minutes=1, turns=1, tokens=1), role=role,
+                          message=message)
         kwargs.setdefault("timings", QUICK)
         kwargs.setdefault("dialect", DIALECT)
         session = AcpSession([sys.executable, AGENT], ENV, spec, handlers, **kwargs)
@@ -127,6 +128,17 @@ class TurnTests(SessionCase):
                 ((tool,),) = self.notes({"tools": True}, session=self.session(role))
                 self.assertEqual(tool["name"], "submit")
                 self.assertEqual(sorted(tool["inputSchema"]["properties"]), fields)
+
+    def test_only_a_coder_is_served_the_fields_of_the_message(self):
+        fields = {"note": MessageField(type="text", description="d")}
+        for role, served in ((Role.CODER, True), (Role.REVIEWER, False)):
+            with self.subTest(role):
+                session = self.session(role, message=fields)
+                ((tool,),) = self.notes({"tools": True}, session=session)
+                properties = tool["inputSchema"]["properties"]
+                self.assertEqual("message" in properties, served)
+                if served:
+                    self.assertEqual(list(properties["message"]["properties"]), ["note"])
 
     def test_refused_and_then_accepted(self):
         self.answers = [{"accepted": False}]

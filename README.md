@@ -1,7 +1,7 @@
 # Botbattery
 
 Gives one coding task to one AI worker in a container, checks the work itself, has a second worker review it, and commits
-it on a branch of its own.
+it on a branch of its own. A contract can leave out the second worker's review, or allow a result without changed files.
 
 The design and the plans are in [docs/vision](docs/vision). [plan.md](docs/vision/plan.md) says where the project is, and the
 result of the last milestone is in [phase4-decisions.md](docs/vision/phase4-decisions.md).
@@ -37,7 +37,7 @@ so commit it. Unknown keys are errors.
 | `workers.<name>.five_hour` | 20 | no run starts with this percentage or less of the five-hour limit left |
 | `workers.<name>.week` | 10 | the same for the week |
 | `roles.coder` | none, required | the name of the worker that does the work |
-| `roles.reviewer` | none, required | the name of the worker that reviews the work |
+| `roles.reviewer` | none, required | the name of the worker that reviews the work, where the contract asks for it |
 | `repairs.checks` | 1 | repairs after failed checks, 0 to 5 |
 | `repairs.review` | 1 | repairs after a review, 0 to 5 |
 | `quota.interval_seconds` | 600 | seconds between two readings while waiting, 60 to 86400 |
@@ -58,9 +58,58 @@ botbattery status                                  # show all tasks
 botbattery cancel version-option                   # cancel a task
 ```
 
-Work that passed its checks is judged by a fresh reviewer: a second worker with its own container, its own clone and the
-reviewer's model. It approves or asks for changes. The worker of the task then gets the findings, its repair passes the
-checks again, and a new reviewer judges it. A reviewer that gives no answer is replaced once.
+A contract can also declare a message: fields that the worker of a task must hand in with its submission.
+
+```toml
+[message.duration_ms]
+type = "number"
+description = "How long the slowest query took."
+
+[message.sources]
+type = "texts"
+description = "Where each figure comes from."
+required = false
+pattern = "https://.+"
+max_length = 300
+max_items = 10
+```
+
+There are at most 20 fields. A name is a lower-case letter and up to 39 more of `a-z`, `0-9` and `_`.
+
+- `type`: `text`, `integer` (at most 2**53 in size), `number` (finite), `boolean` or `texts` (a list of texts).
+- `description`: one line of at most 500 characters. It is all that the worker learns of the meaning.
+- `required`: default `true`. It applies when the worker says that it is done; a blocked worker may leave all out.
+- `pattern`: a Python regular expression of at most 500 characters that the whole text, or each text of a list, must
+  match. Only for `text` and `texts`.
+- `max_length`: characters of one text, 1 to 20000, default 1000. Only for `text` and `texts`.
+- `max_items`: texts of a list, 1 to 100, default 20. Only for `texts`.
+
+A text may not be blank, `null` is never a value (leave an optional field out) and unknown fields are refused. As JSON
+the whole message has at most 50,000 characters. The patterns of one submission get 5 seconds together; a text that
+is not decided by then is refused. A violation goes back to the worker, which can repair it. The accepted message is
+stored with the receipt, without the secrets, and the reviewer is asked to judge it. The harness checks the form of a
+message, not whether it is true.
+
+Two keys of a contract, both `true` by default, stand next to `[message]`. They go before the first `[...]` table of the
+file, and each works without the other and without `[message]`. The checks always run.
+
+```toml
+files_must_change = false
+ai_review = false
+```
+
+- `files_must_change = false`: a worker may say that it is done without changing a file, for a task whose result is a
+  message. The commit on the branch then has the tree of its base. You give up the one sign that the harness sees by
+  itself that something was done: a worker that did nothing is accepted if it submits and the checks pass, and checks
+  that passed before the task will pass again. Every other rule on files stays.
+- `ai_review = false`: passed checks are enough to commit, and no reviewer runs or needs quota. You give up every
+  judgment that your checks do not make: wrong or unmet parts of the task, weakened tests, and whether the message is
+  true. Nobody but you looks at the work.
+
+Unless its contract says `ai_review = false`, work that passed its checks is judged by a fresh reviewer: a second worker
+with its own container, its own clone and the reviewer's model. It approves or asks for changes. The worker of the task
+then gets the findings, its repair passes the checks again, and a new reviewer judges it. A reviewer that gives no
+answer is replaced once.
 
 Refused work (checks or a review that still object after the repairs, a blocked worker, a reached limit) leaves the task
 in the state `waiting_human`. Look at the reason, then try again with `botbattery run <task file> --retry`.
@@ -120,9 +169,9 @@ the branch `botbattery/<phase>` is created there.
 | 130 | stopped |
 
 Each time the phase stops or ends, `report.md` and `report.json` are written to
-`.botbattery/phases/<phase>/`: each package with its outcome, changed tests, the worker's
-decisions, runs, checks, tokens and cost, and whether the transcripts are whole. A cost or count
-that is not known is shown as unknown or incomplete.
+`.botbattery/phases/<phase>/`: each package with its outcome, changed tests, the worker's decisions and message, whether
+an AI review was left out, runs, checks, tokens and cost, and whether the transcripts are whole. A cost or count that is
+not known is shown as unknown or incomplete.
 
 ### Approving a phase
 
@@ -212,9 +261,9 @@ One re-run is an indication and no proof: a model does not do the same twice.
 
 ### Waiting for quota
 
-Before each run, the harness reads the plan quota. If too little is left, or it cannot be read,
-the task is parked in the state `waiting_quota`. The harness keeps running and reads again after
-each interval, without end. A run that hits the plan limit saves its work and is parked too; after
+Before each run, the harness reads the plan quota, of the coder's worker only if the contract says `ai_review = false`.
+If too little is left, or it cannot be read, the task is parked in the state `waiting_quota`. The harness keeps running
+and reads again after each interval, without end. A run that hits the plan limit saves its work and is parked too; after
 `quota.plan_limit_rounds` such runs in a row the task waits for a human instead.
 You can stop a waiting harness with Ctrl-C and run the same command later, or use `cancel`.
 

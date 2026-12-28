@@ -1,13 +1,14 @@
 """Judge a worker's submission, while it waits and again after its turn has ended."""
 
 import secrets
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
 
 from botbattery.checks import CheckResult, CheckStatus
-from botbattery.contract import Contract, protected_changes
+from botbattery.contract import Contract, MessageField, protected_changes
+from botbattery.message import message_schema, message_violations
 from botbattery.permissions import SUBMIT_NAME
 from botbattery.store import Role
 from botbattery.workspace import Workspace, WorkspaceError, is_settings_path
@@ -36,6 +37,7 @@ class Accepted:
     tree: str
     base: str
     decisions: list[str] = field(default_factory=list)
+    message: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -70,13 +72,18 @@ class HasTree(Protocol):
     def tree(self) -> str: ...
 
 
-def submit_schema(role: Role = Role.CODER) -> dict[str, Any]:
-    """Return name, description and JSON schema of the submit tool of ``role``."""
+def submit_schema(
+    role: Role = Role.CODER, message: Mapping[str, MessageField] = {}
+) -> dict[str, Any]:
+    """Return name, description and JSON schema of the submit tool of ``role``.
+
+    ``message`` is the contract's fields, which only a coder's tool has.
+    """
     if role == Role.REVIEWER:
         from botbattery import review  # imported here: `review` imports this module
 
         return review.submit_schema()
-    return {
+    tool = {
         "name": SUBMIT_NAME,
         "description": (
             "Hand in your work. Call it when the task is done, or when you cannot do it. "
@@ -115,6 +122,11 @@ def submit_schema(role: Role = Role.CODER) -> dict[str, Any]:
             "additionalProperties": False,
         },
     }
+    if message:
+        tool["inputSchema"]["properties"]["message"] = message_schema(message) | {
+            "description": "For the project. It is needed when the outcome is `done`."
+        }
+    return tool
 
 
 def _listed(names: Sequence[str]) -> str:
@@ -143,7 +155,7 @@ def _workspace_message(error: WorkspaceError, workspace: Workspace) -> str:
 
 def _argument_violations(arguments: dict[str, Any], contract: Contract) -> list[str]:
     violations = []
-    known = (*_FIELDS, "decisions")
+    known = (*_FIELDS, "decisions", *(("message",) if contract.message else ()))
     unknown = sorted(str(name) for name in arguments if name not in known)
     if unknown:
         violations.append(f"unknown fields, leave them out: {_listed(unknown)}")
@@ -216,6 +228,10 @@ def submit(arguments: Any, workspace: Workspace, contract: Contract) -> Accepted
     if not isinstance(arguments, dict):
         return Refused(["the arguments must be an object with the fields of the tool"])
     violations = _argument_violations(arguments, contract)
+    outcome = arguments.get("outcome")
+    message = arguments.get("message")
+    if contract.message:
+        violations += message_violations(message, contract.message, done=outcome == "done")
     files = arguments.get("files_changed")
     if not (
         isinstance(files, list)
@@ -224,7 +240,6 @@ def submit(arguments: Any, workspace: Workspace, contract: Contract) -> Accepted
     ):
         violations.append("files_changed must be a list of paths (empty if nothing changed)")
         files = None
-    outcome = arguments.get("outcome")
     try:
         tree = workspace.tree()
         changed = workspace.changed_files(tree)
@@ -233,7 +248,7 @@ def submit(arguments: Any, workspace: Workspace, contract: Contract) -> Accepted
     except WorkspaceError as error:
         return Refused([*violations, _workspace_message(error, workspace)])
     if outcome == "done":
-        if not changed:
+        if not changed and contract.files_must_change:
             violations.append(
                 "nothing changed since the start: do the task, or submit 'blocked' and say why"
             )
@@ -250,6 +265,8 @@ def submit(arguments: Any, workspace: Workspace, contract: Contract) -> Accepted
         tree=tree,
         base=workspace.base,
         decisions=list(arguments.get("decisions", [])),
+        # In the order of the contract.
+        message={name: message[name] for name in contract.message if name in (message or {})},
     )
 
 
@@ -274,7 +291,7 @@ def verify(receipt: HasTree | None, workspace: Workspace, contract: Contract) ->
         problems.append(Problem(
             ProblemKind.STALE, "files changed after your submission: submit again"
         ))
-    if not changed:
+    if not changed and contract.files_must_change:
         problems.append(Problem(ProblemKind.UNCHANGED, "nothing changed since the start"))
     protected = _protected(contract, changed)
     if protected:

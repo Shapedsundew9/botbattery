@@ -23,7 +23,7 @@ from botbattery.gate import (
     submit_schema,
     verify,
 )
-from botbattery.store import Store
+from botbattery.store import Role, Store
 from botbattery.workspace import Workspace, WorkspaceError
 
 IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
@@ -288,6 +288,54 @@ class VerifyTests(GateCase):
         self.assertEqual(self.kinds(None), [ProblemKind.NO_RECEIPT, ProblemKind.UNREADABLE])
 
 
+class WithoutFilesTests(GateCase):
+    CONTRACT = CONTRACT.model_copy(update={"files_must_change": False})
+
+    def submit(self, arguments):
+        return submit(arguments, self.ws, self.CONTRACT)
+
+    def receipt(self):
+        result = self.submit(self.arguments(files=[]))
+        self.assertIsInstance(result, Accepted)
+        return result
+
+    def kinds(self, receipt):
+        return [problem.kind for problem in verify(receipt, self.ws, self.CONTRACT)]
+
+    def test_nothing_changed(self):
+        receipt = self.receipt()
+        self.assertEqual(receipt.files, [])
+        self.assertEqual(self.kinds(receipt), [])
+
+    def test_a_changed_file_that_is_not_named(self):
+        self.write("a.txt")
+        self.assertIn("lacks changed files", self.refusal(self.arguments(files=[])))
+
+    def test_a_named_file_that_did_not_change(self):
+        self.assertIn("did not change", self.refusal(self.arguments()))
+
+    def test_a_protected_file(self):
+        self.write("locked/key")
+        self.assertIn("protected", self.refusal(self.arguments(files=["locked/key"])))
+        self.assertIn(ProblemKind.PROTECTED, self.kinds(None))
+
+    def test_a_stale_tree(self):
+        receipt = self.receipt()
+        self.write("a.txt", "later\n")
+        self.assertEqual(self.kinds(receipt), [ProblemKind.STALE])
+
+    def test_no_receipt(self):
+        self.assertEqual(self.kinds(None), [ProblemKind.NO_RECEIPT])
+
+    def test_nothing_changed_with_the_default(self):
+        self.assertIn(
+            "nothing changed",
+            "\n".join(submit(self.arguments(files=[]), self.ws, CONTRACT).violations),
+        )
+        problems = verify(self.receipt(), self.ws, CONTRACT)
+        self.assertEqual([p.kind for p in problems], [ProblemKind.UNCHANGED])
+
+
 def result(name, status, summary="boom"):
     return CheckResult(name, status, 1, 1.0, summary, Path("/nowhere"))
 
@@ -350,7 +398,7 @@ class _NoFiles:
         return []
 
 
-_CONTRACT = SimpleNamespace(version=1, protected=[])
+_CONTRACT = SimpleNamespace(version=1, protected=[], message={})
 
 
 class SchemaTests(unittest.TestCase):
@@ -364,6 +412,113 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(schema["required"], fields)
         self.assertFalse(schema["additionalProperties"])
         json.dumps(tool)
+
+
+def with_message(**fields):
+    return Contract.model_validate(CONTRACT.model_dump() | {"message": fields})
+
+
+EXAMPLE = with_message(
+    duration_ms={"type": "number", "description": "How long the slowest query took."},
+    sources={
+        "type": "texts", "description": "Where each figure comes from.", "required": False,
+        "pattern": "https://.+", "max_length": 300, "max_items": 10,
+    },
+)
+PLAIN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "outcome": {"type": "string", "enum": ["done", "blocked"]},
+        "summary": {
+            "type": "string", "minLength": 1, "maxLength": 4000,
+            "description": "What you did, or why you are blocked.",
+        },
+        "files_changed": {
+            "type": "array", "items": {"type": "string"},
+            "description": (
+                "Every file you added, changed or deleted, as paths from the repository "
+                "root. A rename is two paths."
+            ),
+        },
+        "contract_version": {
+            "type": "integer",
+            "description": "The `version` of the contract of your task.",
+        },
+        "decisions": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 500},
+            "maxItems": 20,
+            "description": "Choices the task did not settle, each with its reason.",
+        },
+    },
+    "required": ["outcome", "summary", "files_changed", "contract_version"],
+    "additionalProperties": False,
+}
+
+
+class MessageTests(GateCase):
+    def test_the_schema_without_a_message_is_as_before(self):
+        self.assertEqual(submit_schema()["inputSchema"], PLAIN_SCHEMA)
+        self.assertEqual(submit_schema(message=CONTRACT.message), submit_schema())
+
+    def test_the_schema_of_the_example(self):
+        message = {
+            "type": "object",
+            "properties": {
+                "duration_ms": {
+                    "type": "number", "description": "How long the slowest query took.",
+                },
+                "sources": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 300},
+                    "maxItems": 10,
+                    "description": (
+                        "Where each figure comes from. Each whole text must match this "
+                        "Python regular expression: https://.+"
+                    ),
+                },
+            },
+            "required": ["duration_ms"],
+            "additionalProperties": False,
+            "description": "For the project. It is needed when the outcome is `done`.",
+        }
+        self.assertEqual(
+            submit_schema(message=EXAMPLE.message)["inputSchema"],
+            PLAIN_SCHEMA | {"properties": PLAIN_SCHEMA["properties"] | {"message": message}},
+        )
+        self.assertEqual(
+            submit_schema(Role.REVIEWER, EXAMPLE.message), submit_schema(Role.REVIEWER)
+        )
+
+    def test_without_fields_a_message_is_an_unknown_field(self):
+        self.write("a.txt")
+        for value in ({}, None):
+            self.assertEqual(
+                self.submit(self.arguments(message=value)),
+                Refused(["unknown fields, leave them out: 'message'"]),
+            )
+        self.assertEqual(self.submit(self.arguments()).message, {})
+
+    def test_a_wrong_message_and_wrong_files_are_named_at_once(self):
+        self.write("a.txt")
+        arguments = self.arguments(files=(), message={"duration_ms": True})
+        self.assertEqual(submit(arguments, self.ws, EXAMPLE), Refused([
+            "message.duration_ms must be a finite number; an integer may be at most 2**53 "
+            "in size",
+            "files_changed lacks changed files: 'a.txt'; add them",
+        ]))
+
+    def test_the_accepted_message_and_a_blocked_one_without(self):
+        self.write("a.txt")
+        message = {"sources": ["https://a"], "duration_ms": 2}
+        result = submit(self.arguments(message=message), self.ws, EXAMPLE)
+        self.assertEqual(list(result.message.items()),
+                         [("duration_ms", 2), ("sources", ["https://a"])])
+        for changes in ({}, {"message": None}):
+            result = submit(
+                self.arguments(outcome="blocked", **changes), self.ws, EXAMPLE
+            )
+            self.assertEqual(result.message, {})
 
 
 if __name__ == "__main__":

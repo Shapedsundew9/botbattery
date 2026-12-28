@@ -312,6 +312,7 @@ class AcpSession:
         self.handlers, self.timings = handlers, timings
         self._dialect = dialect
         self._role = spec.role  # of the submit tool that is served
+        self._message = spec.message
         self._secrets = [secret for secret in secrets if secret]
         self._queue: queue.Queue[Any] = queue.Queue(QUEUE_SIZE)
         self._stop = threading.Event()
@@ -637,7 +638,7 @@ class AcpSession:
                 "serverInfo": {"name": SUBMIT_SERVER, "version": "1"},
             }
         elif method == "tools/list":
-            result = cached | {"tools": [submit_schema(self._role)]}
+            result = cached | {"tools": [submit_schema(self._role, self._message)]}
         elif method == "tools/call" and inner.get("name") == SUBMIT_NAME:
             result = self._submit(inner.get("arguments"))
         else:

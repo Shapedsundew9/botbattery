@@ -1,13 +1,13 @@
 """What the harness asks of a worker: start a session, prompt it, stop it."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from botbattery.contract import Limits
+from botbattery.contract import Limits, MessageField
 from botbattery.quota import Reading
 from botbattery.store import Role
 
@@ -44,6 +44,8 @@ class WorkerSpec:
     limits: Limits
     role: Role = Role.CODER
     idle_seconds: int = 3600  # how long a session may be idle between its turns
+    # The contract's fields of the coder's message.
+    message: Mapping[str, MessageField] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
