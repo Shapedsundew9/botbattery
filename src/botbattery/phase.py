@@ -28,7 +28,7 @@ from botbattery.contract import (
     run_limits,
 )
 from botbattery.engine import Engine
-from botbattery.project import Project, load_project
+from botbattery.project import Project, ProjectError, load_project
 from botbattery.recorder import redact
 from botbattery.store import Phase, PhaseState, State, Store
 from botbattery.workspace import BranchTaken, create_branch, export_tree, git
@@ -87,7 +87,8 @@ def load_phase(repo: Path, base: str, path: str) -> Loaded:
     """Read and check the whole phase of the file ``path`` from the commit ``base``.
 
     Raises ContractError or ProjectError for a missing or bad file, a task with its own
-    base, an ID that is used twice and limits above those of the contract.
+    base, an ID that is used twice, limits above those of the contract and a worker that the
+    project does not have.
     """
     sources: dict[str, bytes] = {}
 
@@ -107,6 +108,10 @@ def load_phase(repo: Path, base: str, path: str) -> Loaded:
             raise ContractError(f"{name}: the ID {task.id!r} is used twice in the phase")
         ids.add(task.id)
         run_limits(task, load_contract(repo, base, task.contract))
+        try:
+            project.for_task(task.worker)
+        except ProjectError as error:
+            raise ProjectError(f"{name}: {error}") from error
         tasks.append(task)
     return Loaded(file, project, tasks, sources)
 
@@ -221,6 +226,7 @@ class PhaseRunner:
             branch=f"botbattery/{asked.id}",
             limits=asked.limits.model_dump(exclude_none=True),
             phase=self.id,
+            worker=asked.worker,
         )
         state = self.engine.run_task(asked.id)
         while state == State.READY:  # an interrupted run: the engine stops after some

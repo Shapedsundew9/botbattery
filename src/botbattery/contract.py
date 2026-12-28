@@ -103,6 +103,7 @@ class TaskFile(Strict):
     prompt: Text
     base: Text | None = None
     limits: TaskLimits = TaskLimits()
+    worker: Name | None = None  # None: that of `roles.coder`
 
 
 class Check(Strict):

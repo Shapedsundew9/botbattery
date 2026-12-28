@@ -281,6 +281,16 @@ class TaskTests(Base):
         self.assertIsNone(task.base)
         self.assertEqual(run_limits(task, self.contract()).turns, 20)
 
+    def test_the_worker_is_read(self):
+        self.assertEqual(self.task(TASK + 'worker = "beta"\n').worker, "beta")
+
+    def test_no_worker_by_default(self):
+        self.assertIsNone(self.task().worker)
+
+    def test_a_worker_name_with_a_capital_letter_is_refused(self):
+        with self.assertRaisesRegex(ContractError, "worker"):
+            self.task(TASK + 'worker = "Beta"\n')
+
     def test_limits_may_only_lower(self):
         contract = self.contract()
         lower = run_limits(self.task(TASK + "[limits]\nturns = 5\n"), contract)

@@ -494,6 +494,60 @@ class KindsTests(CliCase):
         self.assertFalse(self.data.exists())
 
 
+class TaskWorkerTests(CliCase):
+    """`alpha` fills `roles.coder`, `beta` the reviewer; the task names `extra`."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit_project(
+            engine_tests.TWO_KINDS
+            + '[workers.extra]\nkind = "beta"\nmodel = "x-model"\n'
+        )
+        self.task_file.write_text(TASK + 'worker = "extra"\n')
+        self.beta = engine_tests.Worker()
+        self.built = []
+
+    def kinds(self):
+        def kind(name, worker):
+            def build(config, project, data):
+                self.built.append(name)
+                return worker
+
+            return cli.Kind(build, self.quota)
+
+        return {"alpha": kind("alpha", self.worker), "beta": kind("beta", self.beta)}
+
+    def test_run_ends_in_a_commit_and_the_unused_kind_is_not_built(self):
+        code, out, err = self.run_command(kinds=self.kinds())
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(git(self.repo, "show", "botbattery/t:work.txt"), b"good")
+        self.assertEqual(self.built, ["beta"])
+        self.assertEqual([s.spec.model for s in self.beta.sessions], ["x-model"])
+        self.assertEqual(self.worker.sessions, [])
+
+    def test_an_unknown_name_creates_nothing(self):
+        self.task_file.write_text(TASK + 'worker = "nobody"\n')
+        code, _, err = self.run_command(kinds=self.kinds())
+        self.assertEqual(code, 2)
+        self.assertIn(
+            "the task names the worker 'nobody', but .harness/project.toml has none of that "
+            "name", err,
+        )
+        self.assertEqual(self.built, [])
+        self.assertFalse(self.data.exists())
+
+    def test_a_rerun_keeps_the_worker_with_the_given_model(self):
+        self.assertEqual(self.run_command(kinds=self.kinds())[0], 0)
+        self.built.clear()
+        code, out, err = self.command("rerun", "t", "--coder", "other", kinds=self.kinds())
+        self.assertEqual((code, err), (0, ""), out)
+        with Store.open_readonly(self.database) as store:
+            rerun = store.task("t-rerun-1")
+        self.assertEqual((rerun.worker, rerun.coder_model), ("extra", "other"))
+        self.assertEqual([s.spec.model for s in self.beta.sessions], ["x-model", "other"])
+        self.assertEqual(self.built, ["beta"])
+
+
 class VersionRecordTests(CliCase):
     def test_run_records_the_version_that_it_read_once_before_the_store(self):
         def read():

@@ -43,6 +43,56 @@ class ProjectCase(unittest.TestCase):
         return load_project(self.repo, "HEAD")
 
 
+class ForTaskTests(ProjectCase):
+    EXTRA = '[workers.extra]\nkind = "third"\nmodel = "x"\n'
+
+    def setUp(self):
+        super().setUp()
+        self.project = self.load(NEW + self.EXTRA)
+
+    def test_none_gives_the_same_object(self):
+        self.assertIs(self.project.for_task(None), self.project)
+
+    def test_a_name_changes_the_coder_and_nothing_else(self):
+        declared = self.project.declared()
+        other = self.project.for_task("judge")
+        self.assertEqual(other.worker(Role.CODER), declared["judge"])
+        self.assertEqual(other.kinds(), ["other"])
+        self.assertEqual(other.worker(Role.REVIEWER), declared["judge"])
+        self.assertEqual(other.declared(), declared)
+        self.assertEqual(self.project.worker(Role.CODER), declared["writer"])
+        self.assertEqual(self.project.kinds(), ["claude", "other"])
+
+    def test_a_worker_without_a_role_can_be_named(self):
+        other = self.project.for_task("extra")
+        self.assertEqual(other.worker(Role.CODER).model, "x")
+        self.assertEqual(other.worker(Role.REVIEWER).model, "r")
+        self.assertEqual(other.kinds(), ["third", "other"])
+
+    def test_the_coders_own_worker_gives_equal_settings(self):
+        other = self.project.for_task("writer")
+        self.assertEqual(other.worker(Role.CODER), self.project.worker(Role.CODER))
+        self.assertEqual(other, self.project)
+
+    def refused(self, project, name):
+        with self.assertRaises(ProjectError) as caught:
+            project.for_task(name)
+        self.assertEqual(
+            str(caught.exception),
+            f"the task names the worker {name!r}, but .harness/project.toml has none of "
+            "that name",
+        )
+
+    def test_an_unknown_name(self):
+        self.refused(self.project, "nobody")
+
+    def test_the_old_form_has_no_names(self):
+        old = self.load(MODELS)
+        for name in ("writer", "coder"):
+            with self.subTest(name):
+                self.refused(old, name)
+
+
 class LoadTests(ProjectCase):
     def test_defaults(self):
         project = self.load(MODELS)

@@ -58,6 +58,15 @@ botbattery status                                  # show all tasks
 botbattery cancel version-option                   # cancel a task
 ```
 
+A task file can name the worker that does the task, in place of the one of `roles.coder`, so that the tasks of one
+phase can have different workers. The reviewer stays that of `roles.reviewer`, and the kinds of all workers in
+`.harness/project.toml` must still be known. The old form names no workers.
+
+```toml
+id = "version-option"
+worker = "writer"      # [workers.writer] of .harness/project.toml
+```
+
 A contract can also declare a message: fields that the worker of a task must hand in with its submission.
 
 ```toml

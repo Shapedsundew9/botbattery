@@ -105,6 +105,20 @@ class Project(_Strict):
                 raise ValueError(f"quota.{key}: belongs to a worker, in [workers.<name>]")
         return self
 
+    def for_task(self, worker: str | None) -> "Project":
+        """Return this project with ``worker`` as its coder; itself for None.
+
+        Raises ProjectError for a name that no worker has.
+        """
+        if worker is None:
+            return self
+        if worker not in self.workers:  # the old form has none
+            raise ProjectError(
+                f"the task names the worker {worker!r}, but {PROJECT_PATH} has none of that name"
+            )
+        roles = self.roles.model_copy(update={"coder": worker})
+        return self.model_copy(update={"roles": roles})
+
     def declared(self) -> dict[str, WorkerSettings]:
         """Return all workers by name, also those without a role.
 

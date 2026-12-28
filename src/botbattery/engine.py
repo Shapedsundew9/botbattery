@@ -181,7 +181,7 @@ class Engine:
         if task.state not in (*FINAL_STATES, State.WAITING_HUMAN):
             if task.state not in (State.READY, State.WAITING_QUOTA):
                 raise EngineError(f"task {task_id} is {task.state}: recover first")
-            project = load_project(self.repo, task.base_commit)
+            project = load_project(self.repo, task.base_commit).for_task(task.worker)
             for kind in project.kinds():
                 if kind not in self.workers:
                     raise EngineError(
@@ -724,7 +724,7 @@ class Engine:
         project = run.project
         if project is None:  # in recovery: read only to learn the kind
             try:
-                project = load_project(self.repo, run.task.base_commit)
+                project = load_project(self.repo, run.task.base_commit).for_task(run.task.worker)
             except ProjectError as error:
                 self._record(run, "logs", {"skipped": str(error)})
                 return
@@ -794,7 +794,8 @@ class Engine:
         ):
             raise interrupted
         try:
-            run.project = load_project(run.workspace.judge, task.base_commit)
+            project = load_project(run.workspace.judge, task.base_commit)
+            run.project = project.for_task(task.worker)
         except ProjectError as error:
             raise interrupted from error
         kind = run.project.worker(Role.REVIEWER).kind

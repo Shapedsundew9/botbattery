@@ -1168,6 +1168,113 @@ class BranchAndLockTests(Case):
         self.assertEqual(self.store.task("t").state, State.ACCEPTED)
 
 
+ALPHA_AND_BETA = """[workers.alpha]
+kind = "alpha"
+model = "a-model"
+five_hour = 30
+week = 15
+[workers.beta]
+kind = "beta"
+model = "b-model"
+five_hour = 40
+week = 25
+[roles]
+coder = "alpha"
+reviewer = "alpha"
+"""
+
+
+class TaskWorkerTests(TwoKindsCase):
+    """`alpha`, in `self.worker`, fills both roles; the task `v` names `beta`."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit_project(ALPHA_AND_BETA)
+        self.beta.turn = good_turn
+        self.add_named("v", "beta")
+
+    def add_named(self, task_id, worker):
+        self.store.add_task(
+            task_id, title="Title", base_commit=self.base, contract="code", prompt="Do it.",
+            branch=f"botbattery/{task_id}", limits={}, worker=worker,
+        )
+
+    def test_the_named_worker_does_the_task_and_the_reviewer_stays(self):
+        self.assertEqual(self.engine.run_task("v"), State.ACCEPTED)
+        self.assertEqual([s.spec.model for s in self.beta.sessions], ["b-model"])
+        self.assertEqual([s.spec.model for s in self.worker.reviews], ["a-model"])
+        self.assertEqual((self.worker.sessions, self.beta.reviews), ([], []))
+        self.assertEqual(
+            [(run.kind, run.model) for run in self.store.runs("v")],
+            [("beta", "b-model"), ("alpha", "a-model")],
+        )
+
+    def test_the_named_workers_kind_decides_on_its_tool_calls(self):
+        asked = []
+
+        def decide(kind):
+            def answer(name, tool_input, **_):
+                asked.append(kind)
+                return True
+
+            return answer
+
+        built = self.engine.workers
+        for kind in built:
+            built[kind] = Built(built[kind].worker, built[kind].read_quota, decide(kind))
+
+        def turn(number, session):
+            session.handlers.permission("Bash", {"command": "ls"})
+            good_turn(number, session)
+
+        self.beta.turn = turn
+        self.assertEqual(self.engine.run_task("v"), State.ACCEPTED)
+        self.assertEqual(asked, ["beta"])
+
+    def test_the_quota_is_read_of_both_with_their_thresholds(self):
+        self.assertEqual(self.engine.run_task("v"), State.ACCEPTED)
+        self.assertEqual(self.read, [("beta", 40, 25), ("alpha", 30, 15)])
+
+    def test_an_unknown_name_raises_and_changes_nothing(self):
+        self.add_named("w", "nobody")
+        before = self.tables()
+        with self.assertRaisesRegex(
+            ProjectError,
+            "the task names the worker 'nobody', but .harness/project.toml has none",
+        ):
+            self.engine.run_task("w")
+        self.assertEqual(self.tables(), before)
+        self.assertEqual((self.read, self.worker.sessions, self.beta.sessions), ([], [], []))
+
+    def test_a_run_left_in_working_is_recovered_with_the_logs_of_its_kind(self):
+        def die(number, session):
+            session.write(".git/beta-logs/a.jsonl", "x\n")
+            raise Crash
+
+        self.beta.turn = die
+        with self.assertRaises(Crash):
+            self.engine.run_task("v")
+        self.restart()
+        self.engine.log_parts = {"beta": (".git", "beta-logs")}
+        self.engine.recover()
+        self.assertEqual(self.store.task("v").state, State.READY)
+        (run,) = self.store.runs("v")
+        copied = self.data / "runs" / run.id / "logs" / "a.jsonl"
+        self.assertEqual(copied.read_text(), "x\n")
+
+    def test_a_run_left_in_checking_goes_on_to_the_commit(self):
+        def die():
+            raise Crash
+
+        self.runner.during = die
+        with self.assertRaises(Crash):
+            self.engine.run_task("v")
+        self.runner.during = lambda: None
+        self.restart().recover()
+        self.assertEqual(self.store.task("v").state, State.ACCEPTED)
+        self.assertEqual(len(self.worker.reviews), 1)
+
+
 class LogCopyTests(Case):
     def killed_after_the_copy(self):
         def turn(number, session):

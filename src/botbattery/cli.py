@@ -113,19 +113,26 @@ class _VersionAction(argparse.Action):
 
 def _build_workers(
     config: Config,
-    project: Project,
+    projects: Sequence[Project],
     data: Path,
     kinds: Mapping[str, Kind],
     secrets: list[str],
 ) -> dict[str, Built]:
-    """Build the worker of each kind that fills a role; add its secrets to ``secrets``."""
+    """Build the worker of each kind that fills a role; add its secrets to ``secrets``.
+
+    ``projects`` is the project as each task to be run sees it (`Project.for_task`).
+    """
     # All workers, so that a wrong kind does not show only on the day it is used.
-    for name, worker in project.declared().items():
+    for name, worker in projects[0].declared().items():
         if worker.kind not in kinds:
             known = ", ".join(sorted(kinds))
             raise ConfigError(f"workers.{name}: unknown kind {worker.kind!r}, known are: {known}")
     built = {}
-    for kind in project.kinds():
+    needed: dict[str, Project] = {}  # kind: the project of the first task that needs it
+    for project in projects:
+        for kind in project.kinds():
+            needed.setdefault(kind, project)
+    for kind, project in needed.items():
         worker = kinds[kind].build(config, project, data)
         if hasattr(worker, "secrets"):
             secrets += worker.secrets()
@@ -161,6 +168,7 @@ def _add_task(store: Store, repo: Path, asked: TaskFile) -> Task:
         prompt=asked.prompt,
         branch=f"botbattery/{asked.id}",
         limits=asked.limits.model_dump(exclude_none=True),
+        worker=asked.worker,
     )
 
 
@@ -236,7 +244,7 @@ def _harness(
 ) -> Iterator[tuple[Store, Engine]]:
     """Build the workers, open the store and yield it with an engine that has recovered."""
     # Before anything is created: bad settings or a worker that may not be used stop here.
-    workers = _build_workers(config, project, data, kinds, secrets)
+    workers = _build_workers(config, [project], data, kinds, secrets)
     data.mkdir(exist_ok=True)
     with _open_store(data / DATABASE) as store, _sigterm_as_interrupt():
         engine = Engine(
@@ -280,7 +288,7 @@ def _run(
                 return _not_run_again(store, repo, asked.id)
         if base is None and stored:
             base = stored.base_commit
-    project = load_project(repo, resolve_base(repo, base))
+    project = load_project(repo, resolve_base(repo, base)).for_task(asked.worker)
     with _harness(
         config, project, repo, data, secrets, kinds, build_check_runner,
         stop_containers, sleep, version,
@@ -346,6 +354,7 @@ def _new_rerun(store: Store, repo: Path, task: Task, coder: str) -> Task:
                 new_id, title=task.title, base_commit=task.base_commit,
                 contract=task.contract, prompt=task.prompt, branch=branch,
                 limits=task.limits, rerun_of=task.id, coder_model=coder,
+                worker=task.worker,
             )
         except (BranchTaken, TaskConflict):
             continue
@@ -368,7 +377,7 @@ def _rerun(
     with _open_store(data / DATABASE) as store:
         task = _rerunnable(store, repo, args.task_id)
     config = load_config(config_path)
-    project = load_project(repo, task.base_commit)
+    project = load_project(repo, task.base_commit).for_task(task.worker)
     with _harness(
         config, project, repo, data, secrets, kinds, build_check_runner,
         stop_containers, sleep, version,
@@ -475,7 +484,10 @@ def _phase(
                 return _phase_outcome(store, repo, data, phase_id, secrets)
     # Before anything is created: bad settings or a worker that may not be used stop here.
     config = load_config(config_path)
-    workers = _build_workers(config, loaded.project, data, kinds, secrets)
+    workers = _build_workers(
+        config, [loaded.project.for_task(task.worker) for task in loaded.tasks],
+        data, kinds, secrets,
+    )
     data.mkdir(exist_ok=True)
     with _open_store(data / DATABASE) as store, _sigterm_as_interrupt():
         engine = Engine(
