@@ -135,7 +135,7 @@ PHASE_TRANSITIONS: dict[PhaseState, frozenset[PhaseState]] = {
 }
 
 _APPLICATION_ID = 0x626F7462  # "botb": marks a database file as ours
-_SCHEMA_VERSION = 9
+_SCHEMA_VERSION = 10
 _BUSY_SECONDS = 5.0
 _CANCEL_BUSY_SECONDS = 2.0
 _HEADER_BYTES = 100  # SQLite overwrites a shorter file as if it were empty
@@ -339,6 +339,8 @@ _STEPS: tuple[tuple[str, ...], ...] = (
     ("ALTER TABLE receipts ADD COLUMN message TEXT NOT NULL DEFAULT '{}'",),
     # The worker that a task names. NULL: that of the role, as for all tasks before.
     ("ALTER TABLE tasks ADD COLUMN worker TEXT",),
+    # The script of a run of a script, which has no model. NULL: no script.
+    ("ALTER TABLE runs ADD COLUMN script TEXT",),
 )
 
 
@@ -445,6 +447,7 @@ class Run:
     kind: str | None  # of the worker
     image: str | None  # the ID of the image of its container
     botbattery: str | None  # the version of the code that ran it
+    script: str | None  # of a script's run, which has no model
 
 
 @dataclass(frozen=True)
@@ -903,6 +906,7 @@ class Store:
         model: str | None = None,
         kind: str | None = None,
         botbattery: str | None = None,
+        script: str | None = None,
         interrupted: bool = False,
         commit: str | None = None,
     ) -> str | None:
@@ -942,11 +946,11 @@ class Store:
             if to_state == State.PREPARING:
                 run_id = f"run-{secrets.token_hex(6)}"
                 self._db.execute(
-                    "INSERT INTO runs (id, task_id, started_at, model, kind, botbattery)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO runs (id, task_id, started_at, model, kind, botbattery,"
+                    " script) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (run_id, task_id, now, *(
                         None if value is None else _storable(value)
-                        for value in (model, kind, botbattery)
+                        for value in (model, kind, botbattery, script)
                     )),
                 )
             if to_state == State.WORKING and from_state != State.PREPARING:
@@ -1001,11 +1005,12 @@ class Store:
         model: str | None = None,
         kind: str | None = None,
         botbattery: str | None = None,
+        script: str | None = None,
     ) -> str:
         """Start a run of a ready task (ready to preparing) and return its ID."""
         return self.transition(
             task_id, State.READY, State.PREPARING, reason,
-            model=model, kind=kind, botbattery=botbattery,
+            model=model, kind=kind, botbattery=botbattery, script=script,
         )
 
     def set_image(self, run_id: str, image: str) -> None:

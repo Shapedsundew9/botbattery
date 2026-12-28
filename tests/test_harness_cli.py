@@ -548,6 +548,75 @@ class TaskWorkerTests(CliCase):
         self.assertEqual(self.built, ["beta"])
 
 
+SCRIPT_CODER = (
+    '[workers.measure]\nkind = "python"\nscript = "a.txt"\n'
+    '[workers.judge]\nkind = "beta"\nmodel = "b"\n'
+    '[roles]\ncoder = "measure"\nreviewer = "judge"\n'
+)
+
+
+class ScriptCommandTests(CliCase):
+    def setUp(self):
+        super().setUp()
+        self.judge = engine_tests.Worker()
+        self.built = []
+        self.worker.turn = lambda number, session: (
+            engine_tests.good_turn(number, session)
+            or TurnResult(StopReason.FINISHED, None, turns=1)
+        )
+
+    def kinds(self):
+        def kind(name, worker, *args, **kwargs):
+            def build(config, project, data):
+                self.built.append(name)
+                return worker
+
+            return cli.Kind(build, *args, **kwargs)
+
+        return {
+            "python": kind("python", self.worker, None, runs_scripts=True),
+            "beta": kind("beta", self.judge, self.quota),
+        }
+
+    def refused(self, settings, message):
+        self.commit_project(settings)
+        code, _, err = self.run_command(kinds=self.kinds())
+        self.assertEqual(code, 2)
+        self.assertIn(message, err)
+        self.assertEqual(self.built, [])
+        self.assertFalse(self.data.exists())
+
+    def test_a_model_for_a_kind_that_runs_scripts(self):
+        self.refused(
+            SCRIPT_CODER + '[workers.x]\nkind = "python"\nmodel = "m"\n',
+            "workers.x: the kind 'python' needs a script, not a model",
+        )
+
+    def test_a_script_for_a_kind_that_needs_a_model(self):
+        self.refused(
+            SCRIPT_CODER + '[workers.x]\nkind = "beta"\nscript = "a.txt"\n',
+            "workers.x: the kind 'beta' needs a model, not a script",
+        )
+
+    def test_a_script_runs_with_a_reviewer_and_no_token(self):
+        self.commit_project(SCRIPT_CODER)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("BOTBATTERY_WORKER_TOKEN", None)
+            code, out, err = self.run_command(kinds=self.kinds())
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(sorted(self.built), ["beta", "python"])
+        self.assertEqual(len(self.judge.reviews), 1)
+
+    def test_a_rerun_of_a_scripts_task_is_refused_and_adds_no_task(self):
+        self.commit_project(SCRIPT_CODER)
+        self.assertEqual(self.run_command(kinds=self.kinds())[0], 0)
+        code, _, err = self.command("rerun", "t", "--coder", "other", kinds=self.kinds())
+        self.assertEqual(code, 2)
+        self.assertIn("t is done by a script, which has no model to change", err)
+        with Store.open_readonly(self.database) as store:
+            self.assertEqual([task.id for task in store.tasks()], ["t"])
+
+
 class VersionRecordTests(CliCase):
     def test_run_records_the_version_that_it_read_once_before_the_store(self):
         def read():

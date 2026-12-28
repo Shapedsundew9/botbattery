@@ -151,7 +151,10 @@ class KindTests(unittest.TestCase):
             self.assertEqual(project.worker(role).kind, "claude")
 
     def test_the_known_kinds(self):
-        self.assertEqual(set(KINDS), {"claude"})
+        self.assertEqual(set(KINDS), {"claude", "python"})
+        self.assertIsNone(KINDS["python"].read_quota)
+        self.assertTrue(KINDS["python"].runs_scripts)
+        self.assertFalse(KINDS["claude"].runs_scripts)
         # By identity: a kind without its own `decide` has a default that refuses all.
         self.assertIs(KINDS["claude"].decide, claude.decide)
         self.assertEqual(KINDS["claude"].log_parts, claude.LOG_PARTS)

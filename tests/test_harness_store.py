@@ -459,7 +459,7 @@ class FailureTests(StoreTestCase):
 
         def newer() -> None:
             Store.open(self.path).close()
-            database("PRAGMA user_version = 10")
+            database("PRAGMA user_version = 11")
 
         def older() -> None:
             Store.open(self.path).close()
@@ -651,7 +651,7 @@ class UpgradeTests(StoreTestCase):
                     [sys.executable, "-c", code, str(self.path), text or ""], timeout=30
                 )
                 self.assertEqual(done.returncode, -signal.SIGKILL)
-                self.assertEqual(schema(self.path)[2], (9,) if name == "after" else (1,))
+                self.assertEqual(schema(self.path)[2], (10,) if name == "after" else (1,))
                 if name != "after":
                     self.assertEqual(contents(self.path), self.old)
                 self.assert_old(self.backup)
@@ -687,7 +687,7 @@ class SecondUpgradeTests(StoreTestCase):
         )
         store.close()
         new = contents(self.path)
-        self.assertEqual(new.pop("runs"), [(*row, 0, None, None, None, None) for row in old.pop("runs")])
+        self.assertEqual(new.pop("runs"), [(*row, 0, None, None, None, None, None) for row in old.pop("runs")])
         self.assertEqual(new.pop("tasks"), [(*row, None, None, None, None) for row in old.pop("tasks")])
         self.assertEqual(new.pop("receipts"), [(*row, "[]", "{}") for row in old.pop("receipts")])
         self.assertEqual(new, old)
@@ -728,7 +728,7 @@ class ThirdUpgradeTests(StoreTestCase):
         self.assertEqual(store.latest_review("run-1").answer, "approve")
         store.close()
         new = contents(self.path)
-        self.assertEqual(new.pop("runs"), [(*row, None, None, None) for row in old.pop("runs")])
+        self.assertEqual(new.pop("runs"), [(*row, None, None, None, None) for row in old.pop("runs")])
         self.assertEqual(new.pop("tasks"), [(*row, None, None, None, None) for row in old.pop("tasks")])
         self.assertEqual(new.pop("receipts"), [(*row, "[]", "{}") for row in old.pop("receipts")])
         self.assertEqual(new, old)
@@ -787,7 +787,7 @@ class FourthUpgradeTests(StoreTestCase):
         store.close()
         new = values(self.path)
         self.assertEqual(new.pop("tasks"), [(*row, None, None, None) for row in old["tasks"]])
-        self.assertEqual(new.pop("runs"), [(*row, None, None, None) for row in old["runs"]])
+        self.assertEqual(new.pop("runs"), [(*row, None, None, None, None) for row in old["runs"]])
         self.assertEqual(new.pop("receipts"), [(*row, "{}") for row in old["receipts"]])
         self.assertEqual(
             new, {name: rows for name, rows in old.items()
@@ -849,7 +849,7 @@ class FifthUpgradeTests(StoreTestCase):
         store.close()
         new = values(self.path)
         self.assertEqual(new.pop("tasks"), [(*row, None, None, None) for row in old["tasks"]])
-        self.assertEqual(new.pop("runs"), [(*row, None, None, None) for row in old["runs"]])
+        self.assertEqual(new.pop("runs"), [(*row, None, None, None, None) for row in old["runs"]])
         self.assertEqual(new.pop("receipts"), [(*row, "{}") for row in old["receipts"]])
         self.assertEqual(
             new, {name: rows for name, rows in old.items()
@@ -1235,7 +1235,7 @@ class SixthUpgradeTests(StoreTestCase):
         store.close()
         new = values(self.path)
         self.assertEqual(new.pop("tasks"), [(*row, None) for row in old["tasks"]])
-        self.assertEqual(new.pop("runs"), [(*row, None, None, None) for row in old["runs"]])
+        self.assertEqual(new.pop("runs"), [(*row, None, None, None, None) for row in old["runs"]])
         self.assertEqual(new.pop("receipts"), [(*row, "{}") for row in old["receipts"]])
         self.assertEqual(
             new, {name: rows for name, rows in old.items()
@@ -1279,8 +1279,10 @@ class SeventhUpgradeTests(StoreTestCase):
         new = values(self.path)
         self.assertEqual(new.pop("receipts"), [(*row, "{}") for row in old["receipts"]])
         self.assertEqual(new.pop("tasks"), [(*row, None) for row in old["tasks"]])
+        self.assertEqual(new.pop("runs"), [(*row, None) for row in old["runs"]])
         self.assertEqual(
-            new, {name: rows for name, rows in old.items() if name not in ("tasks", "receipts")}
+            new, {name: rows for name, rows in old.items()
+                  if name not in ("tasks", "runs", "receipts")}
         )
         self.assertEqual(values(self.folder / "state.db.v7.bak"), old)
         Store.open(self.folder / "new.db").close()
@@ -1315,12 +1317,62 @@ class EighthUpgradeTests(StoreTestCase):
         store.close()
         new = values(self.path)
         self.assertEqual(new.pop("tasks"), [(*row, None) for row in old["tasks"]])
-        self.assertEqual(new, {name: rows for name, rows in old.items() if name != "tasks"})
+        self.assertEqual(new.pop("runs"), [(*row, None) for row in old["runs"]])
+        self.assertEqual(
+            new, {name: rows for name, rows in old.items() if name not in ("tasks", "runs")}
+        )
         backup = self.folder / "state.db.v8.bak"
         self.assertEqual(schema(backup)[2], (8,))
         self.assertEqual(values(backup), old)
         Store.open(self.folder / "new.db").close()
         self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+def make_version_9(path: Path) -> None:
+    """A database of version 9: version 8 and the eighth step, written out."""
+    make_version_8(path)
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("""
+            ALTER TABLE tasks ADD COLUMN worker TEXT;
+            PRAGMA user_version = 9;
+        """)
+
+
+class NinthUpgradeTests(StoreTestCase):
+    def test_version_9_keeps_every_value_and_gets_the_schema_of_a_new_file(self):
+        make_version_9(self.path)
+        tables = (
+            *TABLES, "reviews", "phases", "phase_tasks", "phase_events", "phase_checks",
+            "sources", "shares", "requests", "outputs",
+        )
+
+        def values(path):
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                return {name: db.execute(f"SELECT * FROM {name}").fetchall() for name in tables}
+
+        old = values(self.path)
+        store = self.open_store()
+        runs = [run for task in store.tasks() for run in store.runs(task.id)]
+        self.assertTrue(runs)
+        self.assertEqual({run.script for run in runs}, {None})
+        store.close()
+        new = values(self.path)
+        self.assertEqual(new.pop("runs"), [(*row, None) for row in old["runs"]])
+        self.assertEqual(new, {name: rows for name, rows in old.items() if name != "runs"})
+        backup = self.folder / "state.db.v9.bak"
+        self.assertEqual(schema(backup)[2], (9,))
+        self.assertEqual(values(backup), old)
+        Store.open(self.folder / "new.db").close()
+        self.assertEqual(schema(self.path), schema(self.folder / "new.db"))
+
+
+class ScriptStoreTests(StoreTestCase):
+    def test_the_script_of_a_run_is_kept_and_it_has_no_model(self):
+        store = self.store_with_task()
+        run_id = store.start_run("a", kind="python", script="tools/measure.py")
+        store.close()
+        run = self.open_store().run(run_id)
+        self.assertEqual((run.script, run.model), ("tools/measure.py", None))
 
 
 class WorkerStoreTests(StoreTestCase):

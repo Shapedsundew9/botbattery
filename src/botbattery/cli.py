@@ -127,6 +127,10 @@ def _build_workers(
         if worker.kind not in kinds:
             known = ", ".join(sorted(kinds))
             raise ConfigError(f"workers.{name}: unknown kind {worker.kind!r}, known are: {known}")
+    for name, worker in projects[0].declared().items():
+        if kinds[worker.kind].runs_scripts != (worker.script is not None):
+            needs = "a script, not a model" if worker.script is None else "a model, not a script"
+            raise ConfigError(f"workers.{name}: the kind {worker.kind!r} needs {needs}")
     built = {}
     needed: dict[str, Project] = {}  # kind: the project of the first task that needs it
     for project in projects:
@@ -378,6 +382,8 @@ def _rerun(
         task = _rerunnable(store, repo, args.task_id)
     config = load_config(config_path)
     project = load_project(repo, task.base_commit).for_task(task.worker)
+    if project.worker(Role.CODER).script is not None:
+        raise EngineError(f"{task.id} is done by a script, which has no model to change")
     with _harness(
         config, project, repo, data, secrets, kinds, build_check_runner,
         stop_containers, sleep, version,

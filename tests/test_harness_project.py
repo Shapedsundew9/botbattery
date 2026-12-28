@@ -6,6 +6,7 @@ from pathlib import Path
 
 from tests import test_harness_cli as cli_tests
 from tests import test_harness_engine as engine_tests
+from botbattery.contract import ContractError, parse_toml
 from botbattery.project import Project, ProjectError, load_project
 from botbattery.store import Role, State, Store
 from botbattery.workspace import git
@@ -250,7 +251,7 @@ class NewFormTests(ProjectCase):
 
     def test_a_worker_without_a_model(self):
         writer = '[workers.writer]\nkind = "claude"\n'
-        self.refused(writer + JUDGE + ROLES, "workers.writer.model:")
+        self.refused(writer + JUDGE + ROLES, "workers.writer: Value error, give either model or script")
 
     def test_a_worker_without_a_kind(self):
         writer = '[workers.writer]\nmodel = "c"\n'
@@ -267,6 +268,47 @@ class NewFormTests(ProjectCase):
 
     def test_a_workers_name_with_a_capital_letter(self):
         self.refused(NEW + '[workers.Extra]\nkind = "claude"\nmodel = "m"\n', "workers.Extra")
+
+
+SCRIPT = '[workers.measure]\nkind = "python"\nscript = "tools/measure.py"\n'
+
+
+class ScriptSettingsTests(unittest.TestCase):
+    def parse(self, text):
+        return parse_toml(Project, text.encode(), "p")
+
+    def refused(self, text, message):
+        with self.assertRaises(ContractError) as caught:
+            self.parse(text)
+        self.assertIn(message, str(caught.exception))
+
+    def test_a_script_as_coder(self):
+        project = self.parse(
+            SCRIPT + JUDGE + '[roles]\ncoder = "measure"\nreviewer = "judge"\n'
+        )
+        coder = project.worker(Role.CODER)
+        self.assertEqual((coder.script, coder.model), ("tools/measure.py", None))
+
+    def test_a_script_without_a_role(self):
+        self.assertEqual(self.parse(NEW + SCRIPT).declared()["measure"].script, "tools/measure.py")
+
+    def test_both_a_model_and_a_script(self):
+        self.refused(NEW + SCRIPT + 'model = "m"\n', "give either model or script")
+
+    def test_a_script_with_five_hour(self):
+        self.refused(NEW + SCRIPT + "five_hour = 20\n", "five_hour: a script has no quota")
+
+    def test_a_script_with_week(self):
+        self.refused(NEW + SCRIPT + "week = 10\n", "week: a script has no quota")
+
+    def test_a_script_that_is_no_path(self):
+        self.refused(NEW + SCRIPT.replace("tools/", "../"), "workers.measure.script:")
+
+    def test_a_script_as_reviewer(self):
+        self.refused(
+            WRITER + SCRIPT + '[roles]\ncoder = "writer"\nreviewer = "measure"\n',
+            "roles.reviewer: a script cannot review",
+        )
 
 
 class EngineSettingsTests(engine_tests.Case):

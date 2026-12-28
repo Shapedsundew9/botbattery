@@ -31,6 +31,7 @@ class StopReason(StrEnum):
     PLAN_LIMIT = "plan_limit"
     DIED = "died"
     PROTOCOL_ERROR = "protocol_error"
+    FAILED = "failed"  # the worker itself failed; `TurnResult.text` says how
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,8 @@ class WorkerSpec:
     idle_seconds: int = 3600  # how long a session may be idle between its turns
     # The contract's fields of the coder's message.
     message: Mapping[str, MessageField] = field(default_factory=dict)
+    # The script that is the worker, as a path from the repository root; its model is "".
+    script: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,7 +134,7 @@ class TurnResult:
     """
 
     stop_reason: StopReason
-    usage: Usage = field(default_factory=Usage)
+    usage: Usage | None = field(default_factory=Usage)  # None: the worker uses no tokens
     text: str = ""
     turns: int = 0
     cost: float | None = None
@@ -170,7 +173,8 @@ class Kind:
     """A kind of worker that a project can name."""
 
     build: Callable[["Config", "Project", Path], Worker]
-    read_quota: Callable[[float, float], Reading]
+    read_quota: Callable[[float, float], Reading] | None  # None: it has no quota
     decide: Callable[..., bool] = refuse_all  # if its tool calls are allowed
     log_parts: Sequence[str] = ()  # the folder of the clone that its logs are in
     read_run: Callable[..., tuple[list, list]] | None = None  # reads a run's transcript
+    runs_scripts: bool = False  # its workers are scripts and have no model

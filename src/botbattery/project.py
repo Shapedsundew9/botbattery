@@ -39,12 +39,26 @@ class Models(_Strict):
 
 
 class WorkerSettings(_Strict):
-    """One worker; the thresholds are those of `Quota`, for the plan of this worker."""
+    """One worker; the thresholds are those of `Quota`, for the plan of this worker.
+
+    It has either a ``model`` or a ``script``, a path from the repository root.
+    """
 
     kind: Name
-    model: Line
+    model: Line | None = None
+    script: Pattern | None = None
     five_hour: _Threshold = 20
     week: _Threshold = 10
+
+    @model_validator(mode="after")
+    def _model_or_script(self) -> "WorkerSettings":
+        if (self.model is None) == (self.script is None):
+            raise ValueError("give either model or script")
+        if self.script is not None:
+            for key in ("five_hour", "week"):
+                if key in self.model_fields_set:
+                    raise ValueError(f"{key}: a script has no quota")
+        return self
 
 
 class Roles(_Strict):
@@ -100,6 +114,8 @@ class Project(_Strict):
         for role, name in self.roles:
             if name not in self.workers:
                 raise ValueError(f"roles.{role}: there is no worker {name!r}")
+        if self.workers[self.roles.reviewer].script is not None:
+            raise ValueError("roles.reviewer: a script cannot review")
         for key in ("five_hour", "week"):
             if key in self.quota.model_fields_set:
                 raise ValueError(f"quota.{key}: belongs to a worker, in [workers.<name>]")
