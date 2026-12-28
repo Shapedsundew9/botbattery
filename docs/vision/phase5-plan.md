@@ -153,6 +153,8 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 
 ### WP-5.4b: Python Worker
 
+**Done, 28 December 2026,** by the phase `scripts`: all three packages accepted at the first try, $3.26. No real Claude reviewer has judged a script's work yet; the gate has to show it.
+
 **Split into three briefs,** in the phase `scripts`: `task-worker` (a task names its worker), `script-worker` (the kind `python`) and `script-records` (report, `compare`, `explain`, import).
 
 The first one is new. The gate (§4.2) has one phase with a task by Claude and one by a script, but `[roles]` names one coder for the whole project. So a task file may
@@ -171,6 +173,19 @@ agent hands to `submit`, and it is not started again to repair, because it would
 - **Verification & Proof Criteria:** one task with a changed file and one with a message only are accepted; a script that crashes, hangs or prints no message is refused with a reason; `explain` and the report show it.
 
 ### WP-5.5: Antigravity Adapter
+
+**Split into four briefs,** in the phase `gemini`: `submit-over-http` (the session: a relay for `submit`, the model, running token counts), `foreign-settings` (what a repository
+brings for `agy` is withheld, and what looks like a Google token is removed), `protected-login` (the container, the profile, the image) and `agy-reviewer` (the kind `agy`, its quota,
+its record, the README).
+
+A prototype of 28 December 2026 did two whole tasks with a script as coder and the real `agy` as reviewer, in the containers and under the profile of the spike: the good change was
+approved and the one with a planted fault refused, with about 72,000 and 57,000 tokens in under 30 seconds each. It showed three things that the spike had not:
+
+- `agy` updates itself, and its installer only offers the newest version. The image therefore takes 1.6.4 from its own address with a checksum, and the updates are switched off.
+- The harness does not know this login, so it cannot remove it from its records by value. It removes what has the form of one of Google's tokens.
+- The harness tests the protection itself before each start, in a container without the login, because Docker ignores the option on a host without AppArmor.
+
+Task 4, Claude's token, is not in the phase. It is tried by hand, as a spike.
 
 - **Goal & Scope:** `agy` as reviewer, protected as the spike proved. Out of scope: `agy` as coder.
 - **Governing Directives & References:** Q-6, D-9, INV-4 to INV-7, INV-12.

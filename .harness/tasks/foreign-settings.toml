@@ -1,0 +1,71 @@
+id = "foreign-settings"
+title = "Withhold Antigravity's folders and remove Google's tokens"
+contract = "coding"
+prompt = '''
+# Result
+
+What a repository brings for the agent Antigravity (`agy`) never reaches a worker: hooks, MCP servers, plugins, skills and rules in its folders are withheld from the clone, and a worker cannot write any. And text that has the form of one of
+Google's tokens is removed from everything the harness keeps, though the harness does not know the login.
+
+# Not in this package
+
+The adapter for `agy` itself. That is no defect. `AGENTS.md` and `GEMINI.md` at the top of the repository stay: they are the project's own instructions, as `CLAUDE.md` is.
+
+# What exists
+
+- `src/botbattery/adapters/known.py`: `SettingsPath` and `SETTINGS_PATHS`, what the harness knows of all vendors before it runs any. It imports nothing of botbattery.
+- `src/botbattery/workspace.py`: `_settings_reason` (why a path of the base or of the work counts as settings), `is_settings_path` (used by `gate.py`: a worker may not change such a file), `_is_withheld`, `_check_base` (refuses a base commit with
+  a reason, unless the entry is withheld), `_withheld` and `tree` (which puts what is withheld back into the tree of the work, as the base has it). Today only regular files directly in a folder can be withheld.
+- `src/botbattery/recorder.py`: `redact(text, secrets)`, which all kept text passes. `src/botbattery/acp_worker.py`: `_drain_stderr` redacts in pieces and holds back what could be the start of a secret, by the length of the known ones.
+- `tests/test_harness_known.py` calls `_is_withheld(path)` with one argument; that must still work and mean a regular file.
+
+You may change these four source files and tests. The words `agy`, `antigravity` and `gemini` may not stand in `src/botbattery/*.py`, not in a comment either: vendors are named in `adapters/` only.
+
+# Interfaces
+
+In `known.py`:
+
+- `SettingsPath.files`: the new value `"**"` means everything in the folder, at any depth. The other patterns mean what they do today.
+- Five new entries of `SETTINGS_PATHS` after the present ones, with the reason `Antigravity customizations` and `files="**"`: `.agents`, `.agent`, `_agents`, `_agent`, `.gemini`.
+- `SECRET_SHAPES`, a compiled pattern, and `MAX_SECRET = 4096`, longer than any of those tokens:
+
+      ya29\.[\w.-]{20,}
+      1//0[\w-]{30,}
+      (?:(?<![\w-])|(?<=\\[nrt]))eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}
+
+  joined with `|`, with `re.ASCII`. The third begins only at the start of a word, or after a line break or tab that JSON has escaped: without that, a hostile text such as `eyJeyJeyJ...` takes time that grows with the square of its length, and a line may have 16 MiB.
+
+# Behaviour
+
+1. In a folder that is withheld whole, every regular file and every link is withheld, at any depth, whatever its name. The folder itself and its subfolders are no reason to refuse the base commit. Links in `.agents/skills` are common, so a repository with one must work: the link is
+   neither followed nor in the clone, and the tree of the work has it as the base does, with its mode `120000`.
+2. As today, a base commit is refused if an entry of that name is not a plain folder: `.agents` as a file or a link, or `.Agents` in another letter case, with the text that `_settings_reason` gives today for `.claude`. A submodule in there is refused as everywhere.
+3. A worker's work that adds, changes or deletes anything there is refused by the gate as for `.claude/settings.json`. That a withheld file is missing in the clone is not a deletion. A worker that puts a file of its own at the place of a withheld one, or a file or a link in the place of the folder, has changed it. Deeper folders of that name, such as `docs/.agents/x`, are ordinary files.
+4. For `.mcp.json` and `.claude` nothing changes: a link at a settings file is still refused, `.claude/agents/a.md` is still an ordinary file in the clone.
+5. `redact` also replaces every match of `SECRET_SHAPES`, after the known secrets, with the same text, also if there are no known secrets.
+6. `_drain_stderr` holds back at least `MAX_SECRET` characters, so that a token which arrives in two pieces is still seen whole. The first piece alone may already match: if it were replaced at once, the rest would match nothing and be written. So a match of `SECRET_SHAPES` that touches the end
+   of what has arrived is not replaced yet, but held back as it is, until more has arrived or the stream has ended. A match longer than `MAX_SECRET` is no token and need not be held, so memory stays bounded. At the end of the stream all is redacted and written.
+
+# Tests
+
+One test method for each case.
+
+- `tests/test_harness_known.py`: the new entries for `is_settings_path` and `_is_withheld`: directly in the folder, three deep, another letter case, a similar name (`.agentsx/a`), a deeper folder of that name, the name itself. Tests that list all entries are adapted and check no less.
+- `tests/test_harness_workspace.py`: a base with `.agents/hooks.json`, `.agents/skills/x/SKILL.md`, a link in `.agents/skills` and `.gemini/config.json`: the clone has none of them and not even the folder, `git status` in the clone is clean, the tree of unchanged work equals the base's tree, and after an ordinary change only
+  that file differs; `.agents` as a file, as a link and as `.Agents` are refused; a worker that creates `.agents/hooks.json` with other content, `.agents/new/x`, a file `.agents` and a link `.agents`: each is in `changed_files`.
+- `tests/test_harness_gate.py`: work with `.agents/new/x` is refused with the text that `.claude/settings.json` gets.
+- `tests/test_harness_recorder.py`: each of the three shapes in the middle of a text, in a nested value and as a key if keys are redacted today; a text just too short for each; `x = 1//2 # half` stays; no known secrets; a signed token after a space, a quote, `=`, a real line break and an escaped one; 1 MiB each of `eyJ`, `eyJaaaaaaaaaa.`, `ya29.` and `1//0` repeated, in at most 5 s together.
+- `tests/test_harness_acp_worker.py`: a made-up token on standard error in two writes with a pause between them, with and without known secrets: no part of it is in the log and the text around it is. Once cut within the first 10 characters, once after 40, when the first piece already matches. A token as the very last thing. 1 MiB that matches as a whole ends in time.
+
+Compare to booleans in tests about secrets, so that a failure does not print the value. All tokens are made up.
+
+# Commands
+
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_known tests.test_harness_workspace tests.test_harness_gate tests.test_harness_recorder tests.test_harness_acp_worker`
+
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+
+# Budget and secrets
+
+About 35 tool calls and 30 minutes. Never print the environment: it holds a real token.
+'''

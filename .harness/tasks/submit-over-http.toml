@@ -1,0 +1,84 @@
+id = "submit-over-http"
+title = "Serve submit over HTTP to an agent that needs it"
+contract = "coding"
+prompt = '''
+# Result
+
+An ACP session can work with an agent that departs from Claude's in four ways: it takes an MCP server only over HTTP, its model is set by a request after the session has begun, it reports the tokens of a prompt as running
+sums, and it cannot read the description of a tool. The agent is `agy` (Antigravity), which a later package adds. For Claude nothing changes, not one message.
+
+# Not in this package
+
+The adapter for `agy`, containers, Docker, the README. Nothing uses the new options yet, except the tests. That is no defect.
+
+# What exists
+
+- `src/botbattery/acp_worker.py`: `AcpSession`. One thread reads bounded lines of the agent's standard output into a bounded queue (`_read_stdout`), one drains standard error, and all else happens in the caller's thread in
+  `_step`. That must stay so: `handlers.submit` uses a database connection of that thread. `_mcp` answers the MCP requests that come over ACP as `mcp/message`. `_start_up` sends `initialize`, `session/new` and
+  `session/set_mode`. `_release` reaps the process and gives back threads, pipes and the event loop. `_live` counts tokens of Claude's stream. `_handle` parses a line and drops a bad one with `_bad`.
+- `src/botbattery/worker.py`: `Dialect`, how one agent departs from plain ACP.
+- The SDK (`acp`): `ClientSideConnection.set_config_option(config_id=, session_id=, value=)`, `acp.schema.HttpMcpServer(type="http", name=, url=, headers=[])`. The verdict on a response is taken from the response itself, as `_call` does.
+- `tests/fake_acp_agent.py`, an agent for tests, and `tests/test_harness_acp_worker.py`. `test_a_thread_that_does_not_start` finds a thread by the name of its function, so `_read_stdout` keeps its name even if it now reads another pipe too.
+
+New is `src/botbattery/relay.py`. You may change `acp_worker.py`, `worker.py`, the fake agent and tests. The words `agy`, `antigravity` and `gemini` may not stand in `src/botbattery/*.py`, not in a comment either: vendors are named in `adapters/` only.
+
+# Interfaces
+
+New fields of `Dialect`, after the present ones:
+
+    # From the `update` of a `session/update`: the four counts of this prompt so far, in the order of `Usage`.
+    turn_counts: Callable[[dict[str, Any]], tuple[Any, Any, Any, Any] | None] = lambda update: None
+    sets_model: bool = False  # the model is set with `session/set_config_option`
+    format_in_prompt: bool = False  # the first prompt ends with the submit tool's schema
+
+`AcpSession(..., relay: Sequence[str] | None = None)`, last keyword: a command that serves HTTP on a local port of the agent's.
+
+`relay.py` is a program that needs only the standard library and imports nothing of botbattery, because a later package gives its text to a Python in a container: `python3 -I -c "<text>"`. So it ends with `if __name__ == "__main__": main()`.
+Its protocol on standard output and input:
+
+    {"port": 38051}          the first line it writes
+    {"jsonrpc": ...}         then one line for each HTTP request, its body
+    {"jsonrpc": ...}         and it reads one line for each, the answer, or null for none
+
+# Behaviour
+
+1. The relay listens on `127.0.0.1`, on a port that the system chooses, and writes it. A POST to any path with a JSON body becomes one line, written anew with `json.dumps`, so that a line break in the body cannot make two lines. It
+   waits for the answer and returns it with status 200 and `Content-Type: application/json`, or 202 without a body for `null`. Requests come in several threads: a lock spans the writing of the line and the reading of its answer.
+2. The relay refuses by itself: a GET with 405, a body without a usable `Content-Length` (ASCII digits) or over 4 MiB with 413, a body that is not JSON or is nested too deeply with 400. It gives up on a client that sends nothing for 30 s. It writes nothing to standard error for a request.
+3. With `relay`, `_start_up` starts that command after the agent has answered `initialize`, because the command needs the agent's container, which is certain to run only then. It has the environment `env` of the session, a process group of its own and no standard error. A thread reads its lines
+   with the same bounds as the agent's into the same queue, marked as the relay's. The start-up then waits, in the loop that also serves the agent, for the port, within the limit of the whole start-up (`the relay for the submit tool did not start in time`) and
+   asks for a cancel as `_call` does. A first line without a usable port (an integer from 1 to 65535, not a boolean) is WorkerError `the relay for the submit tool gave no port`.
+4. `session/new` then names one server, `HttpMcpServer` with the name `SUBMIT_SERVER` and the URL `http://127.0.0.1:<port>/mcp`, in place of the `AcpMcpServer`.
+5. Each later line of the relay is an MCP request. It is parsed as a line of the agent's: not UTF-8, too deep, not an object and so on are dropped by `_bad` and count there, but the relay must still get the line `null`, because it waits for one answer to each line.
+   A message with an `id` that is an integer or a string (not a boolean) gets what `_mcp` gives today for the same method, as a JSON-RPC response with that `id`. Any other message gets `null`. Let `_mcp` and this share the code.
+   Requests and answers are recorded with the kinds `mcp.received` and `mcp.sent`.
+6. Answers to the relay are written without blocking, as `_flush` does for the agent, and count toward `MAX_PENDING`.
+7. If the relay ends while the session is in use, the session ends as if the agent had died (`StopReason.DIED`): without it nothing could be submitted. In the start-up that is WorkerError.
+8. `close` ends the relay for certain with its process group, reaps it and closes its pipes and its thread, also after a failed start-up, and after an exception in `close` the next call finishes it. Nothing is left: no process, thread or open file.
+9. With `sets_model`, `_start_up` ends with `set_config_option(config_id="model", value=spec.model)`, after the mode. A refusal is WorkerError `the worker refused the model '<model>'`; no answer in time is an error as for the other requests.
+10. With `turn_counts`, each `session/update` of our session during a prompt is asked for its counts. Four usable counts (`_is_count`) are the sums of the whole prompt so far, not an addition. If their total is higher than what is known, they are the live usage: `handlers.usage` gets them and the token limit of `prompt` sees them. Lower or unusable ones, those of
+    another session and those outside a prompt are ignored. The next prompt starts at zero. A final result that is lower than the live counts gives those and `complete=False`, as today.
+11. With `format_in_prompt`, the first prompt of the session, and only that, ends with this text, where the schema is `inputSchema` of `submit_schema(role, message)` as `json.dumps` writes it:
+
+        \n\nThe tool submit is on the MCP server botbattery. Its arguments follow this JSON schema:\n<schema>
+
+# Tests
+
+One test method for each case. In `tests/test_harness_relay.py`, new, the relay as a process started with `-I -c` and its text, with real HTTP: the port; an answer; `null`; a body with line breaks and one with `\u2028`; ten requests at once, each with its own answer; each refusal of point 2, after which the next good request still works, and nothing on
+standard error.
+
+In `tests/test_harness_acp_worker.py`, with the fake agent, which gets a step that submits over HTTP if the server in `session/new` has a `url`, and the real relay: an accepted and a refused submission; the submission arrives in the thread that called `prompt`; the
+exact server in `session/new`; an MCP notification; an unknown method; a relay that writes a line that is not JSON, one too deep and one too long in place of a request, and gets `null` for each; a first line without a port, with port 0, with `true`; a relay that never writes, with a short start limit; a command that does not exist; a relay that ends in the start-up, and one that ends in a prompt;
+a cancel while the relay starts; one that ignores SIGTERM is gone after `close`; threads and open files as before after each of these ends (see `HalfBuiltTests`); the model is set after the mode and refused with its name; counts that rise, fall, are negative, are booleans, belong to another session, and start again in a second prompt; a token limit that is reached by
+such counts; the schema in the first prompt and not in the second, for a coder with message fields and for a reviewer. And one that all four are off by default: what the agent is sent is the same as before.
+
+# Commands
+
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_relay tests.test_harness_acp_worker`
+
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+
+# Budget and secrets
+
+About 40 tool calls and 35 minutes. Never print the environment: it holds a real token. Tests about secrets use made-up values.
+'''

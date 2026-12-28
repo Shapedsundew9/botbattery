@@ -1,0 +1,109 @@
+id = "agy-reviewer"
+title = "Let Gemini review, through Antigravity"
+contract = "coding"
+prompt = '''
+# Result
+
+A project can have its reviews done by a Gemini model:
+
+    [workers.gemini]
+    kind = "agy"
+    model = "gemini-4-hydrogen-medium"
+    five_hour = 20
+    week = 10
+
+    [roles]
+    coder = "sonnet"
+    reviewer = "gemini"
+
+Quota, permissions, `submit`, live token counts, the record and `import --runs` work as with Claude. If the login is missing or not protected on this host, nothing starts, and no coder has cost anything.
+
+# Not in this package
+
+- `agy` as coder. It is refused.
+- Prices for these models: `explain` counts such requests as those without a price, as it does today for any unknown model.
+- A stop reason of its own when the quota ends in the middle of a review. The vendor does not document the error; the run ends with an error as for any other.
+
+Their absence is no defect.
+
+# What exists, all from earlier packages
+
+- `worker.py`: `Kind`; `Dialect` with `tool_name`, `turn_counts`, `sets_model`, `format_in_prompt`.
+- `containers.py`: `Login(volume, profile, inner, prepare, settings)`, `ContainerWorker(image, command, dialect=, login=, variables=, over_http=, volume=, docker=, mountinfo=, log_folder=, timings=)`, its `check()` (WorkerError unless the login is there and protected) and `with_login(*command, vendor=True)` (the output of a
+  program of the vendor that runs with the login, at most 60 s; DockerError).
+- `adapters/claude.py`: how a worker, its `decide` and its builder look. `adapters/claude_quota.py`: `take_reading` with the texts for a limit that was reached. `quota.py`: `Reading`.
+- `adapters/claude_logs.py`: `read_run`, which reads a run's transcript. `ledger.py`: `Pending`, `Result`, `finish`, `get`, `count`, `in_range`, `length`, `list_of`, `parse_time`, `read_bounded`. `recorder.py`: `read_transcript`.
+- `cli.py`: `_build_workers`, which builds each kind only once, for the first task that needs it. `adapters/registry.py`: `KINDS`.
+- `docker/apparmor/botbattery-agy` and `docker/worker.Dockerfile` with `agy` 1.6.4.
+
+New are `src/botbattery/adapters/agy.py` and `adapters/agy_logs.py`. You may change `worker.py`, `cli.py`, `adapters/registry.py`, tests, `README.md`.
+
+# Interfaces
+
+- `Kind.only_reviews: bool = False`, last field.
+- `KINDS["agy"] = Kind(agy.agy_worker, None, agy.decide, read_run=agy_logs.read_run, only_reviews=True)`
+- `agy.AgyWorker(image, *, volume="botbattery", docker="docker", mountinfo=Path("/proc/self/mountinfo"), log_folder=None, timings=Timings())`, a `ContainerWorker`, with `read_quota(session_min, week_min) -> Reading`. `agy_worker(config, project, data) -> Worker` looks `AgyWorker` up in the module when it is called.
+- The login: volume `botbattery-agy-login`, profiles `botbattery-agy` and `botbattery-agy-tool`. The variable `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+- The agent's command: `agy acp --disable-telemetry --gemini-dir /login/.gemini`
+- Its settings, `/login/.gemini/antigravity-cli/settings.json`, exactly:
+
+      {"permissions": {"deny": ["read_file(*)", "write_file(/login)", "read_url(*)", "execute_url(*)"], "ask": ["command(*)", "write_file(*)", "mcp(*)"]}}
+
+What the real `agy` sends, by which the adapter works:
+
+    a permission request's toolCall:  {"toolCallId": "call_1", "name": "run_command", "rawInput": {"CommandLine": "ls", "WaitMsBeforeAsync": 5000, "toolSummary": "..."}, ...}
+    for an MCP tool:                  {"toolCallId": "call_2", "name": "call_mcp_tool", "rawInput": {"ServerName": "botbattery", "ToolName": "submit", "Arguments": {...}}, ...}
+    after each request to the model:  {"sessionUpdate": "usage_update", "used": 13414, "size": 1048576, "_meta": {"antigravity": {"turnUsage": {"inputTokens": 13288, "outputTokens": 126,
+                                       "cachedReadTokens": 0, "cachedWriteTokens": 0, "thoughtTokens": 38, "totalTokens": 13414}}}}     (once without `_meta`, before the first prompt)
+    the end of a tool call:           {"sessionUpdate": "tool_call_update", "toolCallId": "call_1", "name": "run_command", "status": "completed", "rawInput": {...},
+                                       "content": [{"type": "content", "content": {"type": "text", "text": "..."}}]}     (`failed` for a refused one; before it come updates `pending` and `in_progress`)
+
+`turnUsage` holds the sums since the prompt began. `thoughtTokens` is a part of `outputTokens` and is not added.
+
+`agy usage --json` prints `{"command": {"data": {"groups": [{"buckets": [{"id": "gemini-weekly", "remaining_fraction": 0.99, "reset_time": "2027-01-04T22:02:56Z"}, {"id": "gemini-5h", ...}]}, <a group of other vendors' models>]}}, ...}`
+
+# Behaviour
+
+1. `_build_workers` checks after the kinds and scripts, for every project it is given, that the coder's kind may do more than review: ConfigError `roles.coder: a worker of the kind 'agy' can only review`. For every project, because a task may name its worker and each kind is built only once.
+2. `_build_workers` takes the quota reader from the worker, if it has `read_quota`, else from the kind: this one needs the image and the login. `Reading` and the engine do not change.
+3. `agy_worker` raises ConfigError `workers.<name>: the kind 'agy' needs a model whose name begins with 'gemini-'` for any declared worker of this kind with another model. The vendor offers Claude models too, with a quota of their own, which nobody has tried. Then it calls `check()`, so that a missing protection or
+   login shows before a coder starts. It adds no secret: the harness does not read this login, and `redact` removes what looks like one.
+4. The code that runs with the login before each start (`Login.prepare`) ends with the message `agy is not logged in: see "Gemini as reviewer" in the README` if `/login/.gemini/antigravity-cli/antigravity-oauth-token` is no regular file. It names its files with whole literal paths that begin with `/login/`, and does not use `HOME` or `~`. It looks only whether the login is there and never opens it. Then it
+   writes the settings from standard input beside it, first into another file which it then renames, so that nobody reads half of them.
+5. `tool_name` of the dialect gives `<server>/<tool>` for `call_mcp_tool`, both from `rawInput` and both strings, else None; for all other tools their name. `decide` allows `botbattery/submit`, and `run_command` in the container with a `CommandLine` that is a string. Nothing else: a reviewer writes nothing, and it reads files with
+   commands, because the built-in file tool runs inside the agent, where AppArmor cannot keep it from the login.
+6. `turn_counts` gives input, output, cache read and cache write of `turnUsage` as they are, or None if there are none. Odd values are judged by the session. For no input does it raise.
+7. `read_quota` runs `timeout --signal=KILL 50 agy usage --json` with `with_login(..., vendor=True)`. Of the buckets `gemini-5h` and `gemini-weekly` it takes 100 times `remaining_fraction`, rounded to four places. The vendor's format leaves out numbers that are zero, so a missing one is 0. The status is `pause` with the texts of `take_reading` if one is at or below its
+   threshold, else `ok`. A failure of Docker, output that is not such JSON, a missing bucket, a fraction that is no number, a boolean or outside 0 to 1 is `unknown` with a reason, and the task waits as today. A `reset_time` that is no string is None.
+8. `agy_logs.read_run` has the signature and the errors of `claude_logs.read_run`. Each `usage_update` whose sums differ from the last ones is one request with the differences; a new prompt (`acp.sent`, `session/prompt`) starts at zero. A difference below zero makes the request unusable. The model is the `value` of the `session/set_config_option` that was sent for `model`. Each tool call
+   that ended is a result once, with the length of the text in its `content` blocks. For the files that it names, `CommandLine` counts as `command` and `Path` as `path` of the ledger. The sum of all requests equals the run's row in the usage table.
+
+# Tests
+
+One test method for each case; a test of an error has everything else valid and checks the text.
+
+- `tests/test_harness_agy.py`, new. `decide` and `tool_name`: each tool named here, `submit` of another server, another tool of ours, `CommandLine` missing or a number, `rawInput` a list, names that are lists, not in a container. `turn_counts`: the example, without `_meta`, a text in place of each level. The quota: the example, both thresholds exactly reached and just not, both
+  reached, a missing fraction, each kind of nonsense in point 7, Docker that fails. The code of point 4 run by a test in a folder of its own: no login, a link in its place, settings that exist already, and that the login file is unchanged. The builder: another model, also at a worker without a role; no protection; no login. The whole session with a fake Docker client that speaks as `agy` does,
+  through the real relay: accepted, refused and then accepted, a hostile message of each kind that `test_harness_claude.py` tries, a wrong model, usage live and at the end, nothing left afterwards.
+- `tests/test_harness_agy_logs.py`, new: the figures for a transcript with two prompts, a repeated update, a fall, an update without `_meta`, a refused tool, a tool that ends twice, lines that are not JSON, a link in place of the file.
+- `tests/test_harness_cli.py`: `only_reviews` for the project's coder and for the second task of a phase; the quota reader of the worker is used, and that of the kind if the worker has none.
+- `tests/test_harness_known.py`: `test_the_known_kinds`, and `VENDOR_WORDS`, which tells what may not stand outside `adapters/`, also gets `antigravity`, `gemini` and `agy` as a whole word.
+
+`README.md`: a section "Gemini as reviewer" after "A script as a worker", with these steps: load the profile on the host, not in the dev container, and keep it over a restart; build the image again; log in once with
+
+    docker run --rm --interactive --tty --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges --security-opt apparmor=botbattery-agy \
+      --mount type=volume,src=botbattery-agy-login,dst=/login --env HOME=/login --env AGY_CLI_DISABLE_AUTO_UPDATE=true \
+      botbattery-worker agy acp --login --gemini-dir /login/.gemini
+
+and name the worker in the project file. It says what is protected and how (two parts, both needed, see `docs/research/spike-6-login.md`), that the login is the user's own account and only the official program uses it, that the shell of the reviewer has no network at all, so tests that need a local server fail there, that `agy` keeps its conversations in that volume, how to remove the login (`docker volume rm botbattery-agy-login`), and that no
+newer version of `agy` may be put into the image without the spike. The table of the settings gets the kind. The structure of the project gets `docker/apparmor/`.
+
+# Commands
+
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_agy tests.test_harness_agy_logs tests.test_harness_known`, and single classes of `tests.test_harness_cli`, which is slow as a whole.
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+
+# Budget and secrets
+
+About 45 tool calls and 40 minutes. Never print the environment: it holds a real token. Tests about secrets use made-up values.
+'''

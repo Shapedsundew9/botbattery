@@ -1,0 +1,102 @@
+id = "protected-login"
+title = "Run an agent whose login nothing it starts can reach"
+contract = "coding"
+prompt = '''
+# Result
+
+A container worker can have a login in a Docker volume that no program the agent starts can read, and it does not start unless that protection was seen to work on this host just now. The worker image holds `agy` (Antigravity), and the
+repository has the AppArmor profile that the user loads. Spike 6 proved the design: `docs/research/spike-6-login.md`.
+
+# Not in this package
+
+The adapter for `agy`, its settings, its quota, the README. No kind of worker uses the login yet. You have no Docker here: the image and the profile are tried by hand later. All that is no defect.
+
+# What exists
+
+- `src/botbattery/containers.py`: `run_docker(docker, *args)` runs one short Docker command, at most 60 s, without standard input, and gives its output or raises DockerError with the start of its standard error. `worker_command` returns the `docker run` command of a worker. `ContainerWorker` runs an ACP
+  agent; `_start` looks the image up and then puts its ID into the command, writes the `ConfigFolder`, and removes the container if the session cannot be opened.
+- `src/botbattery/relay.py` and `AcpSession(..., relay=command)`, from an earlier package: a program whose text is given to a Python in the agent's container and which passes `submit` on from HTTP.
+- `src/botbattery/adapters/claude.py` and `adapters/script.py` call `ContainerWorker` and `worker_command`. Their Docker commands must not change by one argument.
+- `spikes/apparmor/botbattery-spike6`, the profile of the spike. `docker/worker.Dockerfile`.
+- `tests/test_harness_containers.py` with a fake Docker client.
+
+You may change `containers.py`, `docker/`, and tests. No vendor may be named in `src/botbattery/*.py`: such names stand in `adapters/` only. That goes for the words `agy`, `antigravity` and `gemini` in comments too; `adapters/` is not changed in this package.
+
+# Interfaces
+
+In `containers.py`:
+
+    LOGIN_DIR = "/login"
+
+    @dataclass(frozen=True)
+    class Login:
+        volume: str    # the Docker volume that holds the login
+        profile: str   # the AppArmor profile that the container starts in
+        inner: str     # the one stacked on it for all that the agent starts
+        prepare: str   # Python code that runs with the login before each start
+        settings: str  # what that code gets on standard input
+
+- `run_docker(docker, *args, stdin: str = "")`.
+- `worker_command(..., login: Login | None = None)`: with one it adds `--security-opt apparmor=<profile>` and `--mount type=volume,src=<volume>,dst=/login`, in the place directly before `--workdir`.
+- `check_protection(docker: str, image: str, login: Login) -> None`, raises DockerError.
+- `ContainerWorker(..., login: Login | None = None, variables: Mapping[str, str] = {}, over_http: bool = False)`, keywords. `variables` are set in the agent's container, before that of the `ConfigFolder`. `over_http`: the session gets the relay.
+- `ContainerWorker.check() -> None`, raises WorkerError. Without a login it does nothing and calls no Docker.
+- `ContainerWorker.with_login(*command: str, stdin: str = "", vendor: bool = False) -> str`, raises DockerError.
+
+The relay's command: `<docker> exec --interactive botbattery-worker-<run id> python3 -I -c <the text of relay.py>`.
+
+# Behaviour
+
+1. `check_protection` runs one container with `docker run`, in which an empty folder stands in the place of the login. The real one is not there. Its options: `--rm --init --network none --user 1000:1000 --label botbattery.run=1 --cap-drop ALL --security-opt no-new-privileges
+   --security-opt apparmor=<profile> --read-only --pull never --tmpfs /login:rw,nosuid,nodev,size=1m,mode=0700,uid=1000,gid=1000`, then the image and `timeout --signal=KILL 20 python3 -I -c <program>`. `timeout` keeps the outer profile, so the Python that it
+   starts is in the state of all that an agent starts.
+2. That program prints one line of four words: the profile it is in (`/proc/self/attr/current`, up to the first space), and `True` or `False` for whether each of these was refused with PermissionError:
+   - reading: both listing `/login` and reading `/proc/<parent>/environ`, where the parent (`os.getppid()`) is `timeout`, which stands for the agent. Who may look into the agent reaches the login through `/proc/<agent>/root`;
+   - writing: creating a file in `/login`;
+   - network: opening a TCP connection to `127.0.0.1` port 9.
+   Another error than PermissionError is `False`: a refused connection means that there is a network.
+3. Only `<profile>//&<inner> True True True` is good. Everything else is DockerError `the login is not protected on this host: the AppArmor profile <profile> does not hold`. Docker ignores the option on a host without AppArmor, and a
+   profile may be loaded in an older form: hence what counts is what the program saw. If the profile is not loaded, `docker run` itself fails; its message is passed on as that of any Docker command.
+4. `with_login` runs one program with the real volume. No model has a say in what it runs. Both forms have `--rm --init --interactive --user 1000:1000 --label botbattery.run=1 --cap-drop ALL --security-opt no-new-privileges --read-only --pull never --memory 2g --pids-limit 512 --log-driver none
+   --tmpfs /tmp:rw,nosuid,nodev,size=256m --mount type=volume,src=<volume>,dst=/login --env HOME=/login` and one `--env <name>=<value>` for each of the worker's `variables`. Then:
+   - `vendor=False`, for our own code: also `--network none`, and no `apparmor` option, because a Python in the profile could not reach the login.
+   - `vendor=True`, for a program of the vendor: also `--security-opt apparmor=<profile>`, and no `--network` option, so it has Docker's network.
+   No case has both the login and a network but not the profile.
+5. `check` runs `check_protection`, and only then `with_login("python3", "-I", "-c", login.prepare, stdin=login.settings)`. A DockerError becomes WorkerError `the worker cannot be started: <error>`.
+6. `_start` calls `check` first, each time: the profile may have been removed since the last run. Nothing is written into the clone before.
+7. Names: `volume` and both profiles must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,99}`, else WorkerError when the `Login` is made: a comma would add an option to the mount.
+8. `docker/apparmor/botbattery-agy`: the profile of the spike with other names. `botbattery-spike6-agent` becomes `botbattery-agy`, `botbattery-spike6-tool` becomes `botbattery-agy-tool`, and the line for `/usr/local/bin/spike-agent` goes. No other rule changes, not in order
+   either. The comment at the top says what it is for, how to load it (`sudo apparmor_parser --replace docker/apparmor/botbattery-agy` on the host), that this is lost at a restart of the host, and how to have it loaded at each start (copy it to `/etc/apparmor.d/`).
+9. `docker/worker.Dockerfile`: a stage of its own, from the same Python image, fetches
+
+       https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-x64/cli_linux_x64.tar.gz
+
+   with `ADD --checksum=sha256:67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0`, unpacks its one file `antigravity` and installs it as `/usr/local/bin/agy` with mode 0755. The last stage copies it, makes `/login` for the user `worker` with mode 0700 (a new volume takes over
+   owner and mode), and runs `agy --version` once with `HOME=/tmp` and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, so that a broken file fails the build. A comment says that a new version needs spike 6 again. The user and the working folder at the end stay as they are.
+
+# Tests
+
+One test method for each case, in `tests/test_harness_containers.py`, whole commands compared as lists:
+
+- the command of `check_protection`; the good line; each of the three `False`; only the outer profile; `unconfined False False False`; an empty output; two lines; Docker that fails, with its message; Docker that hangs (with a short limit);
+- the program of point 2 run directly by the test, without AppArmor and with a folder of the test in place of `/login`: it says `False` three times and never fails; with a listing that is refused and a readable parent, reading is still `False`;
+- both forms of `with_login`, with standard input; a program that fails, with its message;
+- `check` in the right order; no second container if the first is not good; without a login no Docker command;
+- `worker_command` with a login; without one it is as before, for the worker of Claude and for a script;
+- `_start`: the order of all Docker commands; the check is made at each start; nothing in the clone when it fails; `variables`; with `over_http` a submission passes through a fake Docker client that runs the relay's Python itself, and the session's close leaves no process;
+- bad names in `Login`.
+
+A test for the profile in `docker/apparmor/`: without comments and empty lines it equals that of the spike after the changes of point 8.
+
+At the end of the file is a class with real Docker, skipped without `BOTBATTERY_DOCKER_TESTS=1`. Add to it a test, skipped also if `docker run` says that the profile is not loaded: `check_protection` passes with the profile and fails with Docker's own (`docker-default` as profile).
+
+# Commands
+
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_containers tests.test_harness_claude tests.test_harness_script`
+
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+
+# Budget and secrets
+
+About 40 tool calls and 35 minutes. Never print the environment: it holds a real token. Tests about secrets use made-up values.
+'''
