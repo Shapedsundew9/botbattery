@@ -1,0 +1,65 @@
+id = "script-records"
+title = "Show the runs of a script in the records"
+contract = "coding"
+prompt = '''
+# Result
+
+The report of a phase, `status`, `compare` and `explain` show what a script did, and say that it has no model, tokens or cost, in place of `unknown` or 0. `import --runs` no longer complains about such runs.
+
+# Not in this package
+
+- Any change to how a script runs, or to the database.
+- The time or memory that a script used.
+
+Their absence is no defect.
+
+# What exists
+
+- `store.py`: `Run.script` is the path of the script of a run, None for a worker with a model. Such a run has the kind `python`, `model` None and no row in `usage`: `usage_totals` gives zeros and the cost 0.0 for it.
+  `Task.worker` is the worker that the task names, or None for the one of `roles.coder`.
+- An old run can have `model` None and no script: its model is not known, and it stays `unknown`. Only `Run.script` says that there is none.
+  Below, "a script's run" is one whose `Run.script` is not None, and "another run" is any other, also an old one whose model is not known. Never decide by `model`.
+- `report.py`: `_run` (one run), `_sums` (over runs, for a package and for the phase), `_not_started`, `_markdown`, `_package_lines`, `_tokens`, `_cost`. A cost of None means unknown, beside `known_cost`.
+- `compare.py`: `_figures`, `_inputs`, `render`, `_cell`, `_money`. None is shown as `unknown`.
+- `explain.py`: `explain`, `empty`, `render`; `cli._explain` prints `nothing to explain` if there are no requests. It works from the ledger, which `import` fills, and scripts are not in it.
+- `cli.py`: `_status`, `_import_runs`.
+
+Change these four files, their tests and `README.md`.
+
+# Interfaces and behaviour
+
+1. `report.json`. A run gets the key `script`, a path or None, after `model`. For a run of a script the four counts, `total_tokens`, `complete`, `cost` and `known_cost` are None; `known_cost` is a number for every
+   other run, so None there means that there is no cost and not that it is unknown.
+   A package and the phase sum over their other runs. If they have runs and all are a script's, `tokens` (the whole object), `complete`, `cost` and `known_cost` are None. Without any run they are as today: zeros.
+   A package gets the key `worker`: `Task.worker`, None if not started.
+2. `report.md`. Where there are no tokens or no cost, it says `none`. The column `Model` of a script's run says `script <path>`; its four counts and its total are `none`. A package whose task names a worker has the line `- Worker: <name>` after `- Outcome`.
+   All of this text is escaped as the rest is.
+3. `status`: the tokens of a task are `none` if it has runs and all are a script's. Else its other runs are summed as today.
+4. `compare`. `coder` lists `script <path>` for a script's runs, beside the models of the other runs. `tokens`, `coder_tokens`, `cost`, `known_cost`, `coder_cost` and `requests` count the other runs. Each is None if there are runs to look at and all are a script's: `coder_tokens` and `coder_cost`
+   look at the coder's runs, the others at all. The text then says `none` and not `unknown`: for the coder's two if `coder_tokens` is None, for the other four if `tokens` is None, as tokens are never unknown.
+   A script's run is never in the ledger, so it does not make `requests` unknown, and the hint to import appears only if another run is not imported.
+   The inputs get `task's worker` after `limits`: the name, or `(that of the role)`.
+5. `explain`. The document gets the key `scripts`, last: a list of `{"package", "script", "runs", "not_accepted"}`, one for each task and script, sorted by both. It counts the runs that have ended, in all of the store, with or without an import; `--since` compares with the start of the run. Compare times and not texts: one kind of time ends in `Z` and the other in `+00:00`. Named packages choose from it, and a package is known if it is in the ledger or in this list without `--since`. In `render`, a section `Scripts` stands last, with the columns `package`, `script`, `runs`, `not accepted` and the line `a script has no model, tokens or cost`; it is
+   left out if the list is empty. If there are no requests but scripts, only this section is printed, and not `nothing to explain`. Without scripts the text is as today.
+6. `import --runs` passes over a run with a script without a word. It is not among the imported runs.
+
+# Tests
+
+One test method for each case.
+
+- `test_harness_report.py`: a package done by a script alone, one by a script with a reviewer that has a model, and a phase of a script's package and an agent's, each in both files; an old run with neither model nor script still says `unknown`, and its tokens and cost are in the sums; a package that has not started has zeros; a script whose path has Markdown in it.
+- `test_harness_compare.py`: a script against an agent; an old run without a recorded model, whose tokens still count; a script with a reviewer that was imported, and one that was not; two scripts without any reviewer: no hint; the task's worker as a difference and with equal values.
+- `test_harness_explain.py`: only scripts; scripts and requests; no scripts, text and document otherwise as before; a script's package by name; `--since` before, after and in the same second as the start of a run, with `Z`; a run that was not accepted, one that is still open; an unknown package.
+- `test_harness_cli.py`: `status` with a script alone, with a reviewer, and with an old run without a recorded model; `import --runs` with one run of a script and one of an agent: no line about the first, `imported 1 runs`; `explain` when only scripts have run.
+
+`README.md`: one sentence in each of the sections on the report, `explain`, `compare` and `import`.
+
+# Commands
+
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_report tests.test_harness_compare tests.test_harness_explain`, and single classes of `tests.test_harness_cli`,
+which is slow as a whole. The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+
+# Budget and secrets
+
+About 35 tool calls and 30 minutes. Never print the environment: it holds a real token.
+'''

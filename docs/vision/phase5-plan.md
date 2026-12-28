@@ -135,6 +135,8 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 
 ### WP-5.4a: Messages and the Mechanical Review
 
+**Done, 28 December 2026,** by the phase `messages`: both packages accepted at the first try, $2.04. No real model has filled in a declared message yet; the gate has to show it.
+
 **Split into two briefs:** `message-format` (fields, types and patterns in the contract) and `contract-choices` (work without changed files, no AI review), in the phase `messages`.
 
 - **Goal & Scope:** the project declares the format of a message, and the harness enforces it every time. Out of scope: passing messages between roles that a project defines (phase 6).
@@ -150,6 +152,12 @@ WP-5.2 to 5.4 do not depend on the result of the spike. botbattery builds WP-5.2
 - **Verification & Proof Criteria:** a message that breaks the format is refused with the AI review on and off; a pattern that would run for ever is stopped; old contracts behave as before.
 
 ### WP-5.4b: Python Worker
+
+**Split into three briefs,** in the phase `scripts`: `task-worker` (a task names its worker), `script-worker` (the kind `python`) and `script-records` (report, `compare`, `explain`, import).
+
+The first one is new. The gate (§4.2) has one phase with a task by Claude and one by a script, but `[roles]` names one coder for the whole project. So a task file may
+name a worker of the project in the key `worker`, which then takes the place of the coder's. Two choices keep a script simple: it prints the same submission that an
+agent hands to `submit`, and it is not started again to repair, because it would do the same again.
 
 - **Goal & Scope:** a script fills a role through the same contract, gate and record. Out of scope: roles other than the coder's.
 - **Governing Directives & References:** DR-5, D-14, INV-4, INV-5.

@@ -1,0 +1,119 @@
+id = "script-worker"
+title = "Run a Python script as a worker"
+contract = "coding"
+prompt = '''
+# Result
+
+A project can declare a worker that is a Python script of its repository:
+
+    [workers.measure]
+    kind = "python"
+    script = "tools/measure.py"
+
+A task that names it (`worker = "measure"`), or a project whose `roles.coder` is it, is then done by the script, through the same contract, gate, checks, review and record as by an agent. The script gets the task as
+JSON on standard input and prints its submission as JSON on standard output. It runs in a container without a network and without any credential.
+
+# Not in this package
+
+- Scripts as reviewers. They are refused.
+- Repairs by a script: it is started once in a run. The same script on the same input would do the same again.
+- How the report, `status`, `compare`, `explain` and `import --runs` show such a run: the next package. Until then they show its model as unknown and its tokens as 0.
+
+Their absence is no defect.
+
+# What exists
+
+- `worker.py`: `WorkerSpec`, `Worker`, `WorkerSession`, `TurnResult`, `StopReason`, `Kind` (what `adapters/registry.py` lists in `KINDS`), `refuse_all`.
+- `containers.py`: `worker_command` returns the `docker run` command with the clone at `/work`; it does not name a network, so the container has one. `ContainerWorker._start` shows how the image is looked up and then used
+  by its ID, and how a failure to start removes the container. Its session is an ACP session, which does not fit here. `client_env`, `run_docker`, `stop`, `clean_output`.
+- `checks.py`: `ContainerCheckRunner.run` runs a program in a container to its end: input from a file, bounded output (`_Output`), a deadline (`_pump`), and a line that the container writes first, which tells a failure
+  of Docker from one of the program. Follow these ideas. It mixes standard error into standard output, and you must not.
+- `project.py`: `WorkerSettings`; `Project.for_task` puts the worker of a task in `roles.coder`. `contract.py`: `read_committed`, `parse_toml`, `Pattern`.
+- `engine.py`: `_Run` is built by position in `_one_review`, so a new field goes last, or a reviewer gets the wrong values. `_attempt`, `_read_quota`, `_prepare`, `_work`, `_first_prompt`, `_prompt`, `_turn`, `_repair`, `_repair_after_review`. The handler `submit` judges a submission, stores the receipt and returns
+  `{"accepted": true}` or `{"accepted": false, "violations": [...]}`. It must be called while no process can change the clone.
+
+New is `src/botbattery/adapters/script.py`. You may change `worker.py`, `containers.py`, `project.py`, `contract.py`, `store.py`, `engine.py`, `cli.py`, `adapters/registry.py`, the tests and `README.md`.
+
+# Interfaces
+
+- `WorkerSettings`: `model: Line | None = None`, `script: Pattern | None = None`. Exactly one is given, else the error `give either model or script`. With `script`, a given `five_hour` or `week` is the error
+  `<key>: a script has no quota`. In `Project`: `roles.reviewer: a script cannot review`.
+- `Kind.read_quota: Callable[[float, float], Reading] | None`, still the second field. None: no quota. The same in `engine.Built`. `Kind.runs_scripts: bool = False`, last field.
+- `WorkerSpec.script: str | None = None`, last field. For a script, `model` is `""`.
+- `StopReason.FAILED = "failed"`: the worker itself failed, and `TurnResult.text` says how. `TurnResult.usage: Usage | None`: None if the worker uses no tokens.
+- `worker_command(..., network: str | None = None)`: with a value it adds `--network`, `<value>` directly before `--mount`. Without it the command is as today.
+- `Store.start_run(..., script: str | None = None)`, `Run.script: str | None`, last field, and a new step to version 10: `ALTER TABLE runs ADD COLUMN script TEXT`. A run of a script has the model NULL. `Run.script` tells the
+  next package that this is because there is none, and not because it is not known.
+- `ScriptWorker(image, *, volume="botbattery", docker="docker", mountinfo=Path("/proc/self/mountinfo"), log_folder=None)` and `script_worker(config, project, data) -> Worker` in `adapters/script.py`.
+- `KINDS["python"] = Kind(script.script_worker, None, runs_scripts=True)`
+
+The input, which is the text that the engine gives to `prompt`, one JSON object:
+
+    {"version": 1, "task": "<id>", "title": "...", "prompt": "...", "contract": "<name>", "contract_version": 1}
+
+The output is what an agent gives to `submit`, one JSON object with white space around it at most:
+
+    {"outcome": "done", "summary": "...", "files_changed": ["data/x.csv"], "contract_version": 1, "message": {...}}
+
+The command in the container, after the image, the `timeout` and its seconds:
+
+    sh -c 'echo botbattery-script-started >&2; exec python3 "$1"' sh /work/tools/measure.py
+
+# Behaviour
+
+1. Settings. After the check that all declared kinds are known, `_build_workers` raises ConfigError for a declared worker that does not fit its kind: `workers.<name>: the kind '<kind>' needs a script, not a model`, or
+   `... needs a model, not a script`. `rerun` of a task whose coder is a script raises EngineError `<task id> is done by a script, which has no model to change`, before anything is created.
+2. Quota. A kind without `read_quota` is left out when the quota is read. If none is left, the run may start.
+3. `_prepare` reads the script from the base commit, as the contract: ContractError `the base commit has no script file <path>` if it is missing, a link or a folder, which rejects the task. A script may have up to 1 MiB: give
+   `read_committed` a keyword for the limit, with today's as the default. The clone holds the same file, and that one is run, so that it can import its neighbours. Nothing has run in the clone before.
+4. `ScriptWorker.start` looks up the image, and raises WorkerError if that fails or `spec.script` is None. It returns a session with the attribute `image`. The container starts in `prompt`.
+5. `prompt` gives the text on standard input from a temporary file that is deleted afterwards, so that a script which never reads it blocks nobody. The container has the network `none`, no secret, and one variable of ours,
+   `PYTHONDONTWRITEBYTECODE=1`: the `__pycache__` of an imported neighbour would be a changed file that the submission does not name. The limit inside the container is the spec's as in `ContainerWorker`, for the case that the harness dies.
+   A second `prompt` raises WorkerError.
+6. While it runs, both streams are read. Of standard output at most 4 MiB are kept; more ends the script. Standard error is for the script's own notes: its first 1 MiB goes to `<log_folder>/<run id>.stderr.log`,
+   opened as `AcpSession` opens its file. At least the last 64 KiB are kept in memory for the reason, the rest is read and dropped.
+   The Docker client may write warnings of its own before our start line. So the start line is looked for as a whole line in the first 64 KiB, as `_Output.started` does, and only what comes after it is the script's: the file and the reasons hold nothing else. `handlers.cancelled()` is asked at least once a second.
+7. When it has ended, or has been stopped, the container is removed. If that fails, `stop` raises DockerError: raise WorkerError from it and submit nothing, as something could still change the clone. Only then is the result formed, by the first line that applies:
+   - cancelled: `CANCELLED`; over `seconds`: `TIME_LIMIT`;
+   - too much output: `FAILED`, `it printed over 4194304 bytes on standard output`;
+   - there is no start line, or the Docker client could not be started or was ended by a signal: WorkerError with the exit code and the last lines. Docker's failure is not the script's;
+   - exit code not 0: `FAILED`, `exit code <n>: <the last lines of standard error>`, or `exit code <n>, and nothing on standard error`. What it printed is not submitted;
+   - only white space: `FAILED`, `it printed nothing on standard output`;
+   - not UTF-8 (decode it first: given bytes, `json.loads` also takes UTF-16), not JSON, or not an object: `FAILED`, `its standard output is not one JSON object`. A huge number or deep nesting raises other errors than JSONDecodeError;
+   - else `handlers.submit` is called once with the object. Accepted: `FINISHED`. Refused: `FAILED`, `its submission was refused: <violations, joined with "; ">`.
+   The last lines are at most 10 and 1,000 characters, cleaned by `clean_output`; if they are longer, their end is kept, as the last line of a traceback says the most. An exception of `handlers.submit` is not caught.
+   `usage` is None and `turns` 1 in every result.
+8. Engine. `FAILED` rejects the run with `the worker failed: <text>`, whether or not the worker answered before; the task then waits for a human, as with any refused run. A submission with the outcome `blocked` is handled as today.
+9. For a run of a script nothing is written to the table `usage`, neither before nor after the turn.
+10. If the checks or the reviewer object to a script's work, there is no repair and no second start: the run is rejected with `not right, and a script makes no repair: <what is wrong>`, or `review <id> asks for changes,
+    and a script makes no repair`. The project's `repairs` do not matter.
+11. Recovery works as today: a run left in `checking` or `reviewing` goes on without the script.
+
+# Tests
+
+One test method for each case; a test of an error has everything else valid and checks the text. Tests of the store that take version 10 for a newer one, or compare whole rows after an upgrade, are adapted and check no less. `test_a_missing_model` or whatever tests today that `model` is required gets the new text. `test_the_known_kinds` gets the new kind.
+
+- `tests/test_harness_script.py`, new, with a fake Docker client as in `test_harness_containers.py`; this one runs the script in the clone. Cases: the whole `docker run` command, compared as a list; the input that the script gets, byte for byte; accepted; refused with two violations;
+  blocked; exit code 3 with a traceback, and without a word; a valid submission and then exit code 1, where `submit` is not called; nothing printed; a word before the object; two objects; a list; `[` 100,000 times; a number with 10,000 digits; bytes that are not UTF-8; 5 MiB on standard output; 5 MiB on standard error, where
+  the log has 1 MiB and the reason has the last line; terminal escapes on standard error; 5 MiB of input to a script that never reads; one that hangs, with a limit of 1 s; a cancel; Docker that does not start it, with exit code 125; a warning of Docker before the start line, which is neither in the log nor in a reason; a container that cannot be removed: WorkerError, nothing submitted; a script that itself exits with 125; an image that is missing; a second `prompt`; no process, temporary file or container left after each end;
+  `submit` is called after the container has ended; `close` twice.
+- The same file, a class with real Docker as at the end of `test_harness_containers.py`, skipped without `BOTBATTERY_DOCKER_TESTS=1`: a script that imports a neighbour, writes a file and submits; one that tries to open a connection and one that lists its variable names, neither of which finds anything.
+- `test_harness_project.py`: each error of the settings; a script as coder; a script without a role.
+- `test_harness_containers.py`: `network`. `test_harness_store.py`: the script of a run, and an upgrade from version 9 that keeps all values.
+- `test_harness_engine.py`, with a fake worker of a kind without quota: a script with a changed file and one with a message only (`files_must_change = false`) are accepted, each with its reviewer; the prompt is the JSON; the run has the script, the kind and no model; no row in `usage` for it, but one for its reviewer; only the reviewer's quota is read, and with
+  `ai_review = false` none; `FAILED`; a time limit; checks that fail and a review that asks for changes: one start, no repair, the texts; a script that is missing in the base commit, and one that is a link; a run left in `checking` is recovered.
+- `test_harness_cli.py`: both errors of `_build_workers`; `rerun` of a script's task is refused and adds no task; a project with a script as coder and a reviewer of a fake kind without
+  secrets runs with neither `accept_token_risk` nor a token. The kind of `roles.reviewer` is built as today, also if the contract says `ai_review = false`.
+
+`README.md`: the table of the settings, and a section "A script as a worker" with a whole small example (settings, task file, script), the input and output, what the container has and has not, how a failure ends, that there is no repair, that notes belong on standard error, and
+that a script which a worker may not change belongs under a protected path.
+
+# Commands
+
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_script tests.test_harness_project tests.test_harness_containers tests.test_harness_store`, and single classes of
+`tests.test_harness_engine` and `tests.test_harness_cli`, which are slow as a whole. The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+
+# Budget and secrets
+
+About 45 tool calls and 40 minutes. Never print the environment: it holds a real token. Tests about secrets use made-up values.
+'''

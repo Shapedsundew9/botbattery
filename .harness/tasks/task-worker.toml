@@ -1,0 +1,78 @@
+id = "task-worker"
+title = "Let a task name its worker"
+contract = "coding"
+prompt = '''
+# Result
+
+A task file can say `worker = "<name>"`. The worker of that name in `.harness/project.toml` then does the task in place of the one that fills `roles.coder`. So one phase can have tasks
+for different workers. Without the key all is as today.
+
+# Not in this package
+
+- A kind of worker that runs a script: the next package builds it. All workers here have a model.
+- Any choice of the reviewer: it stays the one of `roles.reviewer`.
+- `compare`, the report and `explain` do not show the key yet. That is the package after the next.
+
+Their absence is no defect.
+
+# What exists
+
+- `contract.py`: `TaskFile` (the keys of a task file; `Strict`, so an unknown key is an error), `Name`.
+- `project.py`: `Project` with `workers`, `roles` or the old form `models`; `worker(role)` gives the settings of a role's worker, `kinds()` the kinds that fill a role, `declared()` all
+  workers. `load_project(git_dir, base)`. `Project` is frozen. `ProjectError`.
+- `store.py`: `Task`, `Store.add_task` (the same ID with the same content returns the task, other content raises `TaskConflict`), `_STEPS` and `_SCHEMA_VERSION` (8 now).
+- `engine.py`: the project is loaded in three places: `run_task`, `_save_logs` and `_recovery_steps`. All else asks that object: `project.worker(Role.CODER)`, `project.kinds()`.
+- `cli.py`: `_build_workers` builds the worker of each kind of `project.kinds()`; `_harness` calls it for `_run` and `_rerun`, and `_phase` calls it itself. `_add_task`, `_new_rerun` and,
+  in `phase.py`, `PhaseRunner._package` add tasks. `load_phase` in `phase.py` checks all tasks of a phase before anything starts.
+
+Change these six files, their tests and `README.md`. Nothing else in `src/`.
+
+# Interfaces
+
+- `TaskFile.worker: Name | None = None`
+- `Task.worker: str | None = None`, last field. `Store.add_task(..., worker: str | None = None)`, last keyword. It is part of the content that must be the same.
+- The database goes to version 9 by a new step: `ALTER TABLE tasks ADD COLUMN worker TEXT`. NULL: the worker of the role, as for all tasks before.
+- `Project.for_task(self, worker: str | None) -> Project`: this project with `roles.coder` set to `worker`; the same object for None. It raises
+  `ProjectError(f"the task names the worker {worker!r}, but .harness/project.toml has none of that name")`, for the old form too, which has no names.
+
+# Behaviour
+
+1. The engine applies `for_task(task.worker)` in all three places where it loads the project, so quota, start, permissions, recorded kind and model, logs and recovery follow by themselves.
+   In `run_task` this is before anything is changed. In `_save_logs` and `_recovery_steps` a ProjectError of it is handled as one of `load_project` is.
+2. `botbattery run` builds the workers of the project as `for_task` gives it for the task file. The kind of the worker of `roles.coder` is then not built if it fills no other role: its
+   token is not asked for. An unknown name ends with exit code 2 and the text above, before the data folder is created. As today, the kinds of all declared workers must be known.
+3. `load_phase` calls `for_task` for each task, so that an unknown name in the last task stops the phase before the first. The error names the file: `<path of the task file>: <text>`,
+   as a `ProjectError`. `Loaded.project` stays the project without any change.
+4. `_phase` builds each kind that some task of the phase needs, for its coder or the reviewer, once, in the order in which the tasks need them. The secrets of all of them are removed from everything.
+5. `rerun` runs with the worker of the first task: the new task has the same `worker`, and `--coder` changes the model alone. The workers are built from `for_task(task.worker)`.
+6. A task that is stored and then started from a file with another `worker` is a `TaskConflict`, as with any other content.
+7. Recovery handles tasks of an earlier start, whose workers may not have been built now. That works as today: a missing reviewer's kind ends the run as interrupted, and the coder's does not matter.
+
+# Tests
+
+One test method for each case. A test of an error has everything else valid and checks the text. Keep the tests that exist. Those in `test_harness_store.py` that take version 9 for a newer one, or compare whole rows after an upgrade, are adapted to the new version and column, and check no less.
+
+- `test_harness_contract.py`: the key is read; default None; a name with a capital letter is refused.
+- `test_harness_project.py`: `for_task` with None gives the same object; with a name it changes `worker(Role.CODER)` and `kinds()`, and not the reviewer, `declared()` or the project
+  it was called on; a worker without a role can be named; naming the coder's own worker gives equal settings; an unknown name; the old form with a name, also with the name `coder`.
+- `test_harness_store.py`: the worker is kept after the store is opened again; the same ID with another worker, with one and then none, and with none and then one, raises `TaskConflict`; a database of version 8 is
+  upgraded, its tasks have None and all other values as before. Follow the tests of the earlier steps.
+- `test_harness_engine.py`, with two fake workers `alpha` and `beta` of kinds with these names, `alpha` in `roles.coder` and `roles.reviewer`: a task with `worker` for `beta` is started by `beta` with its model, and
+  its run in the store has both; its reviewer is of `alpha`; `beta`'s `decide` is asked for its tool calls and `alpha`'s is not; the quota is read of `beta` with its own thresholds and of `alpha`; an unknown name raises and changes no table; a run of `beta` that is left
+  in `working` is recovered, and its logs are copied from the folder of `beta`'s kind; one that is left in `checking` goes on to the commit.
+- `test_harness_cli.py`: `run` with `worker` ends in a commit, and the kind of `roles.coder` is not built if the reviewer has another; an unknown name: exit code 2, the text, no data folder; `rerun` of such a task
+  keeps the worker, with the given model.
+- `test_harness_phase.py`: a phase of two tasks, one with `worker` and one without: each is done by its own, each kind is built once, and a secret of either is in no file; an unknown name in the second task: nothing starts, the text names the file.
+
+`README.md`: in "Running a task", a short paragraph on the key with an example of two lines, and that the kinds of all workers must still be known.
+
+# Commands
+
+Run only the tests you need, single classes of the slow modules (`test_harness_engine`, `test_harness_cli`, `test_harness_phase`):
+`env -i HOME="$HOME" PATH="$PATH" PYTHONPATH=/work/src python3 -m unittest tests.test_harness_project tests.test_harness_contract tests.test_harness_store`
+The harness runs the whole suite after you submit; it takes some minutes, so do not run it yourself.
+
+# Budget and secrets
+
+About 40 tool calls and 35 minutes. Never print the environment: it holds a real token. Tests about secrets use made-up values.
+'''

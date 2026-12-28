@@ -149,7 +149,8 @@ the `docker` group, is weaker, would probably leave the same gap, and needs the 
 | Rejected work | Workspace manager | `refs/harness/rejected/<run>` | Git | Until the user prunes it |
 
 Task states: `ready → preparing → working → checking → reviewing → committing → accepted`, with side exits to `waiting_quota`,
-`waiting_human`, `rejected` and `cancelled`. Nothing is committed without a reviewer's approval. A timed-out check is recorded as a timeout and run once more; it is not a
+`waiting_human`, `rejected` and `cancelled`. Nothing is committed without passed
+checks, and without a reviewer's approval only if the contract says `ai_review = false`: the task then goes from `checking` to `committing`. A timed-out check is recorded as a timeout and run once more; it is not a
 failure of the work ([Bernstein #8475](https://github.com/sipyourdrink-ltd/bernstein/issues/8475)).
 
 ### 5.2 Concurrency Model
@@ -342,9 +343,9 @@ normalise content such as line endings. So checks run in a checkout of the hashe
 
 ### D-14: The harness requires a message, the project says what it holds
 
-* **Status:** Accepted, to be built from phase 5
+* **Status:** Accepted, built in WP-5.4a
 * **Origin:** User decision, 26 December 2026
-* **Context:** `submit` refuses finished work that changes no file (INV-1). A worker that researches, measures or simulates may have only a result to
+* **Context:** `submit` refused finished work that changes no file (INV-1). A worker that researches, measures or simulates may have only a result to
   hand on. The v0.3 draft had this split, a payload of the project in an envelope of the harness, and it was lost
   ([review](../history/vision-drift-review.md)).
 * **Decision:** Every worker must hand in a message in the harness's envelope. The project's contract says what it holds, and whether files must change.
