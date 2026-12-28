@@ -13,7 +13,7 @@ from tests import test_harness_engine as engine_tests
 from botbattery import cli
 from botbattery.cli import main
 from botbattery.config import Config, ConfigError, load_config
-from botbattery.store import State, Store, request_cancel
+from botbattery.store import State, Store, Verdict, request_cancel
 from botbattery.worker import StopReason, TurnResult
 from botbattery.workspace import Workspace, WorkspaceError, git
 
@@ -628,6 +628,69 @@ class VersionRecordTests(CliCase):
         version.assert_called_once_with()
         with Store.open_readonly(self.database) as store:
             self.assertEqual([run.botbattery for run in store.runs("t")], ["9+test"] * 2)
+
+
+class ScriptRecordTests(CliCase):
+    def make(self, script="s.py", model=None, review=False):
+        self.data.mkdir()
+        with Store.open(self.database) as store:
+            store.add_task("t", title="T", base_commit=self.base, contract="code",
+                           prompt="p", branch="botbattery/t", limits={})
+            run = store.start_run("t", script=script, model=model, kind="k")
+            store.transition("t", State.PREPARING, State.WORKING, "r")
+            if script is None:
+                self.use(store, run)
+            if review:
+                store.transition("t", State.WORKING, State.CHECKING, "r")
+                store.transition("t", State.CHECKING, State.REVIEWING, "r")
+                judge = store.start_review(run, model="j")
+                self.use(store, judge)
+                store.end_review(judge, Verdict.ACCEPTED, "done")
+
+    def use(self, store, run):
+        store.add_usage(run, turn=1, input_tokens=10, output_tokens=5, cache_read=0,
+                        cache_write=0, model="m", cost=0.5)
+
+    def tokens(self):
+        code, out, err = self.command("status")
+        self.assertEqual((code, err), (0, ""))
+        return out.splitlines()[1].split()[4]
+
+    def test_status_of_a_script_alone(self):
+        self.make()
+        self.assertEqual(self.tokens(), "none")
+
+    def test_status_of_a_script_with_a_reviewer(self):
+        self.make(review=True)
+        self.assertEqual(self.tokens(), "15")
+
+    def test_status_of_an_old_run_without_a_recorded_model(self):
+        self.make(script=None)
+        self.assertEqual(self.tokens(), "15")
+
+    def test_import_runs_passes_over_a_scripts_run(self):
+        self.make()
+        with Store.open(self.database) as store:
+            scripted = store.runs("t")[0].id
+            store.end_run(scripted, Verdict.INTERRUPTED, "r")
+            store.add_task("u", title="U", base_commit=self.base, contract="code",
+                           prompt="p", branch="botbattery/u", limits={})
+            agent = store.start_run("u", model="m", kind="k")
+            store.transition("u", State.PREPARING, State.WORKING, "r")
+            store.end_run(agent, Verdict.INTERRUPTED, "r")
+        kinds = {"k": cli.Kind(None, None, read_run=lambda *_: ([], []))}
+        code, out, err = self.command("import", "--runs", kinds=kinds)
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn(scripted, out)
+        self.assertIn("imported 1 runs", out)
+
+    def test_explain_when_only_scripts_have_run(self):
+        self.make()
+        with Store.open(self.database) as store:
+            store.end_run(store.runs("t")[0].id, Verdict.INTERRUPTED, "r")
+        code, out, err = self.command("explain")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("Scripts\n"), out)
 
 
 if __name__ == "__main__":

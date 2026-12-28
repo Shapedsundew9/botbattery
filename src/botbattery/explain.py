@@ -75,6 +75,7 @@ def empty(since: str | None) -> dict:
         "total": _tally(),
         "context": {"sources": [], "tools": [], "files": [], "divided": 0, "without_file": 0},
         "cache": [],
+        "scripts": [],
     }
 
 
@@ -149,20 +150,47 @@ def _verdict(store: Store, source: Source) -> str | None:
         return None
 
 
+def _scripts(store: Store, since: str | None) -> list[dict]:
+    """Count the ended runs of each task and script, of those that started since then."""
+    start = None if since is None else datetime.fromisoformat(since)
+    rows: dict[tuple[str, str], dict] = {}
+    for task in store.tasks():
+        for run in store.runs(task.id):
+            if run.script is None or run.ended_at is None:
+                continue
+            # As times: a text of the store ends in `+00:00`, one of ``since`` in `Z`.
+            if start is not None and datetime.fromisoformat(run.started_at) < start:
+                continue
+            row = rows.setdefault(
+                (task.id, run.script),
+                {"package": task.id, "script": run.script, "runs": 0, "not_accepted": 0},
+            )
+            row["runs"] += 1
+            row["not_accepted"] += run.verdict != Verdict.ACCEPTED
+    return [rows[key] for key in sorted(rows)]
+
+
 def explain(store: Store, packages: Sequence[str], since: str | None) -> dict:
     """Return the document for the packages, or for every request if none is named."""
     sources = store.sources()
-    if not sources:
+    scripts = _scripts(store, None)
+    if not sources and not scripts:
         return empty(since)
     shares: dict[str, list] = {}
     for share in store.shares():
         shares.setdefault(share.source_id, []).append(share)
     known = {share.package for part in shares.values() for share in part}
+    known |= {row["package"] for row in scripts}
     for name in packages:
         if name not in known:
             raise ExplainError(f"no package {name} in the ledger")
 
+    if since is not None:
+        scripts = _scripts(store, since)
     document = empty(since)
+    document["scripts"] = [
+        row for row in scripts if not packages or row["package"] in packages
+    ]
     by_package: dict[str | None, dict] = {}
     by_role: dict[tuple[str | None, str], dict] = {}
     cache: dict[str, dict] = {}
@@ -295,8 +323,23 @@ def _cost_row(label: str, tally: dict) -> list[str]:
     ]
 
 
+def _script_lines(scripts: Sequence[dict]) -> list[str]:
+    rows = [
+        [_name(s["package"]), _name(s["script"]), f"{s['runs']:,}", f"{s['not_accepted']:,}"]
+        for s in scripts
+    ]
+    return [
+        "Scripts",
+        *_table(["package", "script", "runs", "not accepted"], rows, left=2),
+        "a script has no model, tokens or cost",
+    ]
+
+
 def render(document: dict) -> str:
     """Return the document as short tables."""
+    scripts = document["scripts"]
+    if scripts and not document["total"]["requests"]:
+        return "\n".join(_script_lines(scripts))
     rows = []
     for package in document["packages"]:
         name = package["package"]
@@ -374,4 +417,6 @@ def render(document: dict) -> str:
             for c in document["cache"]
         ],
     )
+    if scripts:
+        lines += ["", *_script_lines(scripts)]
     return "\n".join(lines)

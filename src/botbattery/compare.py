@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -49,9 +49,18 @@ def _figures(store: Store, task: Task, sources: set[str]) -> dict[str, Any]:
             for finding in review.findings:
                 findings[finding["severity"]] += 1
     usage = {run.id: store.usage_totals(run.id) for run in runs}
+
+    def total(chosen: list[Run], value: Callable[[Run], Any]) -> Any:
+        """Sum over the runs that are not a script's; None if all of ``chosen`` are one."""
+        others = [run for run in chosen if run.script is None]
+        if chosen and not others:
+            return None
+        values = [value(run) for run in others]
+        return None if None in values else sum(values)
+
     requests = None
-    if all(run.id in sources for run in runs):
-        requests = sum(len(store.requests(run.id)) for run in runs)
+    if all(run.id in sources for run in runs if run.script is None):
+        requests = total(runs, lambda run: len(store.requests(run.id)))
     seconds = sum(
         (datetime.fromisoformat(run.ended_at) - datetime.fromisoformat(run.started_at))
         .total_seconds()
@@ -59,14 +68,17 @@ def _figures(store: Store, task: Task, sources: set[str]) -> dict[str, Any]:
         if run.ended_at
     )
 
-    def total_cost(chosen: list) -> float | None:
-        costs = [usage[run.id].cost for run in chosen]
-        return None if None in costs else float(sum(costs))
+    def total_cost(chosen: list[Run], value: Callable[[Run], float | None]) -> float | None:
+        cost = total(chosen, value)
+        return None if cost is None else float(cost)
 
     return {
         "task": task.id,
         "rerun_of": task.rerun_of,
-        "coder": sorted({run.model for run in coders if run.model}),
+        "coder": sorted(
+            {run.model for run in coders if run.script is None and run.model}
+            | {f"script {run.script}" for run in coders if run.script is not None}
+        ),
         "reviewer": sorted({run.model for run in reviewers if run.model}),
         "outcome": str(task.state),
         "reason": events[-1].reason if events and task.state != State.ACCEPTED else None,
@@ -78,11 +90,11 @@ def _figures(store: Store, task: Task, sources: set[str]) -> dict[str, Any]:
         "findings": findings,
         "requests": requests,
         "minutes": round(seconds / 60, 2),
-        "tokens": sum(usage[run.id].total for run in runs),
-        "coder_tokens": sum(usage[run.id].total for run in coders),
-        "cost": total_cost(runs),
-        "known_cost": float(sum(store.known_cost(run.id) for run in runs)),
-        "coder_cost": total_cost(coders),
+        "tokens": total(runs, lambda run: usage[run.id].total),
+        "coder_tokens": total(coders, lambda run: usage[run.id].total),
+        "cost": total_cost(runs, lambda run: usage[run.id].cost),
+        "known_cost": total_cost(runs, lambda run: store.known_cost(run.id)),
+        "coder_cost": total_cost(coders, lambda run: usage[run.id].cost),
     }
 
 
@@ -97,6 +109,7 @@ def _inputs(
         "project file": _file_hash(repo, task, ".harness/project.toml"),
         "prompt": _hash(task.prompt.encode("utf-8", "backslashreplace")),
         "limits": json.dumps(task.limits, sort_keys=True),
+        "task's worker": task.worker or "(that of the role)",
         "coder": ", ".join(figures["coder"]) or "(none)",
         "reviewer": ", ".join(figures["reviewer"]) or "(none)",
         "worker kind": _ran_on(run.kind for run in runs),
@@ -139,16 +152,23 @@ def _shown(text: str) -> str:
     return visible(text).replace("\n", "\\n").replace("\t", "\\t")
 
 
-def _cell(value: object) -> str:
+def _cell(value: object, absent: str = "unknown") -> str:
     if value is None:
-        return "unknown"
+        return absent
     if isinstance(value, list):
         return _shown(", ".join(value)) or "-"
     return _shown(str(value))
 
 
-def _money(value: float | None) -> str:
-    return "unknown" if value is None else f"${value:.2f}"
+def _money(value: float | None, absent: str) -> str:
+    return absent if value is None else f"${value:.2f}"
+
+
+def _absent(task: dict[str, Any], name: str) -> str:
+    """Say why a figure of tokens, cost or requests of a task is None, if it is."""
+    # Tokens are never unknown: without them, all runs that the figure counts are a script's.
+    tokens = "coder_tokens" if name.startswith("coder_") else "tokens"
+    return "none" if task[tokens] is None else "unknown"
 
 
 def render(document: dict[str, Any]) -> str:
@@ -170,11 +190,13 @@ def render(document: dict[str, Any]) -> str:
         ),
         *([name, *(_cell(task["findings"][name]) for task in tasks)] for name in SEVERITIES),
         *(
-            [name.replace("_", " "), *(_cell(task[name]) for task in tasks)]
+            [name.replace("_", " "),
+             *(_cell(task[name], _absent(task, name)) for task in tasks)]
             for name in ("requests", "minutes", "tokens", "coder_tokens")
         ),
         *(
-            [name.replace("_", " "), *(_money(task[name]) for task in tasks)]
+            [name.replace("_", " "),
+             *(_money(task[name], _absent(task, name)) for task in tasks)]
             for name in ("cost", "known_cost", "coder_cost")
         ),
     ]
@@ -186,7 +208,7 @@ def render(document: dict[str, Any]) -> str:
     lines.append(
         "minutes: from the start to the end of each coder's run, with checks and reviews"
     )
-    if any(task["requests"] is None for task in tasks):
+    if any(task["requests"] is None and task["tokens"] is not None for task in tasks):
         lines.append("run botbattery import --runs first to see the requests")
     lines += ["", "Different inputs:"]
     for difference in document["differences"]:

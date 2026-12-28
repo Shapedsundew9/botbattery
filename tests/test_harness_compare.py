@@ -544,5 +544,85 @@ class RanOnCompareTests(CompareCase):
         self.assertEqual(list(values)[-4:], ["coder", "worker kind", "worker image", "botbattery"])
 
 
+class ScriptCompareTests(CompareCase):
+    def script(self, task_id):
+        return self.store.start_run(task_id, script="s.py")
+
+    def figures(self, task):
+        return [task[key] for key in
+                ("tokens", "coder_tokens", "cost", "known_cost", "coder_cost", "requests")]
+
+    def imported(self, *run_ids):
+        self.store.import_session(
+            [(Source(run_id, "run", "coder", None), [], []) for run_id in run_ids],
+            "0", "9", ["a"],
+        )
+
+    def row(self, text, name):
+        return next(line for line in text.splitlines() if line.startswith(f"{name} ")).split()
+
+    def test_a_script_against_an_agent(self):
+        self.script("a")
+        agent = self.start("b")
+        self.use(agent)
+        self.imported(agent)
+        first, second = self.document()["tasks"]
+        self.assertEqual((first["coder"], second["coder"]), (["script s.py"], ["m"]))
+        self.assertEqual(self.figures(first), [None] * 6)
+        self.assertEqual(self.figures(second), [15, 15, 0.5, 0.5, 0.5, 0])
+        out = self.output("a", "b")
+        self.assertEqual(self.row(out, "tokens"), ["tokens", "none", "15"])
+        self.assertEqual(self.row(out, "requests"), ["requests", "none", "0"])
+        self.assertEqual(self.row(out, "cost"), ["cost", "none", "$0.50"])
+        self.assertNotIn("unknown", out)
+        self.assertNotIn("import --runs", out)
+
+    def test_an_old_run_without_a_recorded_model_counts(self):
+        self.use(self.start("a", None))
+        task = self.document()["tasks"][0]
+        self.assertEqual(task["coder"], [])
+        self.assertEqual(self.figures(task), [15, 15, 0.5, 0.5, 0.5, None])
+
+    def scripted_with_review(self):
+        run = self.script("a")
+        self.move("a", State.WORKING, State.CHECKING, State.REVIEWING)
+        review = self.review(run)
+        self.use(review)
+        return review
+
+    def test_a_script_with_a_reviewer_that_was_imported(self):
+        self.imported(self.scripted_with_review())
+        task = self.document()["tasks"][0]
+        self.assertEqual(self.figures(task), [15, None, 0.5, 0.5, None, 0])
+        out = self.output("a", "b")
+        self.assertEqual(self.row(out, "coder tokens")[2], "none")
+        self.assertNotIn("import --runs", out)
+
+    def test_a_script_with_a_reviewer_that_was_not_imported(self):
+        self.scripted_with_review()
+        self.assertIsNone(self.document()["tasks"][0]["requests"])
+        out = self.output("a", "b")
+        self.assertEqual(self.row(out, "requests")[1], "unknown")
+        self.assertIn("import --runs", out)
+
+    def test_two_scripts_without_a_reviewer_have_no_hint(self):
+        self.script("a")
+        self.script("b")
+        self.assertNotIn("import --runs", self.output("a", "b"))
+
+    def test_the_tasks_worker_as_a_difference(self):
+        self.add("c", worker="measure")
+        self.assertIn(
+            {"input": "task's worker",
+             "values": {"a": "(that of the role)", "c": "measure"}},
+            self.document("a", "c")["differences"],
+        )
+
+    def test_the_same_worker_is_no_difference(self):
+        self.add("c", worker="measure")
+        self.add("d", worker="measure")
+        self.assertEqual(self.document("c", "d")["differences"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

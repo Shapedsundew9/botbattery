@@ -260,6 +260,7 @@ Each time the phase stops or ends, `report.md` and `report.json` are written to
 `.botbattery/phases/<phase>/`: each package with its outcome, changed tests, the worker's decisions and message, whether
 an AI review was left out, runs, checks, tokens and cost, and whether the transcripts are whole. A cost or count that is
 not known is shown as unknown or incomplete.
+A run of a script has no model, tokens or cost: the report says `none`, and sums leave such runs out.
 
 ### Approving a phase
 
@@ -303,6 +304,7 @@ The second form takes the transcript of every run that has ended. Its cost count
 Stored are the time, model, token counts and cost of each request (cost at API list price), and for
 each result of a tool the tool's name, the length of the result and the files named in the call that
 Git tracks. Not stored are message content, the text of a command or a result, and any other path.
+Runs of a script are passed over, as they have no tokens.
 
 ### Explaining token use
 
@@ -313,6 +315,7 @@ botbattery explain WP-1 WP-2 --since 2026-12-26T09:00Z --json
 
 `explain` reads the ledger and changes nothing. A package gets an equal part of each request that
 it shares with others. Without names, requests of no package are listed as `(no package)`.
+The runs of scripts that have ended are counted in a section of their own, with or without an import.
 
 - **Cost:** what each package cost, by role (lead, coder, reviewer, other), split into cache
   writes, cache reads, input and output, and what went into runs that were not accepted.
@@ -344,6 +347,7 @@ those that are not recorded. Compared are the base commit, the contract and its 
 file, the prompt, the limits, the coder's and the reviewer's model, and, of all runs of a task, the
 worker kind, the worker image and botbattery (its version and a hash of its code). It changes nothing and names no winner. For the number of requests,
 run `botbattery import --runs` first.
+For a script, the coder is shown as `script <path>`, and tokens, cost and requests count the other runs only, or are `none`.
 
 One re-run is an indication and no proof: a model does not do the same twice.
 

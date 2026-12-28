@@ -139,7 +139,7 @@ class ReportTests(phase_tests.PhaseCase):
         run = self.store.run(run_id)
         counts = [usage, 2 * usage, 3 * usage, 4 * usage]
         return {
-            "id": run_id, "role": run.role, "model": model, "verdict": run.verdict,
+            "id": run_id, "role": run.role, "model": model, "script": None, "verdict": run.verdict,
             "reason": run.reason.replace("s3cret", "[redacted]"), "turns": turns,
             "input_tokens": counts[0], "output_tokens": counts[1], "cache_read": counts[2],
             "cache_write": counts[3], "total_tokens": sum(counts), "complete": complete,
@@ -186,7 +186,7 @@ class ReportTests(phase_tests.PhaseCase):
             **sums(5, None, 1.125, complete=False),
             "packages": [
                 {
-                    "task": "one", "title": "Package one", "outcome": "accepted",
+                    "task": "one", "title": "Package one", "worker": None, "outcome": "accepted",
                     "reason": None, "base": self.head, "branch": "botbattery/one",
                     "commit": self.commit, "changed_tests": ["tests/test_x.py"],
                     "decisions": [clean(HOSTILE)], "message": {}, "ai_review": True,
@@ -214,7 +214,7 @@ class ReportTests(phase_tests.PhaseCase):
                     ],
                 },
                 {
-                    "task": "two", "title": "Package two", "outcome": "waiting_human",
+                    "task": "two", "title": "Package two", "worker": None, "outcome": "waiting_human",
                     "reason": clean(HOSTILE), "base": self.head, "branch": "botbattery/two",
                     "commit": None, "changed_tests": [], "decisions": [], "message": {}, "ai_review": True,
                     "check_repairs": 0,
@@ -226,7 +226,7 @@ class ReportTests(phase_tests.PhaseCase):
                     )],
                 },
                 {
-                    "task": "three", "title": "Package three", "outcome": "not started",
+                    "task": "three", "title": "Package three", "worker": None, "outcome": "not started",
                     "reason": None, "base": None, "branch": None, "commit": None,
                     "changed_tests": [], "decisions": [], "message": {}, "ai_review": None,
                     "check_repairs": 0,
@@ -387,6 +387,110 @@ class ReportTests(phase_tests.PhaseCase):
             recorder.write("transcript.full", "x")
         run = json.loads(self.write()[0])["packages"][0]["runs"][1]
         self.assertIn("it was full", run["transcript"]["reason"])
+
+
+class ScriptReportTests(phase_tests.PhaseCase):
+    """One package is a script's, another may be an agent's; the third has not started."""
+
+    write = ReportTests.write
+    move = ReportTests.move
+    usage = ReportTests.usage
+
+    def setUp(self):
+        super().setUp()
+        self.data.mkdir()
+        self.store = Store.open(self.database)
+        self.store.create_phase(
+            "p", title="The phase", path=phase_tests.PHASE_PATH, base_commit=self.head,
+            approval="phase", branch="botbattery/p", task_ids=list(phase_tests.NAMES),
+        )
+
+    def run_of(self, name, script=None, cost=None, review=None, worker=None):
+        self.store.add_task(
+            name, title=name, base_commit=self.head, contract="code", prompt="x",
+            branch=f"botbattery/{name}", limits={}, phase="p", worker=worker,
+        )
+        run_id = self.store.start_run(name, script=script)
+        self.move(name, State.WORKING, State.CHECKING)
+        if cost is not None:
+            self.usage(run_id, 1, cost)
+        if review is not None:
+            self.move(name, State.REVIEWING)
+            review_id = self.store.start_review(run_id, model="rev")
+            self.usage(review_id, 1, review)
+            self.store.end_review(review_id, Verdict.ACCEPTED, "answered", turns=1)
+        return run_id
+
+    def both(self):
+        text, markdown = self.write()
+        return json.loads(text), markdown
+
+    def assert_none(self, sums):
+        self.assertEqual(
+            [sums[key] for key in ("tokens", "complete", "cost", "known_cost")], [None] * 4
+        )
+
+    def test_a_package_done_by_a_script_alone(self):
+        self.run_of("one", "s.py", worker="measure")
+        report, markdown = self.both()
+        package = report["packages"][0]
+        self.assert_none(package)
+        self.assert_none(report)
+        self.assertEqual(package["worker"], "measure")
+        (run,) = package["runs"]
+        self.assertEqual(run["script"], "s.py")
+        for key in ("input_tokens", "output_tokens", "cache_read", "cache_write",
+                    "total_tokens", "complete", "cost", "known_cost"):
+            self.assertIsNone(run[key], key)
+        self.assertIn("- Tokens: none\n- Cost: none\n", markdown)
+        self.assertIn("| none | none |\n", markdown)
+        self.assertIn("- Outcome: checking\n- Worker: measure\n", markdown)
+        self.assertIn("| script s.py | open | 0 | none | none | none | none | none | none |",
+                      markdown)
+
+    def test_a_script_with_a_reviewer_that_has_a_model(self):
+        self.run_of("one", "s.py", review=0.25)
+        report, markdown = self.both()
+        for sums in (report, report["packages"][0]):
+            self.assertEqual((sums["tokens"]["total"], sums["cost"], sums["known_cost"]),
+                             (10, 0.25, 0.25))
+        self.assertIn("- Tokens: 10\n- Cost: $0.2500\n", markdown)
+        self.assertIn("| script s.py |", markdown)
+        self.assertIn("| rev |", markdown)
+
+    def test_a_phase_of_a_scripts_package_and_an_agents(self):
+        self.run_of("one", "s.py")
+        self.run_of("two", cost=0.5)
+        report, markdown = self.both()
+        self.assert_none(report["packages"][0])
+        self.assertEqual((report["tokens"]["total"], report["cost"], report["complete"]),
+                         (10, 0.5, True))
+        self.assertIn("| none | none |\n", markdown)
+        self.assertIn("| 10 | $0.5000 |\n", markdown)
+
+    def test_an_old_run_without_model_and_script_is_unknown_and_counts(self):
+        self.run_of("one", cost=0.5)
+        report, markdown = self.both()
+        self.assertEqual((report["tokens"]["total"], report["cost"]), (10, 0.5))
+        self.assertIsNone(report["packages"][0]["runs"][0]["script"])
+        self.assertIn("| unknown | open |", markdown)
+        self.assertIn("- Tokens: 10\n- Cost: $0.5000\n", markdown)
+
+    def test_a_package_that_has_not_started_has_zeros(self):
+        report, markdown = self.both()
+        package = report["packages"][0]
+        self.assertEqual(
+            (package["tokens"]["total"], package["cost"], package["worker"]), (0, 0.0, None)
+        )
+        self.assertIn("- Tokens: 0\n- Cost: $0.0000\n", markdown)
+        self.assertNotIn("- Worker", markdown)
+
+    def test_a_script_whose_path_has_markdown(self):
+        self.run_of("one", "a|b_*c*.py", worker="my_worker")
+        report, markdown = self.both()
+        self.assertEqual(report["packages"][0]["runs"][0]["script"], "a|b_*c*.py")
+        self.assertIn("| script a\\|b\\_\\*c\\*.py |", markdown)
+        self.assertIn("- Worker: my\\_worker\n", markdown)
 
 
 if __name__ == "__main__":

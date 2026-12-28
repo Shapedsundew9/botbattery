@@ -551,7 +551,10 @@ def _status() -> int:
         _say("ID STATE RUNS TURNS TOKENS AGE REASON")
         for task in store.tasks():
             runs = store.runs(task.id)
-            tokens = sum(store.usage_totals(run.id).total for run in runs)
+            others = [run for run in runs if run.script is None]
+            tokens = sum(store.usage_totals(run.id).total for run in others)
+            if runs and not others:
+                tokens = "none"
             events = store.events(task.id)
             _say(
                 f"{task.id} {task.state} {len(runs)} {sum(run.turns for run in runs)} "
@@ -775,7 +778,7 @@ def _import_runs(kinds: Mapping[str, Kind]) -> int:
         with _open_store(data / DATABASE) as store:
             for task in store.tasks():
                 for run in store.runs(task.id):
-                    if run.ended_at is None:
+                    if run.ended_at is None or run.script is not None:
                         continue
                     path = data / "runs" / run.id / "transcript.jsonl"
                     name = known.OLD_FORM_KIND if run.kind is None else run.kind
@@ -824,7 +827,7 @@ def _explain(args: argparse.Namespace) -> int:
         print("the prices have changed since the import: import again", file=sys.stderr)
     if args.json:
         text = json.dumps(document)
-    elif document["total"]["requests"]:
+    elif document["total"]["requests"] or document["scripts"]:
         text = explain.render(document)
     else:
         text = "nothing to explain"
